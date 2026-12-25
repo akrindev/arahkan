@@ -30,6 +30,20 @@ _Avoid_: Combo, alias, group, pipeline
 An active routing preset switchable from the **Notch Bar**, Web dashboard, or **OS Widget** that overrides default **Route** strategies globally.
 _Avoid_: Mode, preset, workspace
 
+### Quota & Observability
+
+**Quota Window**:
+A single tracked usage limit scoped to an **Upstream Account** or **Target** over a fixed, rolling, billing, or balance period, carrying remaining capacity, reset time, and observation confidence.
+_Avoid_: Rate limit, bucket, quota bar
+
+**Usage Ledger**:
+The persistent metadata record of completed inference requests, token counts, latencies, and estimated costs maintained by the **Gateway** without storing prompt or completion bodies.
+_Avoid_: Request log, billing log, history table
+
+**Limit Feed**:
+A portable, versioned dataset supplying baseline **Provider** **Quota Window** definitions, model capabilities, and reference token pricing beneath local user overrides.
+_Avoid_: Pricing table, quota config, catalog JSON
+
 ### User Surfaces
 
 **Notch Bar**:
