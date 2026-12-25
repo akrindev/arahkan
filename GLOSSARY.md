@@ -30,6 +30,10 @@ _Avoid_: Combo, alias, group, pipeline
 An active routing preset switchable from the **Notch Bar**, **Dashboard**, or **OS Widget** that overrides default **Route** strategies globally.
 _Avoid_: Mode, preset, workspace
 
+**Tier Pool**:
+A named, tier-scoped collection of **Targets** dynamically matched by billing tier and model capabilities that a **Route** evaluates behind an explicit paid-spillover boundary.
+_Avoid_: Free bucket, fallback group, account pool
+
 ### Quota & Observability
 
 **Quota Window**:
@@ -41,7 +45,7 @@ The persistent metadata record of completed inference requests, token counts, la
 _Avoid_: Request log, billing log, history table
 
 **Limit Feed**:
-A portable, versioned dataset supplying baseline **Provider** **Quota Window** definitions, model capabilities, and reference token pricing beneath local user overrides.
+A portable, versioned dataset supplying baseline **Provider** catalog metadata, model capabilities, reference token pricing, and **Quota Window** definitions beneath local user overrides.
 _Avoid_: Pricing table, quota config, catalog JSON
 
 ### Control & Sync
