@@ -1,0 +1,39 @@
+# Blood build artifacts and local stores
+.blood/
+target/
+dist/
+out/
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+*.wasm
+*.profdata
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.jks
+*.keystore
+
+# Local scratchpads and IDE metadata
+.scratch/
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Android / Gradle build outputs
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+
+# Web bundle outputs
+web/dist/
+node_modules/
