@@ -4,12 +4,38 @@ Arahkan is a native multiplatform AI router and inference gateway that routes mo
 
 ## Language
 
+### Routing Core
+
+**Gateway**:
+The local daemon or headless server instance of Arahkan that receives client inference requests, executes a **Route**, tracks quota consumption, and serves the control plane to every user surface.
+_Avoid_: Proxy, router daemon, server
+
+**Provider**:
+An upstream AI inference vendor defined by its wire protocol dialect and base endpoint.
+_Avoid_: Vendor, backend, service
+
+**Upstream Account**:
+A single authentication identity registered under one **Provider**, carrying its own usage quota and health state.
+_Avoid_: Key, connection, token
+
+**Target**:
+A specific pairing of one **Upstream Account** and one model identifier on its **Provider** capable of serving an inference request.
+_Avoid_: Endpoint, candidate, node
+
+**Route**:
+A virtual model name accepted by the **Gateway** that maps to an ordered or weighted set of **Targets** governed by one selection strategy and failover policy.
+_Avoid_: Combo, alias, group, pipeline
+
+**Route Profile**:
+An active routing preset switchable from the **Notch Bar**, Web dashboard, or **OS Widget** that overrides default **Route** strategies globally.
+_Avoid_: Mode, preset, workspace
+
 ### User Surfaces
 
 **Notch Bar**:
-An always-available floating glass surface anchored to a customizable desktop screen edge or hardware notch that expands on interaction to show remaining AI provider quota, switch routing profiles, and expose quick controls.
+An always-available floating glass surface anchored to a customizable desktop screen edge or hardware notch that expands on interaction to display remaining **Upstream Account** quota, switch **Route Profiles**, and expose quick controls.
 _Avoid_: Desktop widget, taskbar, overlay
 
 **OS Widget**:
-A passive, platform-native surface integrated into the host operating system's widget system that displays remaining AI provider quota and triggers quick actions without opening the main window.
+A passive, platform-native surface integrated into the host operating system's widget system that displays remaining **Upstream Account** quota and triggers quick actions without opening the main window.
 _Avoid_: Notch, floating bar, dashboard
