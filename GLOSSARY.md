@@ -7,7 +7,7 @@ Arahkan is a native multiplatform AI router and inference gateway that routes mo
 ### Routing Core
 
 **Gateway**:
-The local daemon or headless server instance of Arahkan that receives client inference requests, executes a **Route**, tracks quota consumption, and serves the control plane to every user surface.
+The local daemon or headless server instance of Arahkan that receives client inference requests, executes a **Route**, tracks quota consumption, and serves the **Control Plane** to every user surface.
 _Avoid_: Proxy, router daemon, server
 
 **Provider**:
@@ -43,6 +43,12 @@ _Avoid_: Request log, billing log, history table
 **Limit Feed**:
 A portable, versioned dataset supplying baseline **Provider** **Quota Window** definitions, model capabilities, and reference token pricing beneath local user overrides.
 _Avoid_: Pricing table, quota config, catalog JSON
+
+### Control & Sync
+
+**Control Plane**:
+The authenticated management and live-state interface exposed by the **Gateway** for observing **Quota Windows**, inspecting the **Usage Ledger**, switching **Route Profiles**, and managing configuration across every user surface, kept separate from the inference request path.
+_Avoid_: Admin API, management server, IPC daemon
 
 ### User Surfaces
 
