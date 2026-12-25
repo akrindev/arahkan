@@ -27,7 +27,7 @@ A virtual model name accepted by the **Gateway** that maps to an ordered or weig
 _Avoid_: Combo, alias, group, pipeline
 
 **Route Profile**:
-An active routing preset switchable from the **Notch Bar**, Web dashboard, or **OS Widget** that overrides default **Route** strategies globally.
+An active routing preset switchable from the **Notch Bar**, **Dashboard**, or **OS Widget** that overrides default **Route** strategies globally.
 _Avoid_: Mode, preset, workspace
 
 ### Quota & Observability
@@ -45,6 +45,10 @@ A portable, versioned dataset supplying baseline **Provider** **Quota Window** d
 _Avoid_: Pricing table, quota config, catalog JSON
 
 ### User Surfaces
+
+**Dashboard**:
+The full-window management surface on desktop and web for configuring **Providers**, **Upstream Accounts**, **Routes**, **Quota Window** budgets, and **Notch Bar** preferences.
+_Avoid_: Main window, web UI, admin panel, settings window
 
 **Notch Bar**:
 An always-available floating glass surface anchored to a customizable desktop screen edge or hardware notch that expands on interaction to display remaining **Upstream Account** quota, switch **Route Profiles**, and expose quick controls.
