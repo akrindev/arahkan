@@ -50,6 +50,10 @@ _Avoid_: Pricing table, quota config, catalog JSON
 The authenticated management and live-state interface exposed by the **Gateway** for observing **Quota Windows**, inspecting the **Usage Ledger**, switching **Route Profiles**, and managing configuration across every user surface, kept separate from the inference request path.
 _Avoid_: Admin API, management server, IPC daemon
 
+**Gateway Target**:
+A configured connection endpoint representing one local or remote **Gateway** instance with isolated credentials, **Quota Windows**, **Usage Ledger**, and routing configuration.
+_Avoid_: Workspace, cluster, server profile
+
 ### User Surfaces
 
 **Dashboard**:
