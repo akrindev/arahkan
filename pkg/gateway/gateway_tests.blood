@@ -1,0 +1,110 @@
+namespace arahkan.gateway
+
+// Dispatches against the compiled App router via match_bytes rather than http.call so
+// gateway tests stay Pure under `blood test --engine vm` (http.dispatch calls str.clear).
+priv fn dispatch_app(method: http.Method, request_path: str) -> http.Response needs { http.App } fails { http.RouteConflict } {
+    let router = http.compile_app()?
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(request_path)
+    let len = request_path.len().to_u32()
+    let path_len = try {
+        request_path.find("?")?.to_u32()
+    } catch {
+        NotFound {} => len
+    }
+    let head = http.RequestHead {
+        method,
+        target: std.bytes.Span { off: 0, len },
+        path_len,
+        minor: 1,
+        headers: std.bytes.Span { off: 0, len: 0 },
+        header_count: 0,
+        content_length: 0,
+        chunked: false,
+        keep_alive: false,
+    }
+    let wire = http.WireRequest {
+        head,
+        body: std.bytes.Span { off: 0, len: 0 },
+    }
+    let req = http.Request.from_wire(wire, move rx)
+    let spans = [http.ParamSpan { off: 0, len: 0 }; 16]
+    let matched_status: u16 = 404
+    let matched_id: u32 = http.NO_ROUTE
+    let matched_allow: str = ""
+    {
+        let path_bytes = req.path()
+        match router.match_bytes(method, path_bytes, mut spans) {
+            .Found { index, .. } => {
+                matched_status = 200
+                matched_id = index.to_u32()
+            }
+            .WrongMethod { allow } => {
+                matched_status = 405
+                matched_allow = allow.to_owned()
+            }
+            .NotFound => {
+                matched_status = 404
+            }
+        }
+    }
+    req.route_id = matched_id
+    req.match_status = matched_status
+    req.allow = move matched_allow
+    http.App.handle(mut req)
+}
+
+test "default Gateway config binds loopback port 8787" {
+    let cfg = Config.default()
+    assert cfg.port == 8787
+}
+
+test "GET /health returns 200 OK JSON HealthReport through the Gateway App seam" {
+    provide { App } {
+        let resp = dispatch_app(.Get, "/health")?
+        assert resp.status == 200
+        assert resp.content_type.starts_with("application/json")
+        let body = match resp.body {
+            .Text(text) => text
+            _ => {
+                assert false
+                ""
+            }
+        }
+        let report = std.json.decode<arahkan.domain.HealthReport>(body)?
+        assert report == arahkan.domain.HealthReport.ready()
+    }
+}
+
+test "GET /health with query string returns 200 OK JSON HealthReport" {
+    provide { App } {
+        let resp = dispatch_app(.Get, "/health?probe=1")?
+        assert resp.status == 200
+        assert resp.content_type.starts_with("application/json")
+    }
+}
+
+test "HEAD /health returns 200 OK JSON HealthReport matching Allow header" {
+    provide { App } {
+        let resp = dispatch_app(.Head, "/health")?
+        assert resp.status == 200
+        assert resp.content_type.starts_with("application/json")
+    }
+}
+
+test "POST /health returns 405 JSON error with Allow header through the Gateway App seam" {
+    provide { App } {
+        let resp = dispatch_app(.Post, "/health")?
+        assert resp.status == 405
+        assert resp.content_type.starts_with("application/json")
+        assert resp.header("allow") is .Some(_)
+    }
+}
+
+test "unknown routes return 404 JSON error through the Gateway App seam" {
+    provide { App } {
+        let resp = dispatch_app(.Get, "/does-not-exist")?
+        assert resp.status == 404
+        assert resp.content_type.starts_with("application/json")
+    }
+}

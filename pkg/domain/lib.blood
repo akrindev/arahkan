@@ -1,0 +1,24 @@
+namespace arahkan.domain
+
+@derive(Copy, Eq, Show)
+pub enum Dialect {
+    OpenAiChat
+    OpenAiResponses
+    AnthropicMessages
+    Gemini
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HealthReport {
+    pub status: str
+    pub version: str
+    pub default_port: u16
+}
+
+pub fn HealthReport.ready() -> HealthReport {
+    HealthReport {
+        status: "ok"
+        version: VERSION.clone()
+        default_port: DEFAULT_BIND_PORT
+    }
+}

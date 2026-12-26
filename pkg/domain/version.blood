@@ -1,0 +1,5 @@
+namespace arahkan.domain
+
+pub const VERSION: str = "0.1.0-alpha.0" // x-release-please-version
+pub const DEFAULT_BIND_HOST: str = "127.0.0.1"
+pub const DEFAULT_BIND_PORT: u16 = 8787

@@ -1,0 +1,24 @@
+namespace arahkan.daemon
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, arahkan.gateway.App } {
+        let config = arahkan.gateway.Config.default()
+        try {
+            let listener = arahkan.gateway.bind_loopback(config)?
+            std.sys.Stdio.eprintln(
+                "arahkan-daemon: listening on http://${arahkan.domain.DEFAULT_BIND_HOST}:${config.port}",
+            )
+            arahkan.gateway.serve_listener(move listener)?
+            0u8
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("arahkan-daemon: io error ($kind, $path)")
+                1u8
+            }
+            err => {
+                std.sys.Stdio.eprintln("arahkan-daemon: route conflict: $err")
+                1u8
+            }
+        }
+    }
+}

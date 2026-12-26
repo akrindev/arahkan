@@ -1,0 +1,17 @@
+namespace arahkan.domain
+
+test "ready health report carries ok status, pinned version, and default loopback port" {
+    let report = HealthReport.ready()
+    assert report.status == "ok"
+    assert report.version == VERSION
+    assert report.default_port == DEFAULT_BIND_PORT
+    assert DEFAULT_BIND_HOST == "127.0.0.1"
+    assert DEFAULT_BIND_PORT == 8787
+}
+
+test "health report round-trips through JSON encoding" {
+    let report = HealthReport.ready()
+    let encoded = std.json.encode(report)
+    let decoded = std.json.decode<HealthReport>(encoded)?
+    assert decoded == report
+}

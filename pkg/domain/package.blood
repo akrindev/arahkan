@@ -1,0 +1,5 @@
+Package {
+    name: "arahkan.domain"
+    version: "0.1.0"
+    caps: []
+}

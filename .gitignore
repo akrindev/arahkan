@@ -4,7 +4,11 @@ target/
 dist/
 out/
 *.o
+*.obj
 *.a
+*.lib
+*.exp
+*.pdb
 *.so
 *.dylib
 *.dll
@@ -23,6 +27,8 @@ out/
 
 # Local scratchpads and IDE metadata
 .scratch/
+__pycache__/
+*.py[cod]
 .DS_Store
 Thumbs.db
 .vscode/
