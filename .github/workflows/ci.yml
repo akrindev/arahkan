@@ -424,13 +424,17 @@ jobs:
           blood build arahkan.daemon.main -o target/arahkan-daemon.exe
           if ($LASTEXITCODE -ne 0) { throw "blood build failed ($LASTEXITCODE)" }
 
-          $exe = Resolve-Path "target/arahkan-daemon.exe"
-          $llvmReadobj = Join-Path $env:ProgramFiles "LLVM\bin\llvm-readobj.exe"
-          $headers = (& $llvmReadobj --file-headers $exe) -join "`n"
-          if ($LASTEXITCODE -ne 0) { throw "llvm-readobj --file-headers failed ($LASTEXITCODE)" }
-          if ($headers -notmatch "PE32\+") {
-            throw "Expected PE32+ Windows executable"
+          $exe = (Resolve-Path "target/arahkan-daemon.exe").Path
+          $bytes = [System.IO.File]::ReadAllBytes($exe)
+          $peOff = [System.BitConverter]::ToInt32($bytes, 0x3C)
+          $machine = [System.BitConverter]::ToUInt16($bytes, $peOff + 4)
+          $magic = [System.BitConverter]::ToUInt16($bytes, $peOff + 24)
+          if ($bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A -or $machine -ne 0x8664 -or $magic -ne 0x020B) {
+            throw "Invalid PE32+ x64 image: $exe (machine=0x$($machine.ToString('X4')), magic=0x$($magic.ToString('X4')))"
           }
+          Write-Host "PE32+ x64 verified: $exe ($($bytes.Length) bytes)"
+
+          $llvmReadobj = Join-Path $env:ProgramFiles "LLVM\bin\llvm-readobj.exe"
           $imports = (& $llvmReadobj --coff-imports $exe) -join "`n"
           if ($LASTEXITCODE -ne 0) { throw "llvm-readobj --coff-imports failed ($LASTEXITCODE)" }
           if ($imports -match "(?i)(mingw|libgcc|libwinpthread|msys-|cygwin)") {
