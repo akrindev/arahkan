@@ -151,11 +151,17 @@ jobs:
             OUT_CODE=true
           fi
 
-          # Trigger macOS and Windows lanes when workspace/core/CI or matching platform paths change.
-          if match_scope "$CODE_FILE" -e '^(workspace\.blood$|package\.lock$|pkg/(domain|protocol|router|gateway|ui-shared|desktop-shell|platform-security-desktop|platform-shell-macos)/|apps/(daemon|desktop)/|\.github/(actions/setup-blood/|workflows/ci\.yml$))'; then
+          # Route macOS and Windows lanes by excluding unrelated platform-specific trees so
+          # future cross-platform packages (such as pkg/tls-ffi or pkg/quota) stay covered.
+          MACOS_FILE="$SCOPE_TMP/macos.z"
+          WIN_FILE="$SCOPE_TMP/windows.z"
+          LC_ALL=C grep -aizvE -e '^(pkg/platform-shell-windows/|pkg/platform-android/|apps/android/|apps/web/|scripts/ci/check-(adr-guardrails\.sh|voice\.py)$|scripts/ci/test-guardrails\.sh$|\.githooks/)' -- "$CODE_FILE" > "$MACOS_FILE" 2>/dev/null || true
+          LC_ALL=C grep -aizvE -e '^(pkg/platform-shell-macos/|pkg/platform-android/|apps/android/|apps/web/|scripts/ci/check-(adr-guardrails\.sh|voice\.py)$|scripts/ci/test-guardrails\.sh$|\.githooks/)' -- "$CODE_FILE" > "$WIN_FILE" 2>/dev/null || true
+
+          if match_scope "$MACOS_FILE" -e '^(workspace\.blood$|package\.lock$|pkg/|apps/|\.github/(actions/setup-blood/|workflows/ci\.yml$)|scripts/ci/smoke-daemon\.sh$)'; then
             OUT_MACOS=true
           fi
-          if match_scope "$CODE_FILE" -e '^(workspace\.blood$|package\.lock$|pkg/(domain|protocol|router|gateway|ui-shared|desktop-shell|platform-security-desktop|platform-shell-windows)/|apps/(daemon|desktop)/|\.github/(actions/setup-blood/|workflows/ci\.yml$))'; then
+          if match_scope "$WIN_FILE" -e '^(\.gitattributes$|workspace\.blood$|package\.lock$|pkg/|apps/|\.github/(actions/setup-blood/|workflows/ci\.yml$))'; then
             OUT_WINDOWS=true
           fi
 
@@ -191,7 +197,7 @@ jobs:
           body_file="${RUNNER_TEMP}/pr-body.md"
           printf '%s\n' "$PR_BODY" > "$body_file"
           python3 scripts/ci/check-voice.py \
-            --pr-title "$PR_TITLE" \
+            --pr-title="$PR_TITLE" \
             --pr-body-file "$body_file" \
             --base-sha "$BASE_SHA" \
             --head-sha "$HEAD_SHA"
@@ -246,27 +252,7 @@ jobs:
           blood test --engine native
 
       - name: Build daemon and run loopback /health smoke test
-        run: |
-          set -euo pipefail
-          mkdir -p target
-          blood build arahkan.daemon.main -o target/arahkan-daemon
-          ./target/arahkan-daemon &
-          pid=$!
-          trap 'kill -TERM "$pid" 2>/dev/null || true' EXIT
-          ready=0
-          for _ in $(seq 1 25); do
-            if curl -fsS --max-time 2 http://127.0.0.1:8787/health >/tmp/health.json 2>/dev/null; then
-              ready=1
-              break
-            fi
-            sleep 0.2
-          done
-          [ "$ready" -eq 1 ] || { echo "::error::arahkan-daemon failed to answer /health"; exit 1; }
-          cat /tmp/health.json
-          echo ""
-          grep -q '"status":"ok"' /tmp/health.json
-          kill -TERM "$pid"
-          wait "$pid"
+        run: bash scripts/ci/smoke-daemon.sh target/arahkan-daemon 8787
 
       - name: Prune compiled object cache (main push only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -310,27 +296,7 @@ jobs:
           blood test --engine vm
 
       - name: Build daemon and run loopback /health smoke test
-        run: |
-          set -euo pipefail
-          mkdir -p target
-          blood build arahkan.daemon.main -o target/arahkan-daemon
-          ./target/arahkan-daemon &
-          pid=$!
-          trap 'kill -TERM "$pid" 2>/dev/null || true' EXIT
-          ready=0
-          for _ in $(seq 1 25); do
-            if curl -fsS --max-time 2 http://127.0.0.1:8787/health >/tmp/health.json 2>/dev/null; then
-              ready=1
-              break
-            fi
-            sleep 0.2
-          done
-          [ "$ready" -eq 1 ] || { echo "::error::arahkan-daemon failed to answer /health on macOS"; exit 1; }
-          cat /tmp/health.json
-          echo ""
-          grep -q '"status":"ok"' /tmp/health.json
-          kill -TERM "$pid"
-          wait "$pid"
+        run: bash scripts/ci/smoke-daemon.sh target/arahkan-daemon 8787
 
       - name: Prune compiled object cache (main push only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -424,8 +390,15 @@ jobs:
               throw "Missing preinstalled LLVM tool: $full"
             }
           }
+          $clangExe = Join-Path $llvmBin "clang.exe"
+          $clangVer = (& $clangExe --version | Select-Object -First 1)
+          if ($LASTEXITCODE -ne 0) { throw "clang.exe --version failed ($LASTEXITCODE)" }
+          Write-Host "Preinstalled LLVM: $clangVer"
+          if ($clangVer -notmatch "version\s+20\.") {
+            throw "Expected preinstalled LLVM 20.x at $clangExe, got: $clangVer"
+          }
+          "BLOOD_CC=$clangExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          & (Join-Path $llvmBin "clang.exe") --version
 
       - name: Setup Blood v0.0.23
         id: blood
@@ -454,10 +427,12 @@ jobs:
           $exe = Resolve-Path "target/arahkan-daemon.exe"
           $llvmReadobj = Join-Path $env:ProgramFiles "LLVM\bin\llvm-readobj.exe"
           $headers = (& $llvmReadobj --file-headers $exe) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "llvm-readobj --file-headers failed ($LASTEXITCODE)" }
           if ($headers -notmatch "PE32\+") {
             throw "Expected PE32+ Windows executable"
           }
           $imports = (& $llvmReadobj --coff-imports $exe) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "llvm-readobj --coff-imports failed ($LASTEXITCODE)" }
           if ($imports -match "(?i)(mingw|libgcc|libwinpthread|msys-|cygwin)") {
             throw "Unexpected MinGW/POSIX runtime DLL import detected:`n$imports"
           }

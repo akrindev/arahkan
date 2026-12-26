@@ -11,12 +11,12 @@ pub enum EndpointKind {
     Unknown
 }
 
-pub fn classify_path(target: str) -> EndpointKind {
+pub fn classify_path(request_path: str) -> EndpointKind {
     let path: view str = try {
-        let q = target.find("?")?
-        target[0..q]
+        let q = request_path.find("?")?
+        request_path[0..q]
     } catch {
-        std.NotFound {} => target
+        NotFound {} => request_path
     }
     match path {
         "/health" => .Health

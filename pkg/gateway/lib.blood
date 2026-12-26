@@ -9,16 +9,6 @@ pub fn Config.default() -> Config {
     Config { port: arahkan.domain.DEFAULT_BIND_PORT }
 }
 
-pub fn handle_request(method: http.Method, target: str) -> http.Response {
-    match arahkan.protocol.classify_path(target) {
-        .Health => match method {
-            .Get | .Head => http.Response.json(200, arahkan.domain.HealthReport.ready())
-            _ => http.Response.wrong_method_json("GET, HEAD")
-        }
-        _ => http.Response.status_json(404)
-    }
-}
-
 pub layer App: http.App {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/health", 0)?
@@ -29,18 +19,24 @@ pub layer App: http.App {
             return answer.into_json_error()
         }
         let path = std.text.from_utf8_slice(req.path()) ?? ""
-        handle_request(req.method(), path)
+        match arahkan.protocol.classify_path(path) {
+            .Health => http.Response.json(200, arahkan.domain.HealthReport.ready())
+            _ => http.Response.status_json(404)
+        }
     }
 }
 
-pub fn serve_loopback(config: Config) needs {
+pub fn bind_loopback(config: Config) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    http.listen(config.port)?
+}
+
+pub fn serve_listener(move listener: std.os.Fd) needs {
     http.App,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
     std.sys.Signals,
 } fails { std.sys.IoError, http.RouteConflict } {
-    let listener = http.listen(config.port)?
     defer { std.sys.Net.close(move listener) ?? () }
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { std.sys.Signals.close(move signals) ?? () }

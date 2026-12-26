@@ -6,7 +6,6 @@ Package {
     deps: [
         Dep { name: "arahkan.domain", caps: [] }
         Dep { name: "arahkan.protocol", caps: [] }
-        Dep { name: "arahkan.router", caps: [] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

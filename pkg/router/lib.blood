@@ -1,15 +1,5 @@
 namespace arahkan.router
 
-@derive(Copy, Eq, Show)
-pub enum Strategy {
-    PriorityFallback
-    RoundRobin
-    Weighted
-    LowestLatency
-    CostAware
-    QuotaAware
-}
-
 @derive(Eq, Show)
 pub struct Target {
     pub account_id: str

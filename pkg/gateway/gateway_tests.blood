@@ -1,14 +1,16 @@
 namespace arahkan.gateway
 
-priv fn dispatch_app(method: http.Method, target: str) -> http.Response needs { http.App } fails { http.RouteConflict } {
+// Dispatches against the compiled App router via match_bytes rather than http.call so
+// gateway tests stay Pure under `blood test --engine vm` (http.dispatch calls str.clear).
+priv fn dispatch_app(method: http.Method, request_path: str) -> http.Response needs { http.App } fails { http.RouteConflict } {
     let router = http.compile_app()?
     let rx = std.bytes.Bytes.new()
-    rx.push_str(target)
-    let len = target.len().to_u32()
+    rx.push_str(request_path)
+    let len = request_path.len().to_u32()
     let path_len = try {
-        target.find("?")?.to_u32()
+        request_path.find("?")?.to_u32()
     } catch {
-        std.NotFound {} => len
+        NotFound {} => len
     }
     let head = http.RequestHead {
         method,

@@ -113,6 +113,7 @@ runs:
         WIN_TC: ${{ steps.paths_win.outputs.toolchain_path }}
         WIN_PKGS: ${{ steps.paths_win.outputs.pkgs_path }}
         WIN_OBJS: ${{ steps.paths_win.outputs.objs_path }}
+        BLOOD_VER: ${{ inputs.version }}
         LOCK_HASH: ${{ hashFiles('package.lock') }}
       run: |
         set -euo pipefail
@@ -129,7 +130,10 @@ runs:
           pkgs_path="$POSIX_PKGS"
           objs_path="$POSIX_OBJS"
         fi
-        objs_key="blood-objs-v1-${RUNNER_OS}-${RUNNER_ARCH}-${{ inputs.version }}-${LOCK_HASH:-nolock}-${GITHUB_SHA}"
+        lock_key="${LOCK_HASH:-nolock}"
+        objs_prefix_os="blood-objs-v1-${RUNNER_OS}-${RUNNER_ARCH}-${BLOOD_VER}-"
+        objs_prefix_lock="${objs_prefix_os}${lock_key}-"
+        objs_key="${objs_prefix_lock}${GITHUB_SHA}"
         {
           echo "cache_dir=${cache_dir}"
           echo "db_dir=${db_dir}"
@@ -137,6 +141,8 @@ runs:
           echo "pkgs_path=${pkgs_path}"
           echo "objs_path=${objs_path}"
           echo "objs_cache_key=${objs_key}"
+          echo "objs_restore_prefix_lock=${objs_prefix_lock}"
+          echo "objs_restore_prefix_os=${objs_prefix_os}"
         } >> "$GITHUB_OUTPUT"
 
     - name: Restore immutable Blood toolchain cache (read-only)
@@ -167,8 +173,9 @@ runs:
           else
             got=$(shasum -a 256 "${tmp}/install.sh" | awk '{print tolower($1)}')
           fi
-          if [ "$got" != "$INSTALL_SH_SHA256" ]; then
-            echo "::error::install.sh SHA-256 mismatch (got ${got}, expected ${INSTALL_SH_SHA256})"
+          want=$(printf '%s' "$INSTALL_SH_SHA256" | tr '[:upper:]' '[:lower:]')
+          if [ "$got" != "$want" ]; then
+            echo "::error::install.sh SHA-256 mismatch (got ${got}, expected ${want})"
             exit 1
           fi
           sh "${tmp}/install.sh" --version "${BLOOD_VER}" --repo anomalyco/blood --root "${root}"
@@ -195,7 +202,8 @@ runs:
         $ErrorActionPreference = 'Stop'
         $installRoot = "C:\blood-ci-tools\v$($env:BLOOD_VER)"
         $bloodExe = Join-Path $installRoot "bin\blood.exe"
-        if (-not (Test-Path -LiteralPath $bloodExe)) {
+        $stdStoreCurrent = Join-Path $installRoot "share\blood\std-store.current"
+        if (-not ((Test-Path -LiteralPath $bloodExe) -and (Test-Path -LiteralPath $stdStoreCurrent))) {
           $tmpDir = Join-Path $env:RUNNER_TEMP "blood-install-$($env:BLOOD_VER)"
           if (Test-Path -LiteralPath $tmpDir) { Remove-Item -LiteralPath $tmpDir -Recurse -Force }
           New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
@@ -205,14 +213,15 @@ runs:
             & curl.exe -fsSL --proto '=https' --tlsv1.2 --retry 3 --max-time 30 $url -o $installer
             if ($LASTEXITCODE -ne 0) { throw "Failed to download install.ps1 ($LASTEXITCODE)" }
             $got = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($got -ne $env:INSTALL_PS1_SHA256) {
-              throw "install.ps1 SHA-256 mismatch (got $got, expected $($env:INSTALL_PS1_SHA256))"
+            $want = $env:INSTALL_PS1_SHA256.ToLowerInvariant()
+            if ($got -ne $want) {
+              throw "install.ps1 SHA-256 mismatch (got $got, expected $want)"
             }
             pwsh -NoProfile -File $installer `
               -Version $env:BLOOD_VER `
               -Repo "anomalyco/blood" `
               -InstallRoot $installRoot `
-              -ExpectedSha256 $env:WIN_ARCHIVE_SHA256 `
+              -ExpectedSha256 ($env:WIN_ARCHIVE_SHA256.ToLowerInvariant()) `
               -NoPathUpdate `
               -SkipDoctor
             if ($LASTEXITCODE -ne 0) { throw "install.ps1 failed ($LASTEXITCODE)" }
@@ -250,15 +259,16 @@ runs:
           ${{ steps.paths.outputs.db_dir }}
         key: ${{ steps.paths.outputs.objs_cache_key }}
         restore-keys: |
-          blood-objs-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}-${{ hashFiles('package.lock') }}-
-          blood-objs-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}-
+          ${{ steps.paths.outputs.objs_restore_prefix_lock }}
+          ${{ steps.paths.outputs.objs_restore_prefix_os }}
 
     - name: Enforce cache directory permissions and fetch locked packages (POSIX)
       if: runner.os != 'Windows'
       shell: bash
       run: |
         set -euo pipefail
-        chmod 700 "${BLOOD_CACHE_DIR}" "${BLOOD_DB}"
+        mkdir -p "${BLOOD_CACHE_DIR}/v1/pkgs" "${BLOOD_CACHE_DIR}/objs" "${BLOOD_DB}"
+        chmod 700 "${BLOOD_CACHE_DIR}" "${BLOOD_CACHE_DIR}/v1" "${BLOOD_CACHE_DIR}/v1/pkgs" "${BLOOD_CACHE_DIR}/objs" "${BLOOD_DB}"
         if [ -f package.lock ]; then
           blood pkg fetch
         fi
