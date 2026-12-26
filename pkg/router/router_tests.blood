@@ -1,0 +1,36 @@
+namespace arahkan.router
+
+test "select_target_index prefers a same-dialect Target before cross-dialect fallbacks" {
+    let targets = [
+        Target {
+            account_id: "acct-anthropic"
+            provider_id: "anthropic"
+            model_id: "claude-sonnet-4"
+            dialect: .AnthropicMessages
+        }
+        Target {
+            account_id: "acct-openai"
+            provider_id: "openai"
+            model_id: "gpt-4.1"
+            dialect: .OpenAiChat
+        }
+    ]
+    assert select_target_index(targets, .OpenAiChat) == .Some(1)
+}
+
+test "select_target_index falls back to the first Target when none match the dialect" {
+    let targets = [
+        Target {
+            account_id: "acct-gemini"
+            provider_id: "gemini"
+            model_id: "gemini-2.5-pro"
+            dialect: .Gemini
+        }
+    ]
+    assert select_target_index(targets, .AnthropicMessages) == .Some(0)
+}
+
+test "select_target_index returns None when no Targets are configured" {
+    let empty: Vec<Target> = []
+    assert select_target_index(empty, .OpenAiChat) == .None
+}

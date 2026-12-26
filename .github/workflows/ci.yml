@@ -1,0 +1,579 @@
+name: CI
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  scope:
+    name: PR scope
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.scope.outputs.code }}
+      macos: ${{ steps.scope.outputs.macos }}
+      windows: ${{ steps.scope.outputs.windows }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+          filter: blob:none
+          sparse-checkout: .github/
+          persist-credentials: false
+
+      - id: scope
+        env:
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          EXPECTED: ${{ github.event.pull_request.changed_files }}
+          EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+          EVENT_MERGE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+
+          emit_all_true() {
+            {
+              echo "code=true"
+              echo "macos=true"
+              echo "windows=true"
+            } >> "$GITHUB_OUTPUT"
+          }
+
+          fail_closed() {
+            echo "::notice::$1; enabling all CI lanes."
+            emit_all_true
+            exit 0
+          }
+
+          if [ "$EVENT" != "pull_request" ]; then
+            emit_all_true
+            exit 0
+          fi
+
+          [[ "$PR" =~ ^[0-9]+$ ]] || fail_closed "Invalid PR number '$PR'"
+          [[ "$EXPECTED" =~ ^[0-9]+$ ]] || fail_closed "Invalid changed_files count '$EXPECTED'"
+          [[ "$EVENT_MERGE_SHA" =~ ^[0-9a-f]{40}$ ]] || fail_closed "Invalid merge SHA '$EVENT_MERGE_SHA'"
+          [[ "$EVENT_HEAD" =~ ^[0-9a-f]{40}$ ]] || fail_closed "Invalid head SHA '$EVENT_HEAD'"
+
+          MERGE_SHA=$(git rev-parse --verify HEAD 2>/dev/null || true)
+          [ "$MERGE_SHA" = "$EVENT_MERGE_SHA" ] || fail_closed "HEAD ($MERGE_SHA) != event merge SHA ($EVENT_MERGE_SHA)"
+
+          PARENTS=$(git cat-file commit "$MERGE_SHA" 2>/dev/null | sed -n '/^$/q; s/^parent //p' || true)
+          [ "$(grep -c . <<< "$PARENTS" || true)" -eq 2 ] || fail_closed "Commit $MERGE_SHA is not a 2-parent PR merge"
+          BASE_P=$(sed -n 1p <<< "$PARENTS")
+          HEAD_P=$(sed -n 2p <<< "$PARENTS")
+          [ "$HEAD_P" = "$EVENT_HEAD" ] || fail_closed "Merge parent2 ($HEAD_P) != event head ($EVENT_HEAD)"
+
+          if ! git cat-file -e "$BASE_P^{commit}" 2>/dev/null; then
+            if ! GIT_TERMINAL_PROMPT=0 git fetch --quiet --no-tags --depth=1 --filter=blob:none origin "$BASE_P" 2>/dev/null; then
+              fail_closed "Unable to fetch PR merge base $BASE_P"
+            fi
+          fi
+
+          SCOPE_TMP=$(mktemp -d "${RUNNER_TEMP:-/tmp}/scope.XXXXXX")
+          trap 'rm -rf "$SCOPE_TMP"' EXIT
+          RAW_FILE="$SCOPE_TMP/raw.z"
+          CHANGED_FILE="$SCOPE_TMP/changed.z"
+          CODE_FILE="$SCOPE_TMP/code.z"
+
+          if ! GIT_NO_LAZY_FETCH=1 git diff --name-status -z --no-renames "$BASE_P" "$MERGE_SHA" > "$RAW_FILE" 2>/dev/null; then
+            fail_closed "Unable to compute git diff for $BASE_P..$MERGE_SHA"
+          fi
+
+          parse_nul_diff() {
+            local raw="$1" out="$2" st="" path="" added=0 deleted=0 other=0 max_ad=0
+            while :; do
+              if ! LC_ALL=C IFS= read -r -d '' st; then
+                [ -z "$st" ] || return 1
+                break
+              fi
+              [ -n "$st" ] || return 1
+              if ! LC_ALL=C IFS= read -r -d '' path; then
+                return 1
+              fi
+              [ -n "$path" ] || return 1
+              case "$st" in
+                A*) added=$((added + 1)) ;;
+                D*) deleted=$((deleted + 1)) ;;
+                *) other=$((other + 1)) ;;
+              esac
+              printf '%s\0' "$path" || return 1
+            done < "$raw" > "$out"
+            max_ad=$added
+            if [ "$deleted" -gt "$max_ad" ]; then max_ad=$deleted; fi
+            printf '%d %d\n' $((other + max_ad)) $((other + added + deleted))
+          }
+
+          if ! BOUNDS=$(parse_nul_diff "$RAW_FILE" "$CHANGED_FILE" 2>/dev/null); then
+            fail_closed "Unable to parse NUL-delimited git diff"
+          fi
+          read -r MIN_RECORDS MAX_RECORDS <<< "$BOUNDS"
+          if [ "$EXPECTED" -lt "$MIN_RECORDS" ] || [ "$EXPECTED" -gt "$MAX_RECORDS" ]; then
+            fail_closed "PR changed_files ($EXPECTED) outside diff bounds [$MIN_RECORDS, $MAX_RECORDS]"
+          fi
+
+          grep_rc=0
+          LC_ALL=C grep -aizvE -e '(\.md$|^docs/|^LICENSE$)' -- "$CHANGED_FILE" > "$CODE_FILE" 2>/dev/null || grep_rc=$?
+          if [ "$grep_rc" -gt 1 ]; then
+            fail_closed "Scope doc-filter failed with exit $grep_rc"
+          fi
+
+          match_scope() {
+            local file="$1"
+            shift
+            local rc=0
+            LC_ALL=C grep -aqzE "$@" -- "$file" 2>/dev/null || rc=$?
+            if [ "$rc" -eq 0 ]; then return 0; fi
+            if [ "$rc" -eq 1 ]; then return 1; fi
+            fail_closed "Scope pattern match failed with exit $rc"
+          }
+
+          OUT_CODE=false
+          OUT_MACOS=false
+          OUT_WINDOWS=false
+
+          if [ -s "$CODE_FILE" ]; then
+            OUT_CODE=true
+          fi
+
+          # Trigger macOS and Windows lanes when workspace/core/CI or matching platform paths change.
+          if match_scope "$CODE_FILE" -e '^(workspace\.blood$|package\.lock$|pkg/(domain|protocol|router|gateway|ui-shared|desktop-shell|platform-security-desktop|platform-shell-macos)/|apps/(daemon|desktop)/|\.github/(actions/setup-blood/|workflows/ci\.yml$))'; then
+            OUT_MACOS=true
+          fi
+          if match_scope "$CODE_FILE" -e '^(workspace\.blood$|package\.lock$|pkg/(domain|protocol|router|gateway|ui-shared|desktop-shell|platform-security-desktop|platform-shell-windows)/|apps/(daemon|desktop)/|\.github/(actions/setup-blood/|workflows/ci\.yml$))'; then
+            OUT_WINDOWS=true
+          fi
+
+          {
+            echo "code=${OUT_CODE}"
+            echo "macos=${OUT_MACOS}"
+            echo "windows=${OUT_WINDOWS}"
+          } >> "$GITHUB_OUTPUT"
+          echo "scope: code=${OUT_CODE} macos=${OUT_MACOS} windows=${OUT_WINDOWS}"
+
+  voice-check:
+    name: Third-person voice and commit check
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate PR title, PR body, and commits
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          body_file="${RUNNER_TEMP}/pr-body.md"
+          printf '%s\n' "$PR_BODY" > "$body_file"
+          python3 scripts/ci/check-voice.py \
+            --pr-title "$PR_TITLE" \
+            --pr-body-file "$body_file" \
+            --base-sha "$BASE_SHA" \
+            --head-sha "$HEAD_SHA"
+
+  guardrails:
+    name: ADR guardrails and CI self-tests
+    needs: [scope]
+    if: always() && needs.scope.result == 'success' && needs.scope.outputs.code == 'true'
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Run ADR 0001 and ADR 0003 guardrails
+        run: bash scripts/ci/check-adr-guardrails.sh
+
+      - name: Run guardrail and voice script self-tests
+        run: bash scripts/ci/test-guardrails.sh
+
+  linux:
+    name: Linux check, lint, test, and smoke (ubuntu-24.04)
+    needs: [scope]
+    if: always() && needs.scope.result == 'success' && needs.scope.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      BLOOD_TEST_TIMEOUT_MS: "120000"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Blood v0.0.23
+        id: blood
+        uses: ./.github/actions/setup-blood
+        with:
+          version: "0.0.23"
+          save_caches: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
+      - name: Check and lint workspace
+        run: |
+          set -euo pipefail
+          blood check
+          blood lint
+
+      - name: Run deterministic VM and native tests
+        run: |
+          set -euo pipefail
+          blood test --engine vm
+          blood test --engine native
+
+      - name: Build daemon and run loopback /health smoke test
+        run: |
+          set -euo pipefail
+          mkdir -p target
+          blood build arahkan.daemon.main -o target/arahkan-daemon
+          ./target/arahkan-daemon &
+          pid=$!
+          trap 'kill -TERM "$pid" 2>/dev/null || true' EXIT
+          ready=0
+          for _ in $(seq 1 25); do
+            if curl -fsS --max-time 2 http://127.0.0.1:8787/health >/tmp/health.json 2>/dev/null; then
+              ready=1
+              break
+            fi
+            sleep 0.2
+          done
+          [ "$ready" -eq 1 ] || { echo "::error::arahkan-daemon failed to answer /health"; exit 1; }
+          cat /tmp/health.json
+          echo ""
+          grep -q '"status":"ok"' /tmp/health.json
+          kill -TERM "$pid"
+          wait "$pid"
+
+      - name: Prune compiled object cache (main push only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: blood cache prune --max-gb 2
+
+      - name: Save compiled objects and BLOOD_DB cache (main push only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ${{ steps.blood.outputs.objs_path }}
+            ${{ steps.blood.outputs.db_dir }}
+          key: ${{ steps.blood.outputs.objs_cache_key }}
+
+  macos:
+    name: macOS check, lint, test, and smoke (macos-15)
+    needs: [scope]
+    if: always() && needs.scope.result == 'success' && needs.scope.outputs.macos == 'true'
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      BLOOD_JOBS: "2"
+      BLOOD_TEST_TIMEOUT_MS: "180000"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Blood v0.0.23
+        id: blood
+        uses: ./.github/actions/setup-blood
+        with:
+          version: "0.0.23"
+          save_caches: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
+      - name: Check, lint, and run VM tests
+        run: |
+          set -euo pipefail
+          blood check
+          blood lint
+          blood test --engine vm
+
+      - name: Build daemon and run loopback /health smoke test
+        run: |
+          set -euo pipefail
+          mkdir -p target
+          blood build arahkan.daemon.main -o target/arahkan-daemon
+          ./target/arahkan-daemon &
+          pid=$!
+          trap 'kill -TERM "$pid" 2>/dev/null || true' EXIT
+          ready=0
+          for _ in $(seq 1 25); do
+            if curl -fsS --max-time 2 http://127.0.0.1:8787/health >/tmp/health.json 2>/dev/null; then
+              ready=1
+              break
+            fi
+            sleep 0.2
+          done
+          [ "$ready" -eq 1 ] || { echo "::error::arahkan-daemon failed to answer /health on macOS"; exit 1; }
+          cat /tmp/health.json
+          echo ""
+          grep -q '"status":"ok"' /tmp/health.json
+          kill -TERM "$pid"
+          wait "$pid"
+
+      - name: Prune compiled object cache (main push only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: blood cache prune --max-gb 2
+
+      - name: Save compiled objects and BLOOD_DB cache (main push only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ${{ steps.blood.outputs.objs_path }}
+            ${{ steps.blood.outputs.db_dir }}
+          key: ${{ steps.blood.outputs.objs_cache_key }}
+
+  windows:
+    name: Windows check, lint, test, and smoke (windows-2025)
+    needs: [scope]
+    if: always() && needs.scope.result == 'success' && needs.scope.outputs.windows == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      BLOOD_WIN_DIRECT_LLD: "1"
+      BLOOD_TEST_TIMEOUT_MS: "180000"
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Configure Git LF endings before checkout
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Add Windows Defender exclusions for CI paths
+        run: |
+          $paths = @(
+            $env:GITHUB_WORKSPACE,
+            $env:RUNNER_TEMP,
+            "C:\blood-ci-tools",
+            "C:\blood-ci-cache",
+            "C:\blood-ci-db",
+            (Join-Path $env:LOCALAPPDATA "blood")
+          )
+          foreach ($p in $paths) {
+            if ([string]::IsNullOrWhiteSpace($p)) { continue }
+            New-Item -ItemType Directory -Force -Path $p | Out-Null
+            try {
+              Add-MpPreference -ExclusionPath $p -ErrorAction Stop
+            } catch {
+              Write-Warning "Defender exclusion skipped for ${p}: $($_.Exception.Message)"
+            }
+          }
+
+      - name: Locate MSVC, Windows 11 SDK, and preinstalled LLVM 20.1.8
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path -LiteralPath $vswhere)) {
+            throw "vswhere.exe not found at $vswhere"
+          }
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ([string]::IsNullOrWhiteSpace($vsPath)) {
+            throw "No Visual Studio installation with VC.Tools.x86.x64 found."
+          }
+          $devShellDll = Join-Path $vsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Import-Module $devShellDll
+          $beforePath = $env:PATH -split ';'
+          Enter-VsDevShell -VsInstallPath $vsPath -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          $afterPath = $env:PATH -split ';'
+          $beforeSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          foreach ($p in $beforePath) { if ($p) { [void]$beforeSet.Add($p) } }
+          foreach ($p in $afterPath) {
+            if ($p -and -not $beforeSet.Contains($p)) {
+              $p | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+          }
+          foreach ($v in @("INCLUDE", "LIB", "LIBPATH", "WindowsSdkDir", "WindowsSDKVersion", "VCToolsInstallDir")) {
+            $val = [System.Environment]::GetEnvironmentVariable($v)
+            if (-not [string]::IsNullOrWhiteSpace($val)) {
+              "$v=$val" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            }
+          }
+          $llvmBin = Join-Path $env:ProgramFiles "LLVM\bin"
+          foreach ($tool in @("clang.exe", "lld-link.exe", "llvm-readobj.exe")) {
+            $full = Join-Path $llvmBin $tool
+            if (-not (Test-Path -LiteralPath $full)) {
+              throw "Missing preinstalled LLVM tool: $full"
+            }
+          }
+          $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & (Join-Path $llvmBin "clang.exe") --version
+
+      - name: Setup Blood v0.0.23
+        id: blood
+        uses: ./.github/actions/setup-blood
+        with:
+          version: "0.0.23"
+          save_caches: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
+      - name: Check, lint, and run VM tests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          blood check
+          if ($LASTEXITCODE -ne 0) { throw "blood check failed ($LASTEXITCODE)" }
+          blood lint
+          if ($LASTEXITCODE -ne 0) { throw "blood lint failed ($LASTEXITCODE)" }
+          blood test --engine vm
+          if ($LASTEXITCODE -ne 0) { throw "blood test --engine vm failed ($LASTEXITCODE)" }
+
+      - name: Build daemon, verify PE32+ without MinGW imports, and run /health smoke test
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path "target" | Out-Null
+          blood build arahkan.daemon.main -o target/arahkan-daemon.exe
+          if ($LASTEXITCODE -ne 0) { throw "blood build failed ($LASTEXITCODE)" }
+
+          $exe = Resolve-Path "target/arahkan-daemon.exe"
+          $llvmReadobj = Join-Path $env:ProgramFiles "LLVM\bin\llvm-readobj.exe"
+          $headers = (& $llvmReadobj --file-headers $exe) -join "`n"
+          if ($headers -notmatch "PE32\+") {
+            throw "Expected PE32+ Windows executable"
+          }
+          $imports = (& $llvmReadobj --coff-imports $exe) -join "`n"
+          if ($imports -match "(?i)(mingw|libgcc|libwinpthread|msys-|cygwin)") {
+            throw "Unexpected MinGW/POSIX runtime DLL import detected:`n$imports"
+          }
+
+          $proc = Start-Process -FilePath $exe -PassThru -NoNewWindow
+          try {
+            $resp = $null
+            for ($i = 0; $i -lt 30; $i++) {
+              try {
+                $resp = Invoke-RestMethod -Uri "http://127.0.0.1:8787/health" -TimeoutSec 2
+                break
+              } catch {
+                Start-Sleep -Milliseconds 200
+              }
+            }
+            if ($null -eq $resp -or $resp.status -ne "ok") {
+              throw "Windows daemon failed to answer /health with status ok"
+            }
+            Write-Host "Windows /health ok: $($resp | ConvertTo-Json -Compress)"
+          } finally {
+            if (-not $proc.HasExited) {
+              Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+              $proc.WaitForExit(5000) | Out-Null
+            }
+          }
+
+      - name: Prune compiled object cache (main push only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: blood cache prune --max-gb 2
+
+      - name: Save compiled objects and BLOOD_DB cache (main push only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ${{ steps.blood.outputs.objs_path }}
+            ${{ steps.blood.outputs.db_dir }}
+          key: ${{ steps.blood.outputs.objs_cache_key }}
+
+  ci-merge-gate:
+    name: ci-merge-gate
+    needs: [scope, voice-check, guardrails, linux, macos, windows]
+    if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - name: Verify required checks passed
+        env:
+          EVENT: ${{ github.event_name }}
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          CODE_SCOPE: ${{ needs.scope.outputs.code }}
+          MACOS_SCOPE: ${{ needs.scope.outputs.macos }}
+          WINDOWS_SCOPE: ${{ needs.scope.outputs.windows }}
+          VOICE_RESULT: ${{ needs.voice-check.result }}
+          GUARDRAILS_RESULT: ${{ needs.guardrails.result }}
+          LINUX_RESULT: ${{ needs.linux.result }}
+          MACOS_RESULT: ${{ needs.macos.result }}
+          WINDOWS_RESULT: ${{ needs.windows.result }}
+        run: |
+          set -eu
+          echo "event=$EVENT scope=$SCOPE_RESULT code=$CODE_SCOPE macos_scope=$MACOS_SCOPE windows_scope=$WINDOWS_SCOPE voice=$VOICE_RESULT guardrails=$GUARDRAILS_RESULT linux=$LINUX_RESULT macos=$MACOS_RESULT windows=$WINDOWS_RESULT"
+          fail=0
+
+          require_success() {
+            name=$1
+            result=$2
+            if [ "$result" != "success" ]; then
+              echo "::error::${name} must succeed (got: ${result})"
+              fail=1
+            fi
+          }
+
+          require_skipped_or_success() {
+            name=$1
+            result=$2
+            if [ "$result" != "skipped" ] && [ "$result" != "success" ]; then
+              echo "::error::out-of-scope ${name} must be skipped or success (got: ${result})"
+              fail=1
+            fi
+          }
+
+          require_success "scope" "$SCOPE_RESULT"
+
+          if [ "$EVENT" = "pull_request" ]; then
+            require_success "voice-check" "$VOICE_RESULT"
+          else
+            require_skipped_or_success "voice-check" "$VOICE_RESULT"
+          fi
+
+          for pair in "code:$CODE_SCOPE" "macos:$MACOS_SCOPE" "windows:$WINDOWS_SCOPE"; do
+            k=${pair%%:*}
+            v=${pair#*:}
+            if [ "$v" != "true" ] && [ "$v" != "false" ]; then
+              echo "::error::unexpected scope.outputs.${k} value: '${v}'"
+              fail=1
+            fi
+          done
+
+          if [ "$CODE_SCOPE" = "true" ]; then
+            require_success "guardrails" "$GUARDRAILS_RESULT"
+            require_success "linux" "$LINUX_RESULT"
+          else
+            require_skipped_or_success "guardrails" "$GUARDRAILS_RESULT"
+            require_skipped_or_success "linux" "$LINUX_RESULT"
+          fi
+
+          if [ "$MACOS_SCOPE" = "true" ]; then
+            require_success "macos" "$MACOS_RESULT"
+          else
+            require_skipped_or_success "macos" "$MACOS_RESULT"
+          fi
+
+          if [ "$WINDOWS_SCOPE" = "true" ]; then
+            require_success "windows" "$WINDOWS_RESULT"
+          else
+            require_skipped_or_success "windows" "$WINDOWS_RESULT"
+          fi
+
+          exit "$fail"

@@ -1,0 +1,41 @@
+namespace arahkan.protocol
+
+@derive(Copy, Eq, Show)
+pub enum EndpointKind {
+    Health
+    OpenAiChat
+    OpenAiResponses
+    OpenAiModels
+    OpenAiEmbeddings
+    AnthropicMessages
+    Unknown
+}
+
+pub fn classify_path(target: str) -> EndpointKind {
+    let path: view str = try {
+        let q = target.find("?")?
+        target[0..q]
+    } catch {
+        std.NotFound {} => target
+    }
+    match path {
+        "/health" => .Health
+        "/v1/chat/completions" => .OpenAiChat
+        "/v1/responses" => .OpenAiResponses
+        "/v1/models" => .OpenAiModels
+        "/v1/embeddings" => .OpenAiEmbeddings
+        "/v1/messages" => .AnthropicMessages
+        _ => .Unknown
+    }
+}
+
+pub fn dialect_of(kind: EndpointKind) -> Option<arahkan.domain.Dialect> {
+    match kind {
+        .OpenAiChat => .Some(.OpenAiChat)
+        .OpenAiResponses => .Some(.OpenAiResponses)
+        .OpenAiModels => .Some(.OpenAiChat)
+        .OpenAiEmbeddings => .Some(.OpenAiChat)
+        .AnthropicMessages => .Some(.AnthropicMessages)
+        .Health | .Unknown => .None
+    }
+}

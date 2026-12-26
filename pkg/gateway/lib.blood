@@ -1,0 +1,48 @@
+namespace arahkan.gateway
+
+@derive(Copy, Eq, Show)
+pub struct Config {
+    pub port: u16 = arahkan.domain.DEFAULT_BIND_PORT
+}
+
+pub fn Config.default() -> Config {
+    Config { port: arahkan.domain.DEFAULT_BIND_PORT }
+}
+
+pub fn handle_request(method: http.Method, target: str) -> http.Response {
+    match arahkan.protocol.classify_path(target) {
+        .Health => match method {
+            .Get | .Head => http.Response.json(200, arahkan.domain.HealthReport.ready())
+            _ => http.Response.wrong_method_json("GET, HEAD")
+        }
+        _ => http.Response.status_json(404)
+    }
+}
+
+pub layer App: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 0)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) {
+            return answer.into_json_error()
+        }
+        let path = std.text.from_utf8_slice(req.path()) ?? ""
+        handle_request(req.method(), path)
+    }
+}
+
+pub fn serve_loopback(config: Config) needs {
+    http.App,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+} fails { std.sys.IoError, http.RouteConflict } {
+    let listener = http.listen(config.port)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { std.sys.Signals.close(move signals) ?? () }
+    http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+}

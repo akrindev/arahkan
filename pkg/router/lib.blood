@@ -1,0 +1,31 @@
+namespace arahkan.router
+
+@derive(Copy, Eq, Show)
+pub enum Strategy {
+    PriorityFallback
+    RoundRobin
+    Weighted
+    LowestLatency
+    CostAware
+    QuotaAware
+}
+
+@derive(Eq, Show)
+pub struct Target {
+    pub account_id: str
+    pub provider_id: str
+    pub model_id: str
+    pub dialect: arahkan.domain.Dialect
+}
+
+pub fn select_target_index(targets: [Target], preferred: arahkan.domain.Dialect) -> Option<u64> {
+    if targets.len() == 0 {
+        return .None
+    }
+    for i in 0..targets.len() {
+        if targets[i].dialect == preferred {
+            return .Some(i)
+        }
+    }
+    .Some(0)
+}

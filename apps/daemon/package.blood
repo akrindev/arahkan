@@ -1,0 +1,10 @@
+Package {
+    name: "arahkan.daemon"
+    version: "0.1.0"
+    entry: "arahkan.daemon.main"
+    deps: [
+        Dep { name: "arahkan.domain", caps: [] }
+        Dep { name: "arahkan.gateway", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

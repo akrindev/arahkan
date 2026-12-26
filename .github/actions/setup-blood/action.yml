@@ -1,0 +1,281 @@
+name: Setup Blood Toolchain
+description: Installs pinned Blood v0.0.23 with fail-closed SHA256SUMS.txt verification and partitioned read-only PR caches.
+
+inputs:
+  version:
+    description: Blood compiler version (X.Y.Z, without leading v)
+    required: false
+    default: "0.0.23"
+  installer_ref:
+    description: Pinned anomalyco/blood commit SHA for install.sh and install.ps1
+    required: false
+    default: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+  install_sh_sha256:
+    description: Expected SHA-256 digest of tools/install/install.sh at installer_ref
+    required: false
+    default: "efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3"
+  install_ps1_sha256:
+    description: Expected SHA-256 digest of tools/install/install.ps1 at installer_ref
+    required: false
+    default: "68054b2c7d02595580bd62ad697130fba586b082cade2b52a941c9aac8bab69a"
+  windows_archive_sha256:
+    description: Expected SHA-256 digest of blood-<version>-windows-x86_64.zip
+    required: false
+    default: "5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc"
+  save_caches:
+    description: Whether to save immutable toolchain and package caches on miss (true only on trusted push to main)
+    required: false
+    default: "false"
+
+outputs:
+  cache_dir:
+    description: Resolved BLOOD_CACHE_DIR path
+    value: ${{ steps.paths.outputs.cache_dir }}
+  db_dir:
+    description: Resolved BLOOD_DB path
+    value: ${{ steps.paths.outputs.db_dir }}
+  objs_path:
+    description: Resolved compiled objects cache path
+    value: ${{ steps.paths.outputs.objs_path }}
+  objs_cache_key:
+    description: Cache key for size-capped compiled objects and BLOOD_DB
+    value: ${{ steps.paths.outputs.objs_cache_key }}
+
+runs:
+  using: composite
+  steps:
+    - name: Configure Blood cache and store paths (POSIX)
+      id: paths_posix
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        BLOOD_VER: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        cache_dir="${RUNNER_TEMP}/blood-cache"
+        db_dir="${RUNNER_TEMP}/blood-db"
+        mkdir -p "${cache_dir}/v1/pkgs" "${cache_dir}/objs" "${db_dir}"
+        chmod 700 "${cache_dir}" "${cache_dir}/v1" "${cache_dir}/v1/pkgs" "${cache_dir}/objs" "${db_dir}"
+        {
+          echo "BLOOD_CACHE_DIR=${cache_dir}"
+          echo "BLOOD_CACHE_MAX_GB=2"
+          echo "BLOOD_DB=${db_dir}"
+          echo "BLOOD_TOOLCHAIN_AUTO=0"
+        } >> "$GITHUB_ENV"
+        {
+          echo "cache_dir=${cache_dir}"
+          echo "db_dir=${db_dir}"
+          echo "toolchain_path=${HOME}/.blood/toolchains/v${BLOOD_VER}"
+          echo "pkgs_path=${cache_dir}/v1/pkgs"
+          echo "objs_path=${cache_dir}/objs"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Configure Blood cache and store paths (Windows)
+      id: paths_win
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        BLOOD_VER: ${{ inputs.version }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $cacheDir = "C:\blood-ci-cache"
+        $dbDir = "C:\blood-ci-db"
+        $toolchainDir = "C:\blood-ci-tools\v$($env:BLOOD_VER)"
+        foreach ($d in @($cacheDir, (Join-Path $cacheDir "v1\pkgs"), (Join-Path $cacheDir "objs"), $dbDir)) {
+          New-Item -ItemType Directory -Force -Path $d | Out-Null
+        }
+        @(
+          "BLOOD_CACHE_DIR=$cacheDir",
+          "BLOOD_CACHE_MAX_GB=2",
+          "BLOOD_DB=$dbDir",
+          "BLOOD_TOOLCHAIN_AUTO=0",
+          "BLOOD_WIN_DIRECT_LLD=1"
+        ) | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        @(
+          "cache_dir=$cacheDir",
+          "db_dir=$dbDir",
+          "toolchain_path=$toolchainDir",
+          "pkgs_path=$(Join-Path $cacheDir 'v1\pkgs')",
+          "objs_path=$(Join-Path $cacheDir 'objs')"
+        ) | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+    - name: Export unified path outputs
+      id: paths
+      shell: bash
+      env:
+        POSIX_CACHE: ${{ steps.paths_posix.outputs.cache_dir }}
+        POSIX_DB: ${{ steps.paths_posix.outputs.db_dir }}
+        POSIX_TC: ${{ steps.paths_posix.outputs.toolchain_path }}
+        POSIX_PKGS: ${{ steps.paths_posix.outputs.pkgs_path }}
+        POSIX_OBJS: ${{ steps.paths_posix.outputs.objs_path }}
+        WIN_CACHE: ${{ steps.paths_win.outputs.cache_dir }}
+        WIN_DB: ${{ steps.paths_win.outputs.db_dir }}
+        WIN_TC: ${{ steps.paths_win.outputs.toolchain_path }}
+        WIN_PKGS: ${{ steps.paths_win.outputs.pkgs_path }}
+        WIN_OBJS: ${{ steps.paths_win.outputs.objs_path }}
+        LOCK_HASH: ${{ hashFiles('package.lock') }}
+      run: |
+        set -euo pipefail
+        if [ "${RUNNER_OS}" = "Windows" ]; then
+          cache_dir="$WIN_CACHE"
+          db_dir="$WIN_DB"
+          tc_path="$WIN_TC"
+          pkgs_path="$WIN_PKGS"
+          objs_path="$WIN_OBJS"
+        else
+          cache_dir="$POSIX_CACHE"
+          db_dir="$POSIX_DB"
+          tc_path="$POSIX_TC"
+          pkgs_path="$POSIX_PKGS"
+          objs_path="$POSIX_OBJS"
+        fi
+        objs_key="blood-objs-v1-${RUNNER_OS}-${RUNNER_ARCH}-${{ inputs.version }}-${LOCK_HASH:-nolock}-${GITHUB_SHA}"
+        {
+          echo "cache_dir=${cache_dir}"
+          echo "db_dir=${db_dir}"
+          echo "toolchain_path=${tc_path}"
+          echo "pkgs_path=${pkgs_path}"
+          echo "objs_path=${objs_path}"
+          echo "objs_cache_key=${objs_key}"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Restore immutable Blood toolchain cache (read-only)
+      id: cache_toolchain
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: ${{ steps.paths.outputs.toolchain_path }}
+        key: blood-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}
+
+    - name: Install Blood toolchain on cache miss (POSIX, fail-closed SHA-256)
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        BLOOD_VER: ${{ inputs.version }}
+        INSTALLER_REF: ${{ inputs.installer_ref }}
+        INSTALL_SH_SHA256: ${{ inputs.install_sh_sha256 }}
+      run: |
+        set -euo pipefail
+        root="${HOME}/.blood"
+        tc_dir="${root}/toolchains/v${BLOOD_VER}"
+        if [ ! -x "${tc_dir}/blood" ] || [ ! -s "${tc_dir}/std-store/sysroot.k2" ]; then
+          tmp=$(mktemp -d "${RUNNER_TEMP}/blood-install.XXXXXX")
+          trap 'rm -rf "$tmp"' EXIT
+          url="https://raw.githubusercontent.com/anomalyco/blood/${INSTALLER_REF}/tools/install/install.sh"
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --max-time 30 "$url" -o "${tmp}/install.sh"
+          if command -v sha256sum >/dev/null 2>&1; then
+            got=$(sha256sum "${tmp}/install.sh" | awk '{print tolower($1)}')
+          else
+            got=$(shasum -a 256 "${tmp}/install.sh" | awk '{print tolower($1)}')
+          fi
+          if [ "$got" != "$INSTALL_SH_SHA256" ]; then
+            echo "::error::install.sh SHA-256 mismatch (got ${got}, expected ${INSTALL_SH_SHA256})"
+            exit 1
+          fi
+          sh "${tmp}/install.sh" --version "${BLOOD_VER}" --repo anomalyco/blood --root "${root}"
+        else
+          mkdir -p "${root}/bin"
+          ln -sfn "toolchains/v${BLOOD_VER}" "${root}/default"
+          ln -sfn "../default/blood" "${root}/bin/blood"
+          if [ -x "${tc_dir}/blood-dev" ]; then
+            ln -sfn "../default/blood-dev" "${root}/bin/blood-dev"
+          fi
+        fi
+        echo "${root}/bin" >> "$GITHUB_PATH"
+        "${root}/bin/blood" --version
+
+    - name: Install Blood toolchain on cache miss (Windows, fail-closed SHA-256)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        BLOOD_VER: ${{ inputs.version }}
+        INSTALLER_REF: ${{ inputs.installer_ref }}
+        INSTALL_PS1_SHA256: ${{ inputs.install_ps1_sha256 }}
+        WIN_ARCHIVE_SHA256: ${{ inputs.windows_archive_sha256 }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $installRoot = "C:\blood-ci-tools\v$($env:BLOOD_VER)"
+        $bloodExe = Join-Path $installRoot "bin\blood.exe"
+        if (-not (Test-Path -LiteralPath $bloodExe)) {
+          $tmpDir = Join-Path $env:RUNNER_TEMP "blood-install-$($env:BLOOD_VER)"
+          if (Test-Path -LiteralPath $tmpDir) { Remove-Item -LiteralPath $tmpDir -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+          try {
+            $installer = Join-Path $tmpDir "install.ps1"
+            $url = "https://raw.githubusercontent.com/anomalyco/blood/$($env:INSTALLER_REF)/tools/install/install.ps1"
+            & curl.exe -fsSL --proto '=https' --tlsv1.2 --retry 3 --max-time 30 $url -o $installer
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download install.ps1 ($LASTEXITCODE)" }
+            $got = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($got -ne $env:INSTALL_PS1_SHA256) {
+              throw "install.ps1 SHA-256 mismatch (got $got, expected $($env:INSTALL_PS1_SHA256))"
+            }
+            pwsh -NoProfile -File $installer `
+              -Version $env:BLOOD_VER `
+              -Repo "anomalyco/blood" `
+              -InstallRoot $installRoot `
+              -ExpectedSha256 $env:WIN_ARCHIVE_SHA256 `
+              -NoPathUpdate `
+              -SkipDoctor
+            if ($LASTEXITCODE -ne 0) { throw "install.ps1 failed ($LASTEXITCODE)" }
+          } finally {
+            Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+          }
+        }
+        if (-not (Test-Path -LiteralPath $bloodExe)) {
+          throw "Blood executable missing at $bloodExe"
+        }
+        (Join-Path $installRoot "bin") | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+        & $bloodExe --version
+        if ($LASTEXITCODE -ne 0) { throw "blood --version failed ($LASTEXITCODE)" }
+
+    - name: Save immutable Blood toolchain cache (main push only)
+      if: inputs.save_caches == 'true' && steps.cache_toolchain.outputs.cache-hit != 'true'
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: ${{ steps.paths.outputs.toolchain_path }}
+        key: blood-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}
+
+    - name: Restore locked package cache v1/pkgs (read-only)
+      id: cache_pkgs
+      if: hashFiles('package.lock') != ''
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: ${{ steps.paths.outputs.pkgs_path }}
+        key: blood-pkgs-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}-${{ hashFiles('package.lock') }}
+
+    - name: Restore compiled objects and BLOOD_DB cache (read-only)
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: |
+          ${{ steps.paths.outputs.objs_path }}
+          ${{ steps.paths.outputs.db_dir }}
+        key: ${{ steps.paths.outputs.objs_cache_key }}
+        restore-keys: |
+          blood-objs-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}-${{ hashFiles('package.lock') }}-
+          blood-objs-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}-
+
+    - name: Enforce cache directory permissions and fetch locked packages (POSIX)
+      if: runner.os != 'Windows'
+      shell: bash
+      run: |
+        set -euo pipefail
+        chmod 700 "${BLOOD_CACHE_DIR}" "${BLOOD_DB}"
+        if [ -f package.lock ]; then
+          blood pkg fetch
+        fi
+
+    - name: Fetch locked packages (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        if (Test-Path -LiteralPath "package.lock") {
+          blood pkg fetch
+          if ($LASTEXITCODE -ne 0) { throw "blood pkg fetch failed ($LASTEXITCODE)" }
+        }
+
+    - name: Save locked package cache v1/pkgs (main push only)
+      if: inputs.save_caches == 'true' && hashFiles('package.lock') != '' && steps.cache_pkgs.outputs.cache-hit != 'true'
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: ${{ steps.paths.outputs.pkgs_path }}
+        key: blood-pkgs-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}-${{ hashFiles('package.lock') }}

@@ -1,0 +1,22 @@
+namespace arahkan.protocol
+
+test "classify_path resolves health and OpenAI or Anthropic inference endpoints" {
+    assert classify_path("/health") == .Health
+    assert classify_path("/health?detail=1") == .Health
+    assert classify_path("/v1/chat/completions") == .OpenAiChat
+    assert classify_path("/v1/responses") == .OpenAiResponses
+    assert classify_path("/v1/models") == .OpenAiModels
+    assert classify_path("/v1/embeddings") == .OpenAiEmbeddings
+    assert classify_path("/v1/messages") == .AnthropicMessages
+    assert classify_path("/v1/unknown") == .Unknown
+}
+
+test "dialect_of maps inference endpoints to wire dialects and omits non-inference paths" {
+    assert dialect_of(.OpenAiChat) == .Some(.OpenAiChat)
+    assert dialect_of(.OpenAiResponses) == .Some(.OpenAiResponses)
+    assert dialect_of(.OpenAiModels) == .Some(.OpenAiChat)
+    assert dialect_of(.OpenAiEmbeddings) == .Some(.OpenAiChat)
+    assert dialect_of(.AnthropicMessages) == .Some(.AnthropicMessages)
+    assert dialect_of(.Health) == .None
+    assert dialect_of(.Unknown) == .None
+}
