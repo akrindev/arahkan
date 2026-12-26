@@ -445,17 +445,21 @@ jobs:
           try {
             $resp = $null
             for ($i = 0; $i -lt 30; $i++) {
-              try {
+              if ($proc.HasExited) {
+                throw "Windows daemon exited prematurely during startup (exit code $($proc.ExitCode))"
+              }
+              $ownedListener = Get-NetTCPConnection -LocalAddress "127.0.0.1" -LocalPort 8787 -State Listen -ErrorAction SilentlyContinue |
+                Where-Object { $_.OwningProcess -eq $proc.Id }
+              if ($ownedListener) {
                 $resp = Invoke-RestMethod -Uri "http://127.0.0.1:8787/health" -TimeoutSec 2
                 break
-              } catch {
-                Start-Sleep -Milliseconds 200
               }
+              Start-Sleep -Milliseconds 200
             }
             if ($null -eq $resp -or $resp.status -ne "ok") {
-              throw "Windows daemon failed to answer /health with status ok"
+              throw "Windows daemon (PID $($proc.Id)) failed to answer /health with status ok"
             }
-            Write-Host "Windows /health ok: $($resp | ConvertTo-Json -Compress)"
+            Write-Host "Windows /health ok (PID $($proc.Id)): $($resp | ConvertTo-Json -Compress)"
           } finally {
             if (-not $proc.HasExited) {
               Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue

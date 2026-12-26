@@ -54,6 +54,42 @@ PURE_CORE_PACKAGES = [
 ]
 
 
+def mask_regular_string_preserving_interp(seg: str) -> str:
+    """Masks literal characters in a Blood string while keeping `${...}` expressions visible."""
+    out: list[str] = []
+    i = 0
+    n = len(seg)
+    while i < n:
+        c = seg[i]
+        if c == "\\" and i + 1 < n:
+            out.append("  ")
+            i += 2
+            continue
+        if c == "$" and i + 1 < n and seg[i + 1] == "$":
+            out.append("  ")
+            i += 2
+            continue
+        if c == "$" and i + 1 < n and seg[i + 1] == "{":
+            depth = 1
+            out.append("  ")
+            i += 2
+            while i < n and depth > 0:
+                ch = seg[i]
+                if ch == "{":
+                    depth += 1
+                    out.append(ch)
+                elif ch == "}":
+                    depth -= 1
+                    out.append(" " if depth == 0 else ch)
+                else:
+                    out.append(ch)
+                i += 1
+            continue
+        out.append("\n" if c == "\n" else " ")
+        i += 1
+    return "".join(out)
+
+
 def strip_comments_preserving_strings(text: str, mask_strings: bool = False) -> str:
     """Strips Blood // line comments while respecting regular and raw string literals."""
     out: list[str] = []
@@ -61,7 +97,7 @@ def strip_comments_preserving_strings(text: str, mask_strings: bool = False) -> 
     n = len(text)
     while i < n:
         ch = text[i]
-        # Raw string literal: r#"..."# or r"..."
+        # Raw string literal: r#"..."# or r"..." (no interpolation in Blood raw strings).
         if ch == "r" and i + 1 < n and text[i + 1] in ('"', "#"):
             j = i + 1
             hashes = 0
@@ -85,7 +121,7 @@ def strip_comments_preserving_strings(text: str, mask_strings: bool = False) -> 
                 else:
                     out.append(seg)
                 continue
-        # Regular or triple-quoted string literal.
+        # Regular or triple-quoted string literal (may contain `${...}` expressions).
         if ch == '"':
             start = i
             if text[i : i + 3] == '"""':
@@ -109,7 +145,7 @@ def strip_comments_preserving_strings(text: str, mask_strings: bool = False) -> 
                 seg = text[start:j]
                 i = j
             if mask_strings:
-                out.append("".join("\n" if c == "\n" else " " for c in seg))
+                out.append(mask_regular_string_preserving_interp(seg))
             else:
                 out.append(seg)
             continue
@@ -256,9 +292,9 @@ for rel_path in PURE_CORE_PACKAGES:
     top_level = strip_nested_blocks(pkg_blocks[0])
     if not re.search(r"\bcaps\s*:\s*\[\s*\]", top_level):
         errors.append(f"[ADR 0001] {rel}: pure core package must declare top-level `caps: []`")
-    if re.search(r"\btest_caps\s*:\s*\[[^\]]*\S", top_level):
+    if re.search(r"\btest_caps\s*:\s*\[\s*[^\s\]]", top_level):
         errors.append(f"[ADR 0001] {rel}: pure core package cannot declare non-empty `test_caps`")
-    if re.search(r"\bgrants\s*:\s*\[[^\]]*\S", top_level):
+    if re.search(r"\bgrants\s*:\s*\[\s*[^\s\]]", top_level):
         errors.append(f"[ADR 0001] {rel}: pure core package cannot declare `grants`")
     if re.search(r"\b(?:ffi|allow_ffi|allow_callbacks)\s*:", top_level):
         errors.append(f"[ADR 0001] {rel}: pure core package cannot declare FFI configuration")

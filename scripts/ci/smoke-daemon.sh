@@ -19,6 +19,10 @@ trap cleanup EXIT
 
 ready=0
 for _ in $(seq 1 25); do
+  if ! kill -0 "$pid" 2>/dev/null; then
+    echo "ERROR: arahkan-daemon exited prematurely before serving /health" >&2
+    exit 1
+  fi
   if curl -fsS --max-time 2 "http://127.0.0.1:${PORT}/health" >"$HEALTH_OUT" 2>/dev/null; then
     ready=1
     break

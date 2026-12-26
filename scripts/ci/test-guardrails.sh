@@ -39,7 +39,8 @@ for snippet in \
   'let _ = http.ws_client.connect' \
   'let _ = tls.io.connect' \
   'let _ = std.crypto.sha256' \
-  'let _ = "https://example.com"; let _ = std.crypto.sha256'
+  'let _ = "https://example.com"; let _ = std.crypto.sha256' \
+  'let _ = "${std.crypto.sha256(x)}"'
 do
   setup_clean_fixture "$FIX"
   printf 'namespace arahkan.gateway\npub fn bad() { %s }\n' "$snippet" > "$FIX/pkg/gateway/lib.blood"
@@ -81,6 +82,10 @@ if "$ROOT/scripts/ci/check-adr-guardrails.sh" --root "$FIX" >/dev/null 2>&1; the
 fi
 
 setup_clean_fixture "$FIX"
+printf 'Package {\n    name: "arahkan.router"\n    caps: []\n    test_caps: []\n    grants: []\n}\n' > "$FIX/pkg/router/package.blood"
+"$ROOT/scripts/ci/check-adr-guardrails.sh" --root "$FIX" >/dev/null
+
+setup_clean_fixture "$FIX"
 printf 'Package {\n    name: "arahkan.router"\n    caps: []\n    test_caps: [.Net]\n}\n' > "$FIX/pkg/router/package.blood"
 if "$ROOT/scripts/ci/check-adr-guardrails.sh" --root "$FIX" >/dev/null 2>&1; then
   fail "ADR 0001 guardrail failed to reject non-empty test_caps in pkg/router"
@@ -108,6 +113,10 @@ I am inside a fenced code block and we stay ignored.
 ```text
 I and our inside a 4-backtick fence stay ignored too.
 ```
+````
+
+```text
+We inside a 3-backtick block closed with 4 backticks stays ignored.
 ````
 EOF
 

@@ -79,14 +79,33 @@ WORD_RE = re.compile(r"[A-Za-z][A-Za-z-]*")
 GIT_SCISSORS_RE = re.compile(r"^#\s*-+\s*>8\s*-+\s*$")
 
 
+def strip_fenced_code_blocks(text: str) -> str:
+    """Strips CommonMark fenced code blocks (closing fence >= opening length)."""
+    lines = text.splitlines(keepends=True)
+    out: list[str] = []
+    fence_char = ""
+    fence_len = 0
+    for line in lines:
+        stripped = line.lstrip(" \t")
+        if not fence_char:
+            m = re.match(r"^(`{3,}|~{3,})", stripped)
+            if m:
+                fence = m.group(1)
+                fence_char = fence[0]
+                fence_len = len(fence)
+                continue
+            out.append(line)
+        else:
+            m = re.match(rf"^{re.escape(fence_char)}{{{fence_len},}}[ \t]*\r?\n?$", stripped)
+            if m:
+                fence_char = ""
+                fence_len = 0
+    return "".join(out)
+
+
 def strip_markdown_noise(text: str) -> str:
     """Strips code fences (3+ backticks/tildes), HTML comments, blockquotes, inline code, and URLs."""
-    # Match fenced code blocks with closing fence of at least the opening length.
-    out = re.sub(
-        r"(?ms)^[ \t]*(`{3,}|~{3,})[^\n]*\n.*?^[ \t]*\1[ \t]*$",
-        "",
-        text,
-    )
+    out = strip_fenced_code_blocks(text)
     out = re.sub(r"(?s)<!--.*?-->", "", out)
     out = re.sub(r"(?m)^[ \t]*>.*$", "", out)
     out = re.sub(r"`[^`\n]+`", "", out)
