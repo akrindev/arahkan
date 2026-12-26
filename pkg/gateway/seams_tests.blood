@@ -1,0 +1,160 @@
+namespace arahkan.gateway
+
+@derive(Copy)
+priv enum SeamFixture {
+    Normal
+    SecretFault
+}
+
+priv layer VmSecretFixture(mode: SeamFixture): SecretStore {
+    fn get(secret_ref: str) -> arahkan.domain.SecretBytes fails { SecretError } {
+        let fault: Option<SecretError> = match mode {
+            .Normal => .None
+            .SecretFault => .Some(.Unavailable)
+        }
+        memory_secret_lookup([SecretEntry.from_str("openai:primary", "sk-vm-secret")], fault, secret_ref)?
+    }
+
+    fn put(_secret_ref: str, move secret: arahkan.domain.SecretBytes) fails { SecretError } {
+        arahkan.domain.SecretBytes.zeroize(move secret)
+    }
+
+    fn delete(_secret_ref: str) fails { SecretError } {
+    }
+}
+
+priv layer VmTransportFixture: UpstreamTransport {
+    fn open(req: UpstreamRequest) -> UpstreamStream fails { TransportError } {
+        let ex = MemoryExchange {
+            match_url: "https://api.openai.com/v1/chat/completions",
+            require_headers: [
+                arahkan.domain.HeaderPair { name: "Authorization", value: "Bearer sk-vm-secret" },
+            ],
+            response_head: UpstreamResponseHead {
+                status: 200,
+                content_type: "text/event-stream",
+                headers: [
+                    arahkan.domain.HeaderPair { name: "x-ratelimit-remaining-requests", value: "99" },
+                ],
+            },
+            chunks: [
+                std.bytes.of_str("data: {\"id\":\"1\"}\n\n"),
+                std.bytes.of_str("data: [DONE]\n\n"),
+            ],
+        }
+        memory_transport_open([ex], req)?
+    }
+
+    fn read_chunk(mut stream: UpstreamStream) -> Option<Vec<u8>> fails { TransportError } {
+        UpstreamStream.next_inline(mut stream)?
+    }
+
+    fn close(move stream: UpstreamStream) {
+        UpstreamStream.close_inline(move stream)
+    }
+}
+
+test "shareable SecretStore and UpstreamTransport seams execute cleanly under VM engine" {
+    provide { VmSecretFixture(.Normal), VmTransportFixture } {
+        let secret = SecretStore.get("openai:primary")?
+        defer arahkan.domain.SecretBytes.zeroize(move secret)
+        let bearer = "Bearer ${secret.as_str()?}"
+
+        let req = UpstreamRequest {
+            method: .Post,
+            url: "https://api.openai.com/v1/chat/completions",
+            headers: [
+                arahkan.domain.HeaderPair { name: "Authorization", value: bearer },
+            ],
+            body: std.bytes.of_str(r#"{"model":"gpt-4.1"}"#),
+        }
+        let stream = UpstreamTransport.open(req)?
+        defer UpstreamTransport.close(move stream)
+        assert stream.head.status == 200
+        assert UpstreamTransport.read_chunk(mut stream)? == .Some(std.bytes.of_str("data: {\"id\":\"1\"}\n\n"))
+        assert UpstreamTransport.read_chunk(mut stream)? == .Some(std.bytes.of_str("data: [DONE]\n\n"))
+        assert UpstreamTransport.read_chunk(mut stream)? == .None
+    }
+
+    provide { VmSecretFixture(.SecretFault) } {
+        match (try SecretStore.get("openai:primary")) {
+            .Err(.Unavailable) => ()
+            .Err(_) => assert false
+            .Ok(s) => {
+                arahkan.domain.SecretBytes.zeroize(move s)
+                assert false
+            }
+        }
+    }
+}
+
+@tag("native")
+test "SecretStore.Memory stores, retrieves, deletes, and injects faults" {
+    provide { SecretStore.Memory() } {
+        SecretStore.put("openai:primary", arahkan.domain.SecretBytes.from_str("sk-live-secret"))?
+        {
+            let fetched = SecretStore.get("openai:primary")?
+            defer arahkan.domain.SecretBytes.zeroize(move fetched)
+            assert fetched.as_str()? == "sk-live-secret"
+        }
+
+        SecretStoreCtrl.fail_next(.Unavailable)
+        match (try SecretStore.get("openai:primary")) {
+            .Err(.Unavailable) => ()
+            .Err(_) => assert false
+            .Ok(s) => {
+                arahkan.domain.SecretBytes.zeroize(move s)
+                assert false
+            }
+        }
+
+        SecretStore.delete("openai:primary")?
+        match (try SecretStore.get("openai:primary")) {
+            .Err(.NotFound) => ()
+            .Err(_) => assert false
+            .Ok(s) => {
+                arahkan.domain.SecretBytes.zeroize(move s)
+                assert false
+            }
+        }
+    }
+}
+
+@tag("native")
+test "UpstreamTransport.Memory records outgoing requests and streams scripted chunks" {
+    provide { UpstreamTransport.Memory() } {
+        let head = UpstreamResponseHead {
+            status: 200,
+            content_type: "text/event-stream",
+            headers: [
+                arahkan.domain.HeaderPair { name: "x-ratelimit-remaining-requests", value: "99" },
+            ],
+        }
+        UpstreamTransportCtrl.push_response(
+            head,
+            [
+                std.bytes.of_str("data: {\"id\":\"1\"}\n\n"),
+                std.bytes.of_str("data: [DONE]\n\n"),
+            ],
+        )
+
+        let req = UpstreamRequest {
+            method: .Post,
+            url: "https://api.openai.com/v1/chat/completions",
+            headers: [
+                arahkan.domain.HeaderPair { name: "Content-Type", value: "application/json" },
+            ],
+            body: std.bytes.of_str(r#"{"model":"gpt-4.1"}"#),
+        }
+        let stream = UpstreamTransport.open(req)?
+        defer UpstreamTransport.close(move stream)
+        assert stream.head.status == 200
+        assert UpstreamTransport.read_chunk(mut stream)? == .Some(std.bytes.of_str("data: {\"id\":\"1\"}\n\n"))
+        assert UpstreamTransport.read_chunk(mut stream)? == .Some(std.bytes.of_str("data: [DONE]\n\n"))
+        assert UpstreamTransport.read_chunk(mut stream)? == .None
+
+        let recorded = UpstreamTransportCtrl.recorded_requests()
+        assert recorded.len() == 1
+        assert recorded[0].url == "https://api.openai.com/v1/chat/completions"
+    }
+}

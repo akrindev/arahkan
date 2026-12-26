@@ -1,0 +1,29 @@
+namespace arahkan.domain
+
+@derive(Eq, Show)
+pub struct HeaderPair {
+    pub name: str
+    pub value: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct TokenUsage {
+    pub prompt_tokens: u64 = 0
+    pub completion_tokens: u64 = 0
+    pub total_tokens: u64 = 0
+    pub cached_tokens: u64 = 0
+    pub observed: bool = false
+}
+
+@derive(Eq, Show)
+pub struct PassThroughObservation {
+    pub route_name: str
+    pub provider_id: str
+    pub account_id: str
+    pub model_id: str
+    pub status: u16
+    pub streamed: bool
+    pub response_headers: Vec<HeaderPair>
+    pub usage: TokenUsage
+    pub chunk_count: u64
+}

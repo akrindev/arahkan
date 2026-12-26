@@ -1,36 +1,108 @@
 namespace arahkan.router
 
-test "select_target_index prefers a same-dialect Target before cross-dialect fallbacks" {
-    let targets = [
-        Target {
-            account_id: "acct-anthropic"
-            provider_id: "anthropic"
-            model_id: "claude-sonnet-4"
-            dialect: .AnthropicMessages
-        }
-        Target {
-            account_id: "acct-openai"
-            provider_id: "openai"
-            model_id: "gpt-4.1"
-            dialect: .OpenAiChat
-        }
-    ]
-    assert select_target_index(targets, .OpenAiChat) == .Some(1)
+priv fn sample_config() -> arahkan.domain.GatewayConfig fails { arahkan.domain.ConfigError } {
+    arahkan.domain.parse_config(r#"
+[[providers]]
+id = "openai"
+dialect = "openai_chat"
+base_url = "https://api.openai.com"
+auth_kind = "bearer"
+
+[[providers]]
+id = "anthropic"
+dialect = "anthropic_messages"
+base_url = "https://api.anthropic.com"
+auth_kind = "x_api_key"
+
+[[accounts]]
+id = "acct-disabled"
+provider = "openai"
+secret_ref = "openai:disabled"
+enabled = false
+
+[[accounts]]
+id = "acct-backup"
+provider = "openai"
+secret_ref = "openai:backup"
+
+[[accounts]]
+id = "acct-primary"
+provider = "openai"
+secret_ref = "openai:primary"
+
+[[accounts]]
+id = "acct-claude"
+provider = "anthropic"
+secret_ref = "anthropic:main"
+
+[[routes]]
+name = "chat-default"
+strategy = "priority-fallback"
+
+[[routes.targets]]
+account = "acct-disabled"
+model = "gpt-disabled"
+priority = 1
+
+[[routes.targets]]
+account = "acct-backup"
+model = "gpt-4.1-mini"
+priority = 20
+
+[[routes.targets]]
+account = "acct-primary"
+model = "gpt-4.1"
+priority = 10
+
+[[routes.targets]]
+account = "acct-claude"
+model = "claude-sonnet-4"
+priority = 20
+
+[[routes]]
+name = "all-disabled"
+strategy = "priority-fallback"
+
+[[routes.targets]]
+account = "acct-disabled"
+model = "gpt-disabled"
+priority = 1
+"#)?
 }
 
-test "select_target_index falls back to the first Target when none match the dialect" {
-    let targets = [
-        Target {
-            account_id: "acct-gemini"
-            provider_id: "gemini"
-            model_id: "gemini-2.5-pro"
-            dialect: .Gemini
-        }
-    ]
-    assert select_target_index(targets, .AnthropicMessages) == .Some(0)
+test "resolve_route_targets orders enabled Targets by ascending priority and preserves tie order" {
+    let cfg = sample_config()?
+    let resolved = resolve_route_targets(cfg, "chat-default")?
+    assert resolved.len() == 3
+    assert resolved[0].account_id == "acct-primary"
+    assert resolved[0].model_id == "gpt-4.1"
+    assert resolved[0].priority == 10
+    assert resolved[1].account_id == "acct-backup"
+    assert resolved[1].priority == 20
+    assert resolved[2].account_id == "acct-claude"
+    assert resolved[2].priority == 20
 }
 
-test "select_target_index returns None when no Targets are configured" {
-    let empty: Vec<Target> = []
-    assert select_target_index(empty, .OpenAiChat) == .None
+test "select_primary_target picks highest-priority enabled Target with Provider metadata" {
+    let cfg = sample_config()?
+    let primary = select_primary_target(cfg, "chat-default")?
+    assert primary.account_id == "acct-primary"
+    assert primary.provider_id == "openai"
+    assert primary.base_url == "https://api.openai.com"
+    assert primary.secret_ref == "openai:primary"
+    assert primary.model_id == "gpt-4.1"
+    assert is_same_dialect(.OpenAiChat, primary)
+    assert !is_same_dialect(.AnthropicMessages, primary)
+}
+
+test "resolve_route_targets rejects unknown Routes and routes with only disabled Upstream Accounts" {
+    let cfg = sample_config()?
+    match (try resolve_route_targets(cfg, "nonexistent")) {
+        .Err(.UnknownRoute { route_name }) => assert route_name == "nonexistent"
+        _ => assert false
+    }
+    match (try resolve_route_targets(cfg, "all-disabled")) {
+        .Err(.NoAvailableTargets { route_name }) => assert route_name == "all-disabled"
+        _ => assert false
+    }
 }

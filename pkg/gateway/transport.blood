@@ -1,0 +1,372 @@
+namespace arahkan.gateway
+
+@derive(Copy, Eq, Show)
+pub enum TransportError {
+    BadUrl
+    TlsNotConfigured
+    ConnectFailed
+    ReadFailed
+    InvalidResponse
+    RequestMismatch
+    Closed
+}
+
+@derive(Eq, Show)
+pub struct UpstreamRequest {
+    pub method: http.Method
+    pub url: str
+    pub headers: Vec<arahkan.domain.HeaderPair>
+    pub body: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub struct UpstreamResponseHead {
+    pub status: u16
+    pub content_type: str
+    pub headers: Vec<arahkan.domain.HeaderPair>
+}
+
+pub linear struct UpstreamStream {
+    pub head: UpstreamResponseHead
+    priv open: bool
+    priv chunks: Vec<Vec<u8>>
+    priv next_idx: u64
+    priv tail_err: Option<TransportError>
+}
+
+pub fn UpstreamStream.from_chunks(
+    move head: UpstreamResponseHead,
+    move chunks: Vec<Vec<u8>>,
+    tail_err: Option<TransportError> = .None,
+) -> UpstreamStream {
+    UpstreamStream {
+        head,
+        open: true,
+        chunks,
+        next_idx: 0,
+        tail_err,
+    }
+}
+
+pub fn UpstreamStream.next_inline(mut stream: UpstreamStream) -> Option<Vec<u8>> fails { TransportError } {
+    if !stream.open {
+        fail .Closed
+    }
+    if stream.next_idx < stream.chunks.len() {
+        let idx = stream.next_idx
+        stream.next_idx = idx + 1
+        return .Some(stream.chunks[idx].clone())
+    }
+    if stream.tail_err is .Some(err) {
+        stream.tail_err = .None
+        fail err
+    }
+    .None
+}
+
+pub fn UpstreamStream.close_inline(move stream: UpstreamStream) {
+    let UpstreamStream { .. } = move stream
+}
+
+pub shareable service UpstreamTransport {
+    fn open(req: UpstreamRequest) -> UpstreamStream fails { TransportError }
+    fn read_chunk(mut stream: UpstreamStream) -> Option<Vec<u8>> fails { TransportError }
+    fn close(move stream: UpstreamStream)
+}
+
+pub shareable service UpstreamTransportCtrl {
+    fn push_response(head: UpstreamResponseHead, chunks: Vec<Vec<u8>>)
+    fn push_error(err: TransportError)
+    fn push_stream_error(head: UpstreamResponseHead, chunks: Vec<Vec<u8>>, err: TransportError)
+    fn recorded_requests() -> Vec<UpstreamRequest>
+}
+
+@derive(Eq, Show)
+pub struct MemoryExchange {
+    pub match_url: str = ""
+    pub require_headers: Vec<arahkan.domain.HeaderPair> = []
+    pub require_body_exact: Option<str> = .None
+    pub response_head: UpstreamResponseHead
+    pub chunks: Vec<Vec<u8>>
+    pub open_err: Option<TransportError> = .None
+    pub tail_err: Option<TransportError> = .None
+}
+
+priv fn has_header_exact(headers: [arahkan.domain.HeaderPair], want: arahkan.domain.HeaderPair) -> bool {
+    for h in headers {
+        if h.name.eq_ignore_ascii_case(want.name) && h.value == want.value {
+            return true
+        }
+    }
+    false
+}
+
+pub fn memory_exchange_matches(ex: MemoryExchange, req: UpstreamRequest) -> bool {
+    if !ex.match_url.is_empty() && req.url != ex.match_url {
+        return false
+    }
+    for want in ex.require_headers {
+        if !has_header_exact(req.headers, want) {
+            return false
+        }
+    }
+    if ex.require_body_exact is .Some(expected) {
+        if req.body != std.bytes.of_str(expected) {
+            return false
+        }
+    }
+    true
+}
+
+// Pure scripted exchange matcher shared by zero-capture VM test layers.
+pub fn memory_transport_open(exchanges: [MemoryExchange], req: UpstreamRequest) -> UpstreamStream fails { TransportError } {
+    for ex in exchanges {
+        if memory_exchange_matches(ex, req) {
+            if ex.open_err is .Some(err) {
+                fail err
+            }
+            return UpstreamStream.from_chunks(
+                ex.response_head.clone(),
+                ex.chunks.clone(),
+                ex.tail_err,
+            )
+        }
+    }
+    fail .RequestMismatch
+}
+
+priv enum ScriptedReply {
+    Ok { head: UpstreamResponseHead, chunks: Vec<Vec<u8>>, tail_err: Option<TransportError> }
+    Err { err: TransportError }
+}
+
+priv struct MemoryTransportState {
+    priv queue: Vec<ScriptedReply>
+    priv queue_idx: u64
+    priv recorded: Vec<UpstreamRequest>
+}
+
+priv fn release_memory_transport(move store: std.sync.Shared<std.sync.Mutex<MemoryTransportState>>) {
+    std.sync.Shared.release_mutex(move store)
+}
+
+// Stateful in-memory UpstreamTransport test double recording outgoing requests and streaming scripted chunks.
+pub layer UpstreamTransport.Memory(): UpstreamTransport, UpstreamTransportCtrl {
+    let store: std.sync.Shared<std.sync.Mutex<MemoryTransportState>> = std.sync.Shared.new_mutex(
+        MemoryTransportState {
+            queue: [],
+            queue_idx: 0,
+            recorded: [],
+        },
+    )
+    defer release_memory_transport(move store)
+
+    fn open(req: UpstreamRequest) -> UpstreamStream fails { TransportError } {
+        let selected = std.sync.Shared.with_mutex<MemoryTransportState, Result<ScriptedReply, TransportError>>(store, { mut st =>
+            st.recorded.push(req.clone())
+            if st.queue_idx >= st.queue.len() {
+                return .Err(.ConnectFailed)
+            }
+            let idx = st.queue_idx
+            st.queue_idx += 1
+            .Ok(st.queue[idx].clone())
+        })?
+        match selected {
+            .Err { err } => fail err
+            .Ok { head, chunks, tail_err } => UpstreamStream.from_chunks(move head, move chunks, tail_err)
+        }
+    }
+
+    fn read_chunk(mut stream: UpstreamStream) -> Option<Vec<u8>> fails { TransportError } {
+        UpstreamStream.next_inline(mut stream)?
+    }
+
+    fn close(move stream: UpstreamStream) {
+        UpstreamStream.close_inline(move stream)
+    }
+
+    fn push_response(head: UpstreamResponseHead, chunks: Vec<Vec<u8>>) {
+        std.sync.Shared.with_mutex<MemoryTransportState, ()>(store, { mut st =>
+            st.queue.push(.Ok { head: head.clone(), chunks: chunks.clone(), tail_err: .None })
+        })
+    }
+
+    fn push_error(err: TransportError) {
+        std.sync.Shared.with_mutex<MemoryTransportState, ()>(store, { mut st =>
+            st.queue.push(.Err { err })
+        })
+    }
+
+    fn push_stream_error(head: UpstreamResponseHead, chunks: Vec<Vec<u8>>, err: TransportError) {
+        std.sync.Shared.with_mutex<MemoryTransportState, ()>(store, { mut st =>
+            st.queue.push(.Ok { head: head.clone(), chunks: chunks.clone(), tail_err: .Some(err) })
+        })
+    }
+
+    fn recorded_requests() -> Vec<UpstreamRequest> {
+        std.sync.Shared.with_mutex<MemoryTransportState, Vec<UpstreamRequest>>(store, { st =>
+            st.recorded.clone()
+        })
+    }
+}
+
+priv fn method_str(m: http.Method) -> str {
+    match m {
+        .Get => "GET"
+        .Head => "HEAD"
+        .Post => "POST"
+        .Put => "PUT"
+        .Delete => "DELETE"
+        .Patch => "PATCH"
+        .Options => "OPTIONS"
+        .Connect => "CONNECT"
+        .Trace => "TRACE"
+        .Query => "QUERY"
+    }
+}
+
+priv fn parse_header_lines(raw: str) -> (str, Vec<arahkan.domain.HeaderPair>) {
+    let content_type = ""
+    let headers: Vec<arahkan.domain.HeaderPair> = []
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let colon = try {
+            trimmed.find(":")?
+        } catch {
+            NotFound {} => continue
+        }
+        let name = ""
+        name.push(trimmed[0..colon])
+        let name_trimmed = name.trim()
+        let val = ""
+        val.push(trimmed[colon + 1..trimmed.len()])
+        let val_trimmed = val.trim()
+        if name_trimmed.eq_ignore_ascii_case("content-type") && content_type.is_empty() {
+            content_type = val_trimmed.clone()
+        }
+        headers.push(arahkan.domain.HeaderPair { name: name_trimmed, value: val_trimmed })
+    }
+    (content_type, headers)
+}
+
+priv fn resolve_ipv4_host(host: str) -> std.sys.Ipv4Addr fails { TransportError } {
+    if host.eq_ignore_ascii_case("localhost") {
+        return std.sys.Ipv4Addr.LOCALHOST
+    }
+    try {
+        std.sys.Ipv4Addr.parse(host)?
+    } catch {
+        std.Malformed {} => fail .ConnectFailed
+    }
+}
+
+priv fn build_http1_request(req: UpstreamRequest, parsed: http.Url) -> std.bytes.Bytes {
+    let wire = std.bytes.Bytes.with_capacity(req.body.len() + 256)
+    wire.push_str(method_str(req.method))
+    wire.push_byte(' ')
+    wire.push_str(parsed.target)
+    wire.push_str(" HTTP/1.1\r\nHost: ")
+    wire.push_str(parsed.host)
+    if parsed.port != 80 {
+        wire.push_byte(':')
+        wire.push_u64(parsed.port.to_u64())
+    }
+    wire.push_str("\r\nConnection: close\r\n")
+    let has_cl = false
+    for h in req.headers {
+        if h.name.eq_ignore_ascii_case("host") || h.name.eq_ignore_ascii_case("connection") {
+            continue
+        }
+        if h.name.eq_ignore_ascii_case("content-length") {
+            has_cl = true
+        }
+        wire.push_str(h.name)
+        wire.push_str(": ")
+        wire.push_str(h.value)
+        wire.push_str("\r\n")
+    }
+    if req.body.len() > 0 && !has_cl {
+        wire.push_str("Content-Length: ")
+        wire.push_u64(req.body.len())
+        wire.push_str("\r\n")
+    }
+    wire.push_str("\r\n")
+    if req.body.len() > 0 {
+        wire.push_bytes(req.body.view_of())
+    }
+    wire
+}
+
+// Cleartext HTTP/1.1 upstream transport over std.sys.Net + sans-I/O http.Reader (ADR 0003 compliant).
+// Supports local http:// endpoints (such as Ollama, vLLM, and loopback smoke servers); rejects https://
+// until static rustls-ffi TlsTransport lands.
+pub layer UpstreamTransport.CleartextHttp: UpstreamTransport needs { std.sys.Net } {
+    fn open(req: UpstreamRequest) -> UpstreamStream fails { TransportError } {
+        let parsed = try {
+            http.parse_url(req.url)?
+        } catch {
+            _ => fail .BadUrl
+        }
+        if parsed.scheme is .Https {
+            fail .TlsNotConfigured
+        }
+        let ip = resolve_ipv4_host(parsed.host)?
+        let addr = std.sys.SocketAddr.V4 { ip, port: parsed.port }
+        let fd = try {
+            std.sys.Net.connect(addr, .None)?
+        } catch {
+            _ => fail .ConnectFailed
+        }
+        defer std.sys.Net.close_quiet(move fd)
+
+        let wire = build_http1_request(req, parsed)
+        try {
+            std.sys.Net.send(fd, wire.view_of())?
+        } catch {
+            _ => fail .ConnectFailed
+        }
+
+        let raw = std.bytes.Bytes.new()
+        let max_wire: u64 = 16 * 1024 * 1024 + 64 * 1024
+        loop {
+            if raw.len() >= max_wire {
+                fail .InvalidResponse
+            }
+            let n: u64 = try {
+                std.sys.Net.recv_upto(fd, mut raw, max_wire - raw.len())?
+            } catch {
+                _ => fail .ReadFailed
+            }
+            if n == 0 {
+                break
+            }
+        }
+        let reply = try {
+            http.parse_reply_bounded(raw.view_of(), req.method is .Head, 16 * 1024 * 1024)?
+        } catch {
+            _ => fail .InvalidResponse
+        }
+        let (content_type, headers) = parse_header_lines(reply.headers)
+        let head = UpstreamResponseHead {
+            status: reply.status,
+            content_type,
+            headers,
+        }
+        let chunks: Vec<Vec<u8>> = []
+        if !reply.body.is_empty() {
+            chunks.push(move reply.body)
+        }
+        UpstreamStream.from_chunks(move head, move chunks)
+    }
+
+    fn read_chunk(mut stream: UpstreamStream) -> Option<Vec<u8>> fails { TransportError } {
+        UpstreamStream.next_inline(mut stream)?
+    }
+
+    fn close(move stream: UpstreamStream) {
+        UpstreamStream.close_inline(move stream)
+    }
+}

@@ -1,17 +1,36 @@
 namespace arahkan.gateway
 
-@derive(Copy, Eq, Show)
-pub struct Config {
-    pub port: u16 = arahkan.domain.DEFAULT_BIND_PORT
+@derive(Eq, Show)
+pub enum LoadConfigError {
+    ReadFailed { path: str, message: str }
+    InvalidUtf8 { path: str }
+    InvalidConfig { err: arahkan.domain.ConfigError }
 }
 
-pub fn Config.default() -> Config {
-    Config { port: arahkan.domain.DEFAULT_BIND_PORT }
+pub fn load_config_file(path: str) -> arahkan.domain.GatewayConfig needs { std.sys.Fs } fails { LoadConfigError } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            fail .ReadFailed { path: path.clone(), message: "$kind" }
+        }
+        std.Malformed {} => {
+            fail .InvalidUtf8 { path: path.clone() }
+        }
+    }
+    try {
+        arahkan.domain.parse_config(text)?
+    } catch {
+        err => fail .InvalidConfig { err }
+    }
 }
 
-pub layer App: http.App {
+pub layer GatewayApp(config: arahkan.domain.GatewayConfig): http.App needs { UpstreamTransport, SecretStore } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/health", 0)?
+        b.add(.Get, "/v1/models", 1)?
+        b.add(.Post, "/v1/chat/completions", 2)?
+        b.add(.Post, "/v1/embeddings", 3)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -19,15 +38,12 @@ pub layer App: http.App {
             return answer.into_json_error()
         }
         let path = std.text.from_utf8_slice(req.path()) ?? ""
-        match arahkan.protocol.classify_path(path) {
-            .Health => http.Response.json(200, arahkan.domain.HealthReport.ready())
-            _ => http.Response.status_json(404)
-        }
+        dispatch_request(config, req.method(), path, req.body_bytes()).response
     }
 }
 
-pub fn bind_loopback(config: Config) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
-    http.listen(config.port)?
+pub fn bind_loopback(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    http.listen(port)?
 }
 
 pub fn serve_listener(move listener: std.os.Fd) needs {

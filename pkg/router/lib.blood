@@ -1,21 +1,97 @@
 namespace arahkan.router
 
 @derive(Eq, Show)
-pub struct Target {
-    pub account_id: str
-    pub provider_id: str
-    pub model_id: str
-    pub dialect: arahkan.domain.Dialect
+pub enum RouteError {
+    UnknownRoute { route_name: str }
+    NoAvailableTargets { route_name: str }
 }
 
-pub fn select_target_index(targets: [Target], preferred: arahkan.domain.Dialect) -> Option<u64> {
-    if targets.len() == 0 {
-        return .None
+@derive(Eq, Show)
+pub struct ResolvedTarget {
+    pub route_name: str
+    pub provider_id: str
+    pub dialect: arahkan.domain.Dialect
+    pub base_url: str
+    pub auth_kind: arahkan.domain.AuthKind
+    pub extra_headers: Vec<arahkan.domain.HeaderPair>
+    pub account_id: str
+    pub secret_ref: str
+    pub model_id: str
+    pub priority: u32
+}
+
+priv struct RankedTarget {
+    priv order_idx: u64
+    priv target: ResolvedTarget
+}
+
+pub fn is_same_dialect(client_dialect: arahkan.domain.Dialect, target: ResolvedTarget) -> bool {
+    client_dialect == target.dialect
+}
+
+pub fn resolve_route_targets(
+    config: arahkan.domain.GatewayConfig,
+    route_name: str,
+) -> Vec<ResolvedTarget> fails { RouteError } {
+    let .Some(route) = config.find_route(route_name) else {
+        fail .UnknownRoute { route_name: route_name.clone() }
     }
-    for i in 0..targets.len() {
-        if targets[i].dialect == preferred {
-            return .Some(i)
+    let ranked: Vec<RankedTarget> = []
+    for i in 0..route.targets.len() {
+        let rt = route.targets[i].clone()
+        let .Some(acct) = config.find_account(rt.account_id) else {
+            continue
+        }
+        if !acct.enabled {
+            continue
+        }
+        let .Some(prov) = config.find_provider(acct.provider_id) else {
+            continue
+        }
+        ranked.push(RankedTarget {
+            order_idx: i,
+            target: ResolvedTarget {
+                route_name: route.name.clone(),
+                provider_id: prov.id.clone(),
+                dialect: prov.dialect,
+                base_url: prov.base_url.clone(),
+                auth_kind: prov.auth_kind,
+                extra_headers: prov.extra_headers.clone(),
+                account_id: acct.id.clone(),
+                secret_ref: acct.secret_ref.clone(),
+                model_id: rt.model_id.clone(),
+                priority: rt.priority,
+            },
+        })
+    }
+    if ranked.is_empty() {
+        fail .NoAvailableTargets { route_name: route_name.clone() }
+    }
+    ranked.sort_by { a, b =>
+        if a.target.priority < b.target.priority {
+            .Less
+        } else if a.target.priority > b.target.priority {
+            .Greater
+        } else if a.order_idx < b.order_idx {
+            .Less
+        } else if a.order_idx > b.order_idx {
+            .Greater
+        } else {
+            .Equal
         }
     }
-    .Some(0)
+    let out: Vec<ResolvedTarget> = []
+    for item in move ranked {
+        out.push(move item.target)
+    }
+    out
+}
+
+pub fn select_primary_target(
+    config: arahkan.domain.GatewayConfig,
+    route_name: str,
+) -> ResolvedTarget fails { RouteError } {
+    let resolved = resolve_route_targets(config, route_name)?
+    let primary = resolved[0].clone()
+    primary
 }

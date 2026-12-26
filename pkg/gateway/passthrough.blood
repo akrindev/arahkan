@@ -1,0 +1,410 @@
+namespace arahkan.gateway
+
+pub struct DispatchResult {
+    pub response: http.Response
+    pub observation: Option<arahkan.domain.PassThroughObservation>
+}
+
+priv fn openai_error_response(status: u16, err_type: str, code: str, message: str) -> http.Response {
+    http.Response {
+        status,
+        content_type: "application/json",
+        headers: "",
+        body: .Text(arahkan.protocol.encode_openai_error(err_type, code, message)),
+    }
+}
+
+priv fn starts_with_ascii_ci(text: str, prefix: str) -> bool {
+    if text.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        let a = text.byte(i)
+        let b = prefix.byte(i)
+        let la = if a >= 'A' && a <= 'Z' { a + 32 } else { a }
+        let lb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+priv fn strip_query(request_path: str) -> str {
+    let clean: view str = try {
+        let q = request_path.find("?")?
+        request_path[0..q]
+    } catch {
+        NotFound {} => request_path
+    }
+    let out = ""
+    out.push(clean)
+    out
+}
+
+priv fn is_hop_by_hop_or_sensitive(name: str) -> bool {
+    name.eq_ignore_ascii_case("connection")
+        || name.eq_ignore_ascii_case("keep-alive")
+        || name.eq_ignore_ascii_case("proxy-authenticate")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("te")
+        || name.eq_ignore_ascii_case("trailer")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+        || name.eq_ignore_ascii_case("upgrade")
+        || name.eq_ignore_ascii_case("content-length")
+        || name.eq_ignore_ascii_case("content-type")
+        || name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("set-cookie")
+}
+
+priv fn is_clean_header_value(value: str) -> bool {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == 0 || b == '\r' || b == '\n' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_clean_header_name(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b <= 32 || b >= 127 || b == ':' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn build_client_headers(upstream_headers: [arahkan.domain.HeaderPair], is_sse: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    let has_cache_control = false
+    for h in upstream_headers {
+        if is_hop_by_hop_or_sensitive(h.name) {
+            continue
+        }
+        if !is_clean_header_name(h.name) || !is_clean_header_value(h.value) {
+            continue
+        }
+        if h.name.eq_ignore_ascii_case("cache-control") {
+            has_cache_control = true
+        }
+        out.push_str(h.name)
+        out.push_str(": ")
+        out.push_str(h.value)
+        out.push_str("\r\n")
+    }
+    if is_sse && !has_cache_control {
+        out.push_str("Cache-Control: no-cache\r\n")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn build_upstream_headers(
+    target: arahkan.router.ResolvedTarget,
+    want_stream: bool,
+) -> Vec<arahkan.domain.HeaderPair> needs { SecretStore } fails { SecretError } {
+    let headers: Vec<arahkan.domain.HeaderPair> = [
+        arahkan.domain.HeaderPair { name: "Content-Type", value: "application/json" },
+    ]
+    if want_stream {
+        headers.push(arahkan.domain.HeaderPair { name: "Accept", value: "text/event-stream" })
+    }
+    for h in target.extra_headers {
+        if (target.auth_kind is .Bearer && h.name.eq_ignore_ascii_case("authorization"))
+            || (target.auth_kind is .XApiKey && h.name.eq_ignore_ascii_case("x-api-key"))
+        {
+            continue
+        }
+        headers.push(h.clone())
+    }
+    match target.auth_kind {
+        .None => ()
+        .Bearer => {
+            let secret = SecretStore.get(target.secret_ref)?
+            defer arahkan.domain.SecretBytes.zeroize(move secret)
+            let token = try {
+                secret.as_str()?
+            } catch {
+                std.Malformed {} => fail .InvalidRef
+            }
+            if !is_clean_header_value(token) {
+                fail .InvalidRef
+            }
+            headers.push(arahkan.domain.HeaderPair {
+                name: "Authorization",
+                value: "Bearer $token",
+            })
+        }
+        .XApiKey => {
+            let secret = SecretStore.get(target.secret_ref)?
+            defer arahkan.domain.SecretBytes.zeroize(move secret)
+            let token = try {
+                secret.as_str()?
+            } catch {
+                std.Malformed {} => fail .InvalidRef
+            }
+            if !is_clean_header_value(token) {
+                fail .InvalidRef
+            }
+            headers.push(arahkan.domain.HeaderPair {
+                name: "x-api-key",
+                value: token,
+            })
+        }
+    }
+    headers
+}
+
+priv fn handle_openai_models(config: arahkan.domain.GatewayConfig, method: http.Method) -> DispatchResult {
+    match method {
+        .Get | .Head => {
+            let names: Vec<str> = []
+            for r in config.routes {
+                names.push(r.name.clone())
+            }
+            let body = arahkan.protocol.encode_openai_models_list(names)
+            DispatchResult {
+                response: http.Response {
+                    status: 200,
+                    content_type: "application/json",
+                    headers: "",
+                    body: .Text(move body),
+                },
+                observation: .None,
+            }
+        }
+        _ => DispatchResult {
+            response: http.Response.wrong_method_json("GET, HEAD"),
+            observation: .None,
+        }
+    }
+}
+
+priv fn handle_openai_passthrough(
+    config: arahkan.domain.GatewayConfig,
+    method: http.Method,
+    clean_path: str,
+    body: [u8],
+) -> DispatchResult needs { UpstreamTransport, SecretStore } {
+    if !(method is .Post) {
+        return DispatchResult {
+            response: http.Response.wrong_method_json("POST"),
+            observation: .None,
+        }
+    }
+    let meta = try {
+        arahkan.protocol.parse_openai_request_meta(body)?
+    } catch {
+        arahkan.protocol.Error { status, code, message } => {
+            return DispatchResult {
+                response: openai_error_response(status, "invalid_request_error", code, message),
+                observation: .None,
+            }
+        }
+    }
+
+    let target = try {
+        arahkan.router.select_primary_target(config, meta.model)?
+    } catch {
+        arahkan.router.RouteError.UnknownRoute { route_name } => {
+            return DispatchResult {
+                response: openai_error_response(404, "invalid_request_error", "model_not_found", "Unknown Route '$route_name'"),
+                observation: .None,
+            }
+        }
+        arahkan.router.RouteError.NoAvailableTargets { route_name } => {
+            return DispatchResult {
+                response: openai_error_response(503, "server_error", "no_available_targets", "No enabled Targets available for Route '$route_name'"),
+                observation: .None,
+            }
+        }
+    }
+
+    if !arahkan.router.is_same_dialect(.OpenAiChat, target) {
+        return DispatchResult {
+            response: openai_error_response(
+                501,
+                "invalid_request_error",
+                "unsupported_cross_dialect",
+                "Target '${target.provider_id}/${target.model_id}' requires cross-dialect translation",
+            ),
+            observation: .None,
+        }
+    }
+
+    let rewritten_body = try {
+        arahkan.protocol.rewrite_openai_model_lossless(body, target.model_id)?
+    } catch {
+        arahkan.protocol.Error { status, code, message } => {
+            return DispatchResult {
+                response: openai_error_response(status, "invalid_request_error", code, message),
+                observation: .None,
+            }
+        }
+    }
+
+    let upstream_headers = try {
+        build_upstream_headers(target, meta.stream)?
+    } catch {
+        err => {
+            return DispatchResult {
+                response: openai_error_response(
+                    503,
+                    "server_error",
+                    "credential_unavailable",
+                    "Upstream Account '${target.account_id}' credential could not be resolved ($err)",
+                ),
+                observation: .None,
+            }
+        }
+    }
+
+    let upstream_req = UpstreamRequest {
+        method: .Post,
+        url: "${target.base_url}$clean_path",
+        headers: move upstream_headers,
+        body: move rewritten_body,
+    }
+
+    let stream = try {
+        UpstreamTransport.open(upstream_req)?
+    } catch {
+        err => {
+            return DispatchResult {
+                response: openai_error_response(
+                    502,
+                    "server_error",
+                    "upstream_transport_error",
+                    "Upstream request to Provider '${target.provider_id}' failed ($err)",
+                ),
+                observation: .None,
+            }
+        }
+    }
+    defer UpstreamTransport.close(move stream)
+
+    let status = stream.head.status
+    let upstream_ct = stream.head.content_type.clone()
+    let resp_headers = stream.head.headers.clone()
+    let is_sse = starts_with_ascii_ci(upstream_ct, "text/event-stream")
+
+    let out_bytes = std.bytes.Bytes.new()
+    let sse_parser = http.SseParser.new()
+    let usage = arahkan.domain.TokenUsage {}
+    let chunk_count: u64 = 0
+    let stream_failed = false
+
+    loop {
+        let next_chunk = try {
+            UpstreamTransport.read_chunk(mut stream)?
+        } catch {
+            err => {
+                if chunk_count == 0 {
+                    return DispatchResult {
+                        response: openai_error_response(
+                            502,
+                            "server_error",
+                            "upstream_transport_error",
+                            "Upstream read from Provider '${target.provider_id}' failed ($err)",
+                        ),
+                        observation: .None,
+                    }
+                }
+                stream_failed = true
+                break
+            }
+        }
+        let .Some(chunk) = next_chunk else {
+            break
+        }
+        chunk_count += 1
+        out_bytes.push_bytes(chunk.view_of())
+        if is_sse {
+            let at: u64 = 0
+            loop {
+                let ev_opt = try {
+                    sse_parser.step(chunk.view_of(), mut at)?
+                } catch {
+                    http.BadReply { .. } => break
+                }
+                let .Some(ev) = ev_opt else {
+                    break
+                }
+                arahkan.protocol.tap_sse_usage(mut usage, ev.data)
+            }
+        }
+    }
+
+    if stream_failed && is_sse {
+        let err_json = arahkan.protocol.encode_openai_error(
+            "server_error",
+            "upstream_stream_error",
+            "Upstream stream terminated before completion",
+        )
+        http.sse_event(mut out_bytes, "error", "", err_json)
+    }
+
+    if !is_sse {
+        usage = arahkan.protocol.extract_openai_usage(out_bytes.view_of())
+    }
+
+    let content_type = if upstream_ct.is_empty() {
+        if is_sse { "text/event-stream" } else { "application/json" }
+    } else {
+        upstream_ct
+    }
+    let client_headers = build_client_headers(resp_headers, is_sse)
+    let raw_body = std.bytes.Bytes.into_vec(move out_bytes)
+
+    DispatchResult {
+        response: http.Response {
+            status,
+            content_type,
+            headers: client_headers,
+            body: .Bytes(move raw_body),
+        },
+        observation: .Some(arahkan.domain.PassThroughObservation {
+            route_name: target.route_name,
+            provider_id: target.provider_id,
+            account_id: target.account_id,
+            model_id: target.model_id,
+            status,
+            streamed: is_sse,
+            response_headers: resp_headers,
+            usage,
+            chunk_count,
+        }),
+    }
+}
+
+pub fn dispatch_request(
+    config: arahkan.domain.GatewayConfig,
+    method: http.Method,
+    request_path: str,
+    body: [u8],
+) -> DispatchResult needs { UpstreamTransport, SecretStore } {
+    let clean_path = strip_query(request_path)
+    match arahkan.protocol.classify_path(clean_path) {
+        .Health => match method {
+            .Get | .Head => DispatchResult {
+                response: http.Response.json(200, arahkan.domain.HealthReport.ready()),
+                observation: .None,
+            }
+            _ => DispatchResult {
+                response: http.Response.wrong_method_json("GET, HEAD"),
+                observation: .None,
+            }
+        }
+        .OpenAiModels => handle_openai_models(config, method)
+        .OpenAiChat | .OpenAiEmbeddings => handle_openai_passthrough(config, method, clean_path, body)
+        _ => DispatchResult {
+            response: http.Response.status_json(404),
+            observation: .None,
+        }
+    }
+}

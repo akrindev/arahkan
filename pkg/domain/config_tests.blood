@@ -1,0 +1,135 @@
+namespace arahkan.domain
+
+test "parse_config loads valid arahkan.toml with Providers, Upstream Accounts, Targets, and Routes" {
+    let raw = r#"
+[gateway]
+host = "127.0.0.1"
+port = 8787
+
+[[providers]]
+id = "openai"
+dialect = "openai_chat"
+base_url = "https://api.openai.com/"
+auth_kind = "bearer"
+
+[providers.extra_headers]
+OpenAI-Organization = "org-arahkan"
+
+[[providers]]
+id = "local-ollama"
+dialect = "openai_chat"
+base_url = "http://127.0.0.1:11434"
+auth_kind = "none"
+
+[[accounts]]
+id = "openai-primary"
+provider = "openai"
+secret_ref = "openai:primary"
+label = "Primary"
+
+[[accounts]]
+id = "ollama-local"
+provider = "local-ollama"
+
+[[routes]]
+name = "chat-default"
+strategy = "priority-fallback"
+
+[[routes.targets]]
+account = "ollama-local"
+model = "qwen3:8b"
+priority = 20
+
+[[routes.targets]]
+account = "openai-primary"
+model = "gpt-4.1"
+priority = 10
+"#
+    let cfg = parse_config(raw)?
+    assert cfg.host == "127.0.0.1"
+    assert cfg.port == 8787
+    assert cfg.providers.len() == 2
+    assert cfg.providers[0].id == "openai"
+    assert cfg.providers[0].base_url == "https://api.openai.com"
+    assert cfg.providers[0].auth_kind == .Bearer
+    assert cfg.providers[0].extra_headers.len() == 1
+    assert cfg.providers[0].extra_headers[0].name == "OpenAI-Organization"
+    assert cfg.providers[0].extra_headers[0].value == "org-arahkan"
+    assert cfg.accounts.len() == 2
+    assert cfg.accounts[0].enabled
+    assert cfg.routes.len() == 1
+    assert cfg.routes[0].name == "chat-default"
+    assert cfg.routes[0].targets.len() == 2
+    assert cfg.find_provider("openai") is .Some(_)
+    assert cfg.find_account("openai-primary") is .Some(_)
+    assert cfg.find_route("chat-default") is .Some(_)
+}
+
+test "parse_config rejects malformed TOML with line and column diagnostics" {
+    let res = try parse_config("[gateway\nport = 8787")
+    match res {
+        .Err(err) => {
+            assert err.line >= 1
+            assert err.col >= 1
+            assert err.message.len() > 0
+        }
+        .Ok(_) => assert false
+    }
+}
+
+test "parse_config rejects out-of-range port without trapping" {
+    let too_low = try parse_config("[gateway]\nport = 0\n")
+    assert too_low.is_err()
+    let negative = try parse_config("[gateway]\nport = -5\n")
+    assert negative.is_err()
+    let too_high = try parse_config("[gateway]\nport = 70000\n")
+    assert too_high.is_err()
+}
+
+test "parse_config rejects unknown provider reference, missing secret_ref, CRLF header, and empty route targets" {
+    let unknown_provider = r#"
+[[accounts]]
+id = "acct-1"
+provider = "missing-provider"
+secret_ref = "ref-1"
+"#
+    assert (try parse_config(unknown_provider)).is_err()
+
+    let missing_secret = r#"
+[[providers]]
+id = "openai"
+dialect = "openai_chat"
+base_url = "https://api.openai.com"
+auth_kind = "bearer"
+
+[[accounts]]
+id = "acct-1"
+provider = "openai"
+"#
+    assert (try parse_config(missing_secret)).is_err()
+
+    let bad_header = r#"
+[[providers]]
+id = "openai"
+dialect = "openai_chat"
+base_url = "https://api.openai.com"
+auth_kind = "none"
+
+[providers.extra_headers]
+X-Test = "ok\r\nInjected: yes"
+"#
+    assert (try parse_config(bad_header)).is_err()
+
+    let empty_targets = r#"
+[[routes]]
+name = "empty-route"
+"#
+    assert (try parse_config(empty_targets)).is_err()
+}
+
+test "SecretBytes exposes UTF-8 view and consumes cleanly via zeroize" {
+    let secret = SecretBytes.from_str("sk-test-secret-123")
+    defer SecretBytes.zeroize(move secret)
+    assert secret.len() == 18
+    assert secret.as_str()? == "sk-test-secret-123"
+}

@@ -248,7 +248,7 @@ jobs:
       - name: Run deterministic VM and native tests
         run: |
           set -euo pipefail
-          blood test --engine vm
+          blood test --engine vm --skip-tag native
           blood test --engine native
 
       - name: Build daemon and run loopback /health smoke test
@@ -288,12 +288,13 @@ jobs:
           version: "0.0.23"
           save_caches: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
-      - name: Check, lint, and run VM tests
+      - name: Check, lint, and run VM and native tests
         run: |
           set -euo pipefail
           blood check
           blood lint
-          blood test --engine vm
+          blood test --engine vm --skip-tag native
+          blood test --engine native
 
       - name: Build daemon and run loopback /health smoke test
         run: bash scripts/ci/smoke-daemon.sh target/arahkan-daemon 8787
@@ -407,15 +408,17 @@ jobs:
           version: "0.0.23"
           save_caches: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
-      - name: Check, lint, and run VM tests
+      - name: Check, lint, and run VM and native tests
         run: |
           $ErrorActionPreference = 'Stop'
           blood check
           if ($LASTEXITCODE -ne 0) { throw "blood check failed ($LASTEXITCODE)" }
           blood lint
           if ($LASTEXITCODE -ne 0) { throw "blood lint failed ($LASTEXITCODE)" }
-          blood test --engine vm
+          blood test --engine vm --skip-tag native
           if ($LASTEXITCODE -ne 0) { throw "blood test --engine vm failed ($LASTEXITCODE)" }
+          blood test --engine native
+          if ($LASTEXITCODE -ne 0) { throw "blood test --engine native failed ($LASTEXITCODE)" }
 
       - name: Build daemon, verify PE32+ without MinGW imports, and run /health smoke test
         run: |
