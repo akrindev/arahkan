@@ -1,0 +1,29 @@
+name: Package Gateway preview
+description: Packages a daemon that passed its platform smoke test.
+inputs:
+  platform:
+    description: Release platform identifier
+    required: true
+  binary:
+    description: Path to the tested daemon executable
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Package executable and starter configuration
+      shell: bash
+      env:
+        PREVIEW_PYTHON: ${{ runner.os == 'Windows' && 'python' || 'python3' }}
+        RELEASE_PLATFORM: ${{ inputs.platform }}
+        RELEASE_BINARY: ${{ inputs.binary }}
+      run: |
+        "$PREVIEW_PYTHON" scripts/ci/gateway-preview.py package "$RELEASE_PLATFORM" "$RELEASE_BINARY" gateway-preview
+
+    - name: Upload release archive and checksum
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: gateway-preview-${{ inputs.platform }}
+        path: gateway-preview/*
+        if-no-files-found: error
+        compression-level: 0
+        retention-days: 7

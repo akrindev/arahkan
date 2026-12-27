@@ -13,8 +13,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  # GitHub keeps one pending run per group. Each main push needs its own release run.
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  ARAHKAN_PREVIEW_BUILD: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
 
 jobs:
   scope:
@@ -158,10 +162,10 @@ jobs:
           LC_ALL=C grep -aizvE -e '^(pkg/platform-shell-windows/|pkg/platform-android/|apps/android/|apps/web/|scripts/ci/check-(adr-guardrails\.sh|voice\.py)$|scripts/ci/test-guardrails\.sh$|\.githooks/)' -- "$CODE_FILE" > "$MACOS_FILE" 2>/dev/null || true
           LC_ALL=C grep -aizvE -e '^(pkg/platform-shell-macos/|pkg/platform-android/|apps/android/|apps/web/|scripts/ci/check-(adr-guardrails\.sh|voice\.py)$|scripts/ci/test-guardrails\.sh$|\.githooks/)' -- "$CODE_FILE" > "$WIN_FILE" 2>/dev/null || true
 
-          if match_scope "$MACOS_FILE" -e '^(workspace\.blood$|package\.lock$|pkg/|apps/|native/|scripts/build-tls-ffi\.(sh|ps1)$|\.github/(actions/setup-blood/|workflows/ci\.yml$)|scripts/ci/smoke-daemon\.sh$)'; then
+          if match_scope "$MACOS_FILE" -e '^(workspace\.blood$|package\.lock$|pkg/|apps/|native/|scripts/build-tls-ffi\.(sh|ps1)$|\.github/(actions/(setup-blood|package-gateway)/|workflows/ci\.yml$)|scripts/ci/(smoke-daemon\.sh|gateway-preview\.py)$)'; then
             OUT_MACOS=true
           fi
-          if match_scope "$WIN_FILE" -e '^(\.gitattributes$|workspace\.blood$|package\.lock$|pkg/|apps/|native/|scripts/build-tls-ffi\.(sh|ps1)$|\.github/(actions/setup-blood/|workflows/ci\.yml$))'; then
+          if match_scope "$WIN_FILE" -e '^(\.gitattributes$|workspace\.blood$|package\.lock$|pkg/|apps/|native/|scripts/build-tls-ffi\.(sh|ps1)$|\.github/(actions/(setup-blood|package-gateway)/|workflows/ci\.yml$)|scripts/ci/gateway-preview\.py$)'; then
             OUT_WINDOWS=true
           fi
 
@@ -220,11 +224,13 @@ jobs:
         run: bash scripts/ci/test-guardrails.sh
 
   linux:
-    name: Linux check, lint, test, and smoke (ubuntu-24.04)
+    name: Linux check, lint, test, and smoke (ubuntu-26.04)
     needs: [scope]
     if: always() && needs.scope.result == 'success' && needs.scope.outputs.code == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
+    outputs:
+      preview_version: ${{ steps.preview.outputs.version }}
     env:
       BLOOD_TEST_TIMEOUT_MS: "120000"
     steps:
@@ -243,7 +249,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: pkg/tls-ffi/vendor/lib/libarahkan_tls_ffi.a
-          key: tls-ffi-linux-${{ runner.arch }}-${{ hashFiles('native/arahkan-tls-ffi/Cargo.toml', 'native/arahkan-tls-ffi/Cargo.lock', 'native/arahkan-tls-ffi/src/**', 'native/arahkan-tls-ffi/include/**', 'scripts/build-tls-ffi.sh') }}
+          key: tls-ffi-ubuntu26-${{ runner.arch }}-${{ hashFiles('native/arahkan-tls-ffi/Cargo.toml', 'native/arahkan-tls-ffi/Cargo.lock', 'native/arahkan-tls-ffi/src/**', 'native/arahkan-tls-ffi/include/**', 'scripts/build-tls-ffi.sh') }}
 
       - name: Build arahkan-tls-ffi static archive
         if: steps.tls-ffi-cache.outputs.cache-hit != 'true'
@@ -268,8 +274,23 @@ jobs:
           blood test --engine vm --skip-tag native
           blood test --engine native
 
+      - name: Stamp Gateway preview version
+        id: preview
+        if: env.ARAHKAN_PREVIEW_BUILD == 'true'
+        shell: bash
+        run: python3 scripts/ci/gateway-preview.py stamp
+
       - name: Build daemon and run loopback /health smoke test
+        env:
+          BLOOD_CPU: generic
         run: bash scripts/ci/smoke-daemon.sh target/arahkan-daemon 8787
+
+      - name: Package Gateway preview
+        if: env.ARAHKAN_PREVIEW_BUILD == 'true'
+        uses: ./.github/actions/package-gateway
+        with:
+          platform: linux-x64
+          binary: target/arahkan-daemon
 
       - name: Prune compiled object cache (main push only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -285,10 +306,10 @@ jobs:
           key: ${{ steps.blood.outputs.objs_cache_key }}
 
   macos:
-    name: macOS check, lint, test, and smoke (macos-15)
+    name: macOS check, lint, test, and smoke (macos-26)
     needs: [scope]
     if: always() && needs.scope.result == 'success' && needs.scope.outputs.macos == 'true'
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 25
     env:
       BLOOD_JOBS: "2"
@@ -309,7 +330,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: pkg/tls-ffi/vendor/lib/libarahkan_tls_ffi.a
-          key: tls-ffi-macos-${{ runner.arch }}-${{ hashFiles('native/arahkan-tls-ffi/Cargo.toml', 'native/arahkan-tls-ffi/Cargo.lock', 'native/arahkan-tls-ffi/src/**', 'native/arahkan-tls-ffi/include/**', 'scripts/build-tls-ffi.sh') }}
+          key: tls-ffi-macos26-${{ runner.arch }}-${{ hashFiles('native/arahkan-tls-ffi/Cargo.toml', 'native/arahkan-tls-ffi/Cargo.lock', 'native/arahkan-tls-ffi/src/**', 'native/arahkan-tls-ffi/include/**', 'scripts/build-tls-ffi.sh') }}
 
       - name: Build arahkan-tls-ffi static archive
         if: steps.tls-ffi-cache.outputs.cache-hit != 'true'
@@ -354,8 +375,21 @@ jobs:
           blood test --engine vm --skip-tag native
           blood test --engine native
 
+      - name: Stamp Gateway preview version
+        id: preview
+        if: env.ARAHKAN_PREVIEW_BUILD == 'true'
+        shell: bash
+        run: python3 scripts/ci/gateway-preview.py stamp
+
       - name: Build daemon and run loopback /health smoke test
         run: bash scripts/ci/smoke-daemon.sh target/arahkan-daemon 8787
+
+      - name: Package Gateway preview
+        if: env.ARAHKAN_PREVIEW_BUILD == 'true'
+        uses: ./.github/actions/package-gateway
+        with:
+          platform: macos-arm64
+          binary: target/arahkan-daemon
 
       - name: Prune compiled object cache (main push only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -371,10 +405,10 @@ jobs:
           key: ${{ steps.blood.outputs.objs_cache_key }}
 
   windows:
-    name: Windows check, lint, test, and smoke (windows-2025)
+    name: Windows check, lint, test, and smoke (windows-2025-vs2026)
     needs: [scope]
     if: always() && needs.scope.result == 'success' && needs.scope.outputs.windows == 'true'
-    runs-on: windows-2025
+    runs-on: windows-2025-vs2026
     timeout-minutes: 30
     env:
       BLOOD_WIN_DIRECT_LLD: "1"
@@ -413,7 +447,7 @@ jobs:
             }
           }
 
-      - name: Locate MSVC, Windows 11 SDK, and preinstalled LLVM 20.1.8
+      - name: Locate MSVC, Windows 11 SDK, and preinstalled LLVM
         run: |
           $ErrorActionPreference = 'Stop'
           $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -453,8 +487,8 @@ jobs:
           $clangVer = (& $clangExe --version | Select-Object -First 1)
           if ($LASTEXITCODE -ne 0) { throw "clang.exe --version failed ($LASTEXITCODE)" }
           Write-Host "Preinstalled LLVM: $clangVer"
-          if ($clangVer -notmatch "version\s+20\.") {
-            throw "Expected preinstalled LLVM 20.x at $clangExe, got: $clangVer"
+          if ($clangVer -notmatch "version\s+(\d+)" -or [int]$Matches[1] -lt 16) {
+            throw "Expected LLVM 16 or later at $clangExe, got: $clangVer"
           }
           "BLOOD_CC=$clangExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
@@ -470,7 +504,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: pkg/tls-ffi/vendor/lib/arahkan_tls_ffi.lib
-          key: tls-ffi-windows-${{ runner.arch }}-${{ hashFiles('native/arahkan-tls-ffi/Cargo.toml', 'native/arahkan-tls-ffi/Cargo.lock', 'native/arahkan-tls-ffi/src/**', 'native/arahkan-tls-ffi/include/**', 'scripts/build-tls-ffi.ps1') }}
+          key: tls-ffi-win25-vs2026-${{ runner.arch }}-${{ hashFiles('native/arahkan-tls-ffi/Cargo.toml', 'native/arahkan-tls-ffi/Cargo.lock', 'native/arahkan-tls-ffi/src/**', 'native/arahkan-tls-ffi/include/**', 'scripts/build-tls-ffi.ps1') }}
 
       - name: Build arahkan-tls-ffi static archive
         if: steps.tls-ffi-cache.outputs.cache-hit != 'true'
@@ -495,6 +529,11 @@ jobs:
           blood test --engine native
           if ($LASTEXITCODE -ne 0) { throw "blood test --engine native failed ($LASTEXITCODE)" }
 
+      - name: Stamp Gateway preview version
+        id: preview
+        if: env.ARAHKAN_PREVIEW_BUILD == 'true'
+        run: python scripts/ci/gateway-preview.py stamp
+
       - name: Build daemon, verify PE32+ without MinGW imports, and run /health smoke test
         run: |
           $ErrorActionPreference = 'Stop'
@@ -503,6 +542,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "blood build failed ($LASTEXITCODE)" }
 
           $exe = (Resolve-Path "target/arahkan-daemon.exe").Path
+          if ($env:ARAHKAN_PREVIEW_VERSION) {
+            $version = & $exe --version
+            if ($LASTEXITCODE -ne 0 -or $version -ne "arahkan-daemon $($env:ARAHKAN_PREVIEW_VERSION)") {
+              throw "Unexpected daemon version: $version"
+            }
+          }
           $bytes = [System.IO.File]::ReadAllBytes($exe)
           $peOff = [System.BitConverter]::ToInt32($bytes, 0x3C)
           $machine = [System.BitConverter]::ToUInt16($bytes, $peOff + 4)
@@ -537,6 +582,9 @@ jobs:
             if ($null -eq $resp -or $resp.status -ne "ok") {
               throw "Windows daemon (PID $($proc.Id)) failed to answer /health with status ok"
             }
+            if ($env:ARAHKAN_PREVIEW_VERSION -and $resp.version -ne $env:ARAHKAN_PREVIEW_VERSION) {
+              throw "Expected preview version $env:ARAHKAN_PREVIEW_VERSION, got $($resp.version)"
+            }
             Write-Host "Windows /health ok (PID $($proc.Id)): $($resp | ConvertTo-Json -Compress)"
           } finally {
             if (-not $proc.HasExited) {
@@ -544,6 +592,13 @@ jobs:
               $proc.WaitForExit(5000) | Out-Null
             }
           }
+
+      - name: Package Gateway preview
+        if: env.ARAHKAN_PREVIEW_BUILD == 'true'
+        uses: ./.github/actions/package-gateway
+        with:
+          platform: windows-x64
+          binary: target/arahkan-daemon.exe
 
       - name: Prune compiled object cache (main push only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -638,3 +693,77 @@ jobs:
           fi
 
           exit "$fail"
+
+  publish-gateway-preview:
+    name: Publish versioned Gateway preview
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [ci-merge-gate, linux, macos, windows]
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci
+
+      - name: Retrieve the tested build archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: gateway-preview-*
+          path: gateway-preview
+          merge-multiple: true
+          digest-mismatch: error
+
+      - name: Verify platform checksums
+        run: python3 scripts/ci/gateway-preview.py verify gateway-preview
+
+      - name: Attest Gateway release assets
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            gateway-preview/*.tar.gz
+            gateway-preview/*.zip
+            gateway-preview/SHA256SUMS.txt
+
+      - name: Publish the verified prerelease
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.linux.outputs.preview_version }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-preview\.[1-9][0-9]*$ ]]; then
+            echo "::error::Missing or invalid Gateway preview version"
+            exit 1
+          fi
+
+          tag="v${RELEASE_VERSION}"
+          repo="$GITHUB_REPOSITORY"
+          details="$RUNNER_TEMP/gateway-release.json"
+          if existing_head=$(gh api "repos/$repo/commits/$tag" --jq .sha 2>/dev/null); then
+            [[ "$existing_head" == "$GITHUB_SHA" ]] || { echo "::error::Release tag $tag points at another commit"; exit 1; }
+          fi
+
+          if gh release view "$tag" --repo "$repo" --json isDraft,targetCommitish,assets > "$details" 2>/dev/null; then
+            if jq -e '.isDraft == false' "$details" >/dev/null; then
+              [[ "$(gh api "repos/$repo/commits/$tag" --jq .sha)" == "$GITHUB_SHA" ]]
+              jq -e '([.assets[].name] | sort) == ["SHA256SUMS.txt","arahkan-linux-x64.tar.gz","arahkan-macos-arm64.tar.gz","arahkan-windows-x64.zip"]' "$details" >/dev/null
+              echo "$tag is already published"
+              exit 0
+            fi
+            [[ "$(jq -r .targetCommitish "$details")" == "$GITHUB_SHA" ]]
+          else
+            gh release create "$tag" --repo "$repo" --target "$GITHUB_SHA" \
+              --title "Arahkan $tag" --notes "Gateway preview for commit $GITHUB_SHA." \
+              --draft --prerelease --latest=false
+          fi
+
+          gh release upload "$tag" --repo "$repo" --clobber \
+            gateway-preview/*.tar.gz gateway-preview/*.zip gateway-preview/SHA256SUMS.txt
+          gh release edit "$tag" --repo "$repo" --draft=false --latest=false
+          [[ "$(gh api "repos/$repo/commits/$tag" --jq .sha)" == "$GITHUB_SHA" ]]

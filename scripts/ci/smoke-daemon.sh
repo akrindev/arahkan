@@ -66,6 +66,10 @@ fi
 cat "$HEALTH_OUT"
 echo ""
 grep -q '"status":"ok"' "$HEALTH_OUT"
+if [[ -n "${ARAHKAN_PREVIEW_VERSION:-}" ]]; then
+  grep -Fq "\"version\":\"${ARAHKAN_PREVIEW_VERSION}\"" "$HEALTH_OUT"
+  [[ "$("$BIN" --version)" == "arahkan-daemon ${ARAHKAN_PREVIEW_VERSION}" ]]
+fi
 
 head_code=$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' -I "http://127.0.0.1:${PORT}/health")
 if [ "$head_code" != "200" ]; then

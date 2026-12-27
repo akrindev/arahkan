@@ -5,7 +5,7 @@ inputs:
   installer_ref:
     description: Pinned anomalyco/blood commit SHA for install.sh and install.ps1
     required: false
-    default: "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a"
+    default: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
   install_sh_sha256:
     description: Expected SHA-256 digest of tools/install/install.sh at installer_ref
     required: false
@@ -17,7 +17,7 @@ inputs:
   windows_archive_sha256:
     description: Expected SHA-256 digest of blood-<version>-windows-x86_64.zip
     required: false
-    default: "4ccd1918b849cb54553112a2b00e8241a4e9b2b5f195dd6adef20937a86e1ab2"
+    default: "5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914"
   save_caches:
     description: Whether to save immutable toolchain and package caches on miss (true only on trusted push to main)
     required: false
