@@ -184,4 +184,115 @@ if python3 "$ROOT/scripts/ci/check-voice.py" --base-sha main >/dev/null 2>&1; th
   fail "voice check failed to reject unpaired --base-sha"
 fi
 
+# 5. CI release jobs guard against transitive skips from PR-only voice-check.
+python3 - "$ROOT/.github/workflows/ci.yml" <<'PY'
+import pathlib
+import re
+import sys
+
+lines = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+jobs = {}
+in_jobs = False
+current = None
+i = 0
+while i < len(lines):
+    line = lines[i]
+    if not in_jobs:
+        if line == "jobs:":
+            in_jobs = True
+        i += 1
+        continue
+    if line and not line.startswith((" ", "\t", "#")):
+        break
+    job_match = re.match(r"^  ([A-Za-z0-9_-]+):\s*(?:#.*)?$", line)
+    if job_match:
+        current = job_match.group(1)
+        jobs[current] = {"needs": [], "if": ""}
+        i += 1
+        continue
+    if current is None:
+        i += 1
+        continue
+    needs_match = re.match(r"^    needs:\s*(.*)$", line)
+    if needs_match:
+        raw = needs_match.group(1).split("#", 1)[0].strip()
+        if raw.startswith("[") and raw.endswith("]"):
+            jobs[current]["needs"] = [x.strip() for x in raw[1:-1].split(",") if x.strip()]
+        elif raw:
+            jobs[current]["needs"] = [raw]
+        else:
+            j = i + 1
+            items = []
+            while j < len(lines):
+                item = re.match(r"^      -\s*([A-Za-z0-9_-]+)\s*(?:#.*)?$", lines[j])
+                if not item:
+                    break
+                items.append(item.group(1))
+                j += 1
+            jobs[current]["needs"] = items
+            i = j - 1
+        i += 1
+        continue
+    if_match = re.match(r"^    if:\s*(.*)$", line)
+    if if_match:
+        raw = if_match.group(1).strip()
+        if raw in (">", ">-", "|", "|-"):
+            parts = []
+            j = i + 1
+            while j < len(lines):
+                nxt = lines[j]
+                if not nxt.strip():
+                    j += 1
+                    continue
+                if re.match(r"^      +", nxt):
+                    parts.append(nxt.strip())
+                    j += 1
+                else:
+                    break
+            jobs[current]["if"] = " ".join(parts)
+            i = j - 1
+        else:
+            jobs[current]["if"] = raw
+    i += 1
+
+def require_job(name, required_needs, required_clauses):
+    if name not in jobs:
+        raise SystemExit(f"FAIL: missing CI job {name}")
+    job = jobs[name]
+    missing_needs = [dep for dep in required_needs if dep not in job["needs"]]
+    if missing_needs:
+        raise SystemExit(f"FAIL: {name} missing needs: {missing_needs}")
+    cond = re.sub(r"\s+", " ", job["if"])
+    for clause in required_clauses:
+        if clause not in cond:
+            raise SystemExit(f"FAIL: {name} condition missing {clause!r} (got: {cond!r})")
+
+gateway_needs = ["ci-merge-gate", "linux", "macos", "windows", "npm-package"]
+require_job(
+    "publish-gateway-preview",
+    gateway_needs,
+    [
+        "always()",
+        "!cancelled()",
+        "github.event_name == 'push'",
+        "github.ref == 'refs/heads/main'",
+        *[f"needs.{dep}.result == 'success'" for dep in gateway_needs],
+    ],
+)
+
+npm_needs = ["publish-gateway-preview", "linux"]
+require_job(
+    "publish-npm-preview",
+    npm_needs,
+    [
+        "always()",
+        "!cancelled()",
+        "github.event_name == 'push'",
+        "github.ref == 'refs/heads/main'",
+        "vars.PUBLISH_NPM == 'true'",
+        *[f"needs.{dep}.result == 'success'" for dep in npm_needs],
+    ],
+)
+PY
+
 echo "ok: all ADR guardrail and voice self-tests passed"

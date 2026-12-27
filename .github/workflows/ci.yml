@@ -754,10 +754,21 @@ jobs:
 
           exit "$fail"
 
+  # Guard with always() && !cancelled() because ci-merge-gate transitively needs the
+  # PR-only voice-check job, whose skipped status on push to main makes implicit
+  # success() evaluate to false.
   publish-gateway-preview:
     name: Publish versioned Gateway preview
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [ci-merge-gate, linux, macos, windows]
+    needs: [ci-merge-gate, linux, macos, windows, npm-package]
+    if: >-
+      always() && !cancelled() &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      needs.ci-merge-gate.result == 'success' &&
+      needs.linux.result == 'success' &&
+      needs.macos.result == 'success' &&
+      needs.windows.result == 'success' &&
+      needs.npm-package.result == 'success'
     runs-on: ubuntu-slim
     timeout-minutes: 10
     environment: release
@@ -845,8 +856,14 @@ jobs:
 
   publish-npm-preview:
     name: Publish the Bun CLI to npm
-    if: vars.PUBLISH_NPM == 'true'
     needs: [publish-gateway-preview, linux]
+    if: >-
+      always() && !cancelled() &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      vars.PUBLISH_NPM == 'true' &&
+      needs.publish-gateway-preview.result == 'success' &&
+      needs.linux.result == 'success'
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     environment: release
