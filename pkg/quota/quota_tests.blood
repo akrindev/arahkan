@@ -385,17 +385,36 @@ test "Model pricing keeps missing rates distinct from explicit zero across Limit
 
 test "Local dialect overrides use automatic quota headers until a parser is explicitly configured" {
     let compiled = compiled_in_limit_feed()
+    let remote = parse_and_validate_remote_limit_feed(r#"{"schema_version":1,"providers":[{"provider_id":"anthropic","display_name":"Anthropic","models":[]}]}"#)?
     let local = arahkan.domain.ProviderConfig {
         id: "anthropic", dialect: .OpenAiChat, base_url: "http://127.0.0.1:8080",
     }
     let inverse = arahkan.domain.ProviderConfig {
         id: "openai", dialect: .AnthropicMessages, base_url: "http://127.0.0.1:8080",
     }
-    let automatic = resolve_limit_feed(compiled, .None, [], [local.clone(), inverse])?
+    let automatic = resolve_limit_feed(compiled, .Some(remote), [], [local.clone(), inverse])?
     assert find_quota_header_parser(automatic, "anthropic").is_none()
     assert find_quota_header_parser(automatic, "openai").is_none()
     local.quota_headers = .Some(.OpenAi)
     let explicit = resolve_limit_feed(compiled, .None, [], [local])?
+    assert find_quota_header_parser(explicit, "anthropic") == .Some(.OpenAi)
+}
+
+test "Local dialect overrides preserve explicit remote quota parsers" {
+    let compiled = compiled_in_limit_feed()
+    let remote = parse_and_validate_remote_limit_feed(r#"{"schema_version":1,"providers":[{"provider_id":"anthropic","display_name":"Anthropic","quota_headers":"Disabled","models":[]},{"provider_id":"openai","display_name":"OpenAI","quota_headers":"OpenAi","models":[]}]}"#)?
+    let local = arahkan.domain.ProviderConfig {
+        id: "anthropic", dialect: .OpenAiChat, base_url: "http://127.0.0.1:8080",
+    }
+    let inverse = arahkan.domain.ProviderConfig {
+        id: "openai", dialect: .AnthropicMessages, base_url: "http://127.0.0.1:8080",
+    }
+    let resolved = resolve_limit_feed(compiled, .Some(remote.clone()), [], [local.clone(), inverse])?
+    assert find_quota_header_parser(resolved, "anthropic") == .Some(.Disabled)
+    assert find_quota_header_parser(resolved, "openai") == .Some(.OpenAi)
+
+    local.quota_headers = .Some(.OpenAi)
+    let explicit = resolve_limit_feed(compiled, .Some(remote), [], [local])?
     assert find_quota_header_parser(explicit, "anthropic") == .Some(.OpenAi)
 }
 

@@ -355,8 +355,6 @@ priv fn apply_local_provider(mut providers: Vec<LimitFeedProvider>, local: arahk
     let index = ensure_provider(mut providers, local.id)
     if local.quota_headers is .Some(parser) {
         providers[index].quota_headers = .Some(parser)
-    } else if arahkan.domain.builtin_provider(local.id) is .Some(builtin) && local.dialect != builtin.dialect {
-        providers[index].quota_headers = .None
     }
     if local.models.is_empty() {
         return
@@ -446,6 +444,13 @@ pub fn resolve_limit_feed(
     local_providers: [arahkan.domain.ProviderConfig] = [],
 ) -> LimitFeedV1 fails { Error } {
     let resolved = compiled.clone()
+    // A local dialect change invalidates the compiled parser default.
+    for local in local_providers {
+        let .Some(builtin) = arahkan.domain.builtin_provider(local.id) else { continue }
+        if local.dialect != builtin.dialect && find_provider_idx(resolved.providers, local.id) is .Some(index) {
+            resolved.providers[index].quota_headers = .None
+        }
+    }
     if cached_remote is .Some(rem) {
         if rem.updated_at_ms > resolved.updated_at_ms {
             resolved.updated_at_ms = rem.updated_at_ms
