@@ -524,3 +524,127 @@ test "GatewayApp wires stateful SecretStore.Memory and UpstreamTransport.Memory 
         }
     }
 }
+
+priv layer EmptyChunkFailoverTransport: UpstreamTransport {
+    fn open(req: UpstreamRequest, move auth: UpstreamAuth) -> UpstreamStream fails { TransportError } {
+        defer UpstreamAuth.zeroize(move auth)
+        let body_str = std.text.from_utf8_slice(req.body.view_of()) ?? ""
+        if body_str.contains("\"gpt-4.1\"") {
+            return UpstreamStream.from_chunks(
+                UpstreamResponseHead {
+                    status: 200,
+                    content_type: "text/event-stream",
+                    headers: [],
+                },
+                [[]],
+                .Some(.ReadFailed),
+            )
+        }
+        UpstreamStream.from_chunks(
+            UpstreamResponseHead {
+                status: 200,
+                content_type: "application/json",
+                headers: [arahkan.domain.HeaderPair { name: "x-provider", value: "backup-after-empty" }],
+            },
+            [std.bytes.of_str(r#"{"id":"ok-after-empty","usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"#)],
+        )
+    }
+
+    fn read_chunk(mut stream: UpstreamStream) -> Option<Vec<u8>> fails { TransportError } {
+        UpstreamStream.next_inline(mut stream)?
+    }
+
+    fn close(move stream: UpstreamStream) {
+        UpstreamStream.close_inline(move stream)
+    }
+}
+
+test "POST /v1/chat/completions fails over to next priority Target after empty chunk followed by ReadFailed" {
+    let config = test_gateway_config()?
+    let req_body = std.bytes.of_str(r#"{"model":"chat-default","messages":[]}"#)
+    provide { GatewayVmSecrets(.ChatPriorityFailover), EmptyChunkFailoverTransport } {
+        let res = dispatch_request(config, .Post, "/v1/chat/completions", req_body)
+        assert res.response.status == 200
+        assert res.response.headers.contains("x-provider: backup-after-empty")
+        let .Some(obs) = res.observation else {
+            assert false
+            return
+        }
+        assert obs.account_id == "acct-backup"
+        assert obs.model_id == "gpt-4.1-mini"
+        assert obs.usage.total_tokens == 5
+    }
+}
+
+test "begin_request delivers SSE chunks incrementally before upstream completion and taps usage" {
+    let config = test_gateway_config()?
+    let req_body = std.bytes.of_str(
+        r#"{"model":"chat-default","stream":true,"stream_options":{"include_usage":true},"vendor_ext":123,"messages":[{"role":"user","content":"hi"}]}"#,
+    )
+    provide { GatewayVmSecrets(.ChatStreamingSplitChunks), GatewayVmTransport(.ChatStreamingSplitChunks) } {
+        let streamed_ok = match begin_request(config, .Post, "/v1/chat/completions", req_body) {
+            .Buffered(_) => false
+            .Streaming(active) => {
+                assert active.status == 200
+                assert active.content_type == "text/event-stream; charset=utf-8"
+                let c1 = ActiveSseStream.next_chunk(mut active)
+                assert c1 == .Some(std.bytes.of_str("data: {\"id\":\"cmpl-s\",\"choices\":[{\"delta\":{\"content\":\"hel\"}}]}\n\n"))
+                let c2 = ActiveSseStream.next_chunk(mut active)
+                assert c2 == .Some(std.bytes.of_str("data: {\"id\":\"cmpl-s\",\"choices\":[{\"delta\":{\"content\":\"lo\"}}],\"usage\":"))
+                let c3 = ActiveSseStream.next_chunk(mut active)
+                assert c3 == .Some(std.bytes.of_str("{\"prompt_tokens\":21,\"completion_tokens\":9,\"total_tokens\":30,\"prompt_tokens_details\":{\"cached_tokens\":5}}}\n\n"))
+                let c4 = ActiveSseStream.next_chunk(mut active)
+                assert c4 == .Some(std.bytes.of_str("data: [DONE]\n\n"))
+                assert ActiveSseStream.next_chunk(mut active) == .None
+                let obs = ActiveSseStream.into_observation_and_close(move active)
+                assert obs.streamed
+                assert obs.chunk_count == 4
+                assert obs.usage.prompt_tokens == 21
+                assert obs.usage.completion_tokens == 9
+                assert obs.usage.total_tokens == 30
+                assert obs.usage.cached_tokens == 5
+                true
+            }
+        }
+        assert streamed_ok
+    }
+}
+
+@tag("native")
+test "GatewayExchange streams SSE responses via http.Outcome.Pull and serves buffered endpoints" {
+    let config = test_gateway_config()?
+    provide { SecretStore.Memory(), UpstreamTransport.Memory(), GatewayExchange(config) } {
+        SecretStore.put("openai:primary", arahkan.domain.SecretBytes.from_str("sk-live-secret"))?
+        UpstreamTransportCtrl.push_auth_response(
+            .Bearer,
+            "sk-live-secret",
+            UpstreamResponseHead {
+                status: 200,
+                content_type: "text/event-stream; charset=utf-8",
+                headers: [
+                    arahkan.domain.HeaderPair { name: "Connection", value: "keep-alive, X-Hop" },
+                    arahkan.domain.HeaderPair { name: "X-Hop", value: "drop" },
+                    arahkan.domain.HeaderPair { name: "x-request-id", value: "req-ex-sse" },
+                ],
+            },
+            [
+                std.bytes.of_str("data: {\"delta\":\"one\"}\n\n"),
+                std.bytes.of_str("data: [DONE]\n\n"),
+            ],
+        )
+
+        let health = http.call_exchange(http.TestReq.get("/health"))
+        assert health.status == 200
+        assert health.body_text()?.contains("0.1.0-alpha.0")
+
+        let sse_req = http.TestReq.post("/v1/chat/completions")
+            .body_json(r#"{"model":"chat-default","stream":true,"messages":[]}"#)
+        let sse_res = http.call_exchange(sse_req)
+        assert sse_res.status == 200
+        assert sse_res.has_header("x-request-id")
+        assert !sse_res.has_header("x-hop")
+        assert sse_res.has_header("cache-control")
+        assert sse_res.has_header("x-accel-buffering")
+        assert sse_res.body_text()? == "data: {\"delta\":\"one\"}\n\ndata: [DONE]\n\n"
+    }
+}

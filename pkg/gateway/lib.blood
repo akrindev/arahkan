@@ -25,6 +25,62 @@ pub fn load_config_file(path: str) -> arahkan.domain.GatewayConfig needs { std.s
     }
 }
 
+priv linear struct FlightEntry {
+    priv id: u64
+    priv active: ActiveSseStream
+}
+
+priv fn close_flight_entry(move entry: FlightEntry) needs { UpstreamTransport } {
+    let FlightEntry { active, .. } = move entry
+    ActiveSseStream.close(move active)
+}
+
+priv fn release_flights(
+    move flights: std.sync.Mutex<Vec<FlightEntry>>,
+) needs { UpstreamTransport } {
+    let remaining = std.sync.Mutex.into_inner(move flights)
+    Vec.drain_with(move remaining, { move e => close_flight_entry(move e) })
+}
+
+priv fn take_flight(
+    mut entries: Vec<FlightEntry>,
+    id: u64,
+) -> Option<ActiveSseStream> needs { UpstreamTransport } {
+    let kept = Vec.new_linear<FlightEntry>()
+    let found: Option<ActiveSseStream> = .None
+    while !entries.is_empty() {
+        let entry = try {
+            Vec.pop_linear(mut entries)?
+        } catch {
+            std.NotFound {} => break
+        }
+        let FlightEntry { id: eid, active } = move entry
+        if eid == id {
+            match move found {
+                .None => {
+                    found = .Some(move active)
+                }
+                .Some(prev) => {
+                    found = .Some(move prev)
+                    Vec.push_linear(mut kept, FlightEntry { id: eid, active: move active })
+                }
+            }
+        } else {
+            Vec.push_linear(mut kept, FlightEntry { id: eid, active: move active })
+        }
+    }
+    while !kept.is_empty() {
+        let entry = try {
+            Vec.pop_linear(mut kept)?
+        } catch {
+            std.NotFound {} => break
+        }
+        Vec.push_linear(mut entries, move entry)
+    }
+    Vec.drain_with(move kept, { move e => close_flight_entry(move e) })
+    found
+}
+
 pub layer GatewayApp(config: arahkan.domain.GatewayConfig): http.App needs { UpstreamTransport, SecretStore } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/health", 0)?
@@ -42,13 +98,108 @@ pub layer GatewayApp(config: arahkan.domain.GatewayConfig): http.App needs { Ups
     }
 }
 
+// Incremental HTTP/1.1 Gateway server exchange: replies synchronously for buffered JSON endpoints
+// and streams SSE responses chunk-by-chunk via `http.Outcome.Pull` without whole-stream buffering.
+pub layer GatewayExchange(config: arahkan.domain.GatewayConfig): http.Exchange needs { UpstreamTransport, SecretStore } {
+    let flights: std.sync.Mutex<Vec<FlightEntry>> = std.sync.Mutex.new(Vec.new_linear<FlightEntry>())
+    defer release_flights(move flights)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 0)?
+        b.add(.Get, "/v1/models", 1)?
+        b.add(.Post, "/v1/chat/completions", 2)?
+        b.add(.Post, "/v1/embeddings", 3)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(answer) {
+            return .Reply(answer.into_json_error())
+        }
+        let path = std.text.from_utf8_slice(req.path()) ?? ""
+        match begin_request(config, req.method(), path, req.body_bytes()) {
+            .Buffered(result) => .Reply(result.response)
+            .Streaming(active) => {
+                let head = build_streaming_response_head(active)
+                let flight_id = meta.request_id
+                std.sync.Mutex.with(flights, { mut list =>
+                    if take_flight(mut list, flight_id) is .Some(stale) {
+                        ActiveSseStream.close(move stale)
+                    }
+                    Vec.push_linear(mut list, FlightEntry { id: flight_id, active: move active })
+                })
+                .Pull { head, flight: http.FlightId.new(flight_id) }
+            }
+        }
+    }
+
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let flight_id = flight.raw()
+        let active_opt = std.sync.Mutex.with(flights, { mut list =>
+            take_flight(mut list, flight_id)
+        })
+        let .Some(active) = move active_opt else {
+            return .Done
+        }
+        let chunk_opt = ActiveSseStream.next_chunk(mut active)
+        match move chunk_opt {
+            .Some(chunk) => {
+                out.push_bytes(chunk.view_of())
+                if active.finished {
+                    let _ = ActiveSseStream.into_observation_and_close(move active)
+                    .Done
+                } else {
+                    std.sync.Mutex.with(flights, { mut list =>
+                        Vec.push_linear(mut list, FlightEntry { id: flight_id, active: move active })
+                    })
+                    // Yield after each chunk on live connections so the reactor flushes the
+                    // chunked HTTP frame to the client before blocking on the next upstream read.
+                    if meta.conn_id == (http.RequestMeta {}).conn_id {
+                        .More
+                    } else {
+                        .Wait
+                    }
+                }
+            }
+            .None => {
+                let _ = ActiveSseStream.into_observation_and_close(move active)
+                .Done
+            }
+        }
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        let active_opt = std.sync.Mutex.with(flights, { mut list =>
+            take_flight(mut list, meta.request_id)
+        })
+        match move active_opt {
+            .Some(active) => ActiveSseStream.close(move active)
+            .None => ()
+        }
+    }
+}
+
+priv layer SignalTicker(signals: std.sys.SignalWatcher): http.Ticker needs { std.sys.Signals } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        let got = try {
+            std.sys.Signals.try_recv(signals)?
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if got.is_some() {
+            .Stop
+        } else {
+            .Continue
+        }
+    }
+}
+
 pub fn bind_address(host: str, port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError, arahkan.domain.ConfigError } {
     let addr_bits = arahkan.domain.parse_bind_ipv4(host)?
     http.listen_on(addr_bits, port)?
 }
 
 pub fn serve_listener(move listener: std.os.Fd) needs {
-    http.App,
+    http.Exchange,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
@@ -57,5 +208,7 @@ pub fn serve_listener(move listener: std.os.Fd) needs {
     defer { std.sys.Net.close(move listener) ?? () }
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { std.sys.Signals.close(move signals) ?? () }
-    http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+    provide { http.SseHub.None, http.WorkerLane.None, http.PipeLane.None, SignalTicker(signals) } {
+        http.serve_exchange_on(listener, http.ServeOptions { tick_ms: .Some(10) })?
+    }
 }

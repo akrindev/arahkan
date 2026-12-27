@@ -90,6 +90,7 @@ pub linear struct UpstreamStream {
     priv pending_off: u64
     priv remaining: u64
     priv total_body: u64
+    priv max_body_bytes: u64
     priv chunked: http.ChunkedDecoder
 }
 
@@ -109,6 +110,7 @@ pub fn UpstreamStream.from_chunks(
         pending_off: 0,
         remaining: 0,
         total_body: 0,
+        max_body_bytes: MAX_UPSTREAM_BODY_BYTES,
         chunked: http.ChunkedDecoder.new(),
     }
 }
@@ -564,6 +566,110 @@ priv fn find_head_end(buf: [u8]) -> Option<u64> {
 priv const MAX_UPSTREAM_HEAD_BYTES: u64 = 64 * 1024
 priv const MAX_UPSTREAM_BODY_BYTES: u64 = 16 * 1024 * 1024
 priv const UPSTREAM_RECV_CHUNK_BYTES: u64 = 16 * 1024
+priv const MAX_INTERIM_HEADS: u64 = 16
+
+priv fn read_final_reply_head(
+    fd: std.os.Fd,
+    is_head_method: bool,
+) -> (http.ReplyHead, std.bytes.Bytes) needs { std.sys.Net } fails { TransportError } {
+    let raw = std.bytes.Bytes.with_capacity(4096)
+    let total_head_bytes: u64 = 0
+    let interim_count: u64 = 0
+
+    loop {
+        loop {
+            if find_head_end(raw.view_of()).is_some() {
+                break
+            }
+            if total_head_bytes + raw.len() >= MAX_UPSTREAM_HEAD_BYTES {
+                fail .InvalidResponse
+            }
+            let budget = MAX_UPSTREAM_HEAD_BYTES - total_head_bytes - raw.len()
+            let n = try {
+                std.sys.Net.recv_upto(fd, mut raw, budget)?
+            } catch {
+                std.sys.IoError { .. } => fail .ReadFailed
+            }
+            if n == 0 {
+                fail .InvalidResponse
+            }
+        }
+
+        let parsed_head = try {
+            http.parse_reply_head(raw.view_of(), is_head_method)?
+        } catch {
+            http.BadReply { .. } => fail .InvalidResponse
+        }
+        if total_head_bytes + parsed_head.body_start > MAX_UPSTREAM_HEAD_BYTES {
+            fail .InvalidResponse
+        }
+        total_head_bytes += parsed_head.body_start
+
+        let rest = std.bytes.Bytes.new()
+        if parsed_head.body_start < raw.len() {
+            rest.push_bytes(raw.view_of()[parsed_head.body_start..raw.len()])
+        }
+
+        let is_interim = parsed_head.status >= 100 && parsed_head.status < 200 && parsed_head.status != 101
+        if is_interim {
+            interim_count += 1
+            if interim_count > MAX_INTERIM_HEADS {
+                fail .InvalidResponse
+            }
+            raw = move rest
+            continue
+        }
+
+        return (parsed_head, move rest)
+    }
+}
+
+priv fn read_until_close_step(
+    mut stream: UpstreamStream,
+) -> Option<Vec<u8>> needs { std.sys.Net } fails { TransportError } {
+    if stream.pending_off < stream.pending.len() {
+        let out = std.bytes.Bytes.with_capacity(stream.pending.len() - stream.pending_off)
+        out.push_bytes(stream.pending.view_of()[stream.pending_off..stream.pending.len()])
+        stream.pending.clear()
+        stream.pending_off = 0
+        if stream.total_body + out.len() > stream.max_body_bytes {
+            fail .BodyTooLarge
+        }
+        stream.total_body += out.len()
+        return .Some(std.bytes.Bytes.into_vec(move out))
+    }
+    if stream.total_body >= stream.max_body_bytes {
+        let probe = std.bytes.Bytes.with_capacity(1)
+        let n = match stream.fd {
+            .Some(fd) => try {
+                std.sys.Net.recv_upto(fd, mut probe, 1)?
+            } catch {
+                std.sys.IoError { .. } => fail .ReadFailed
+            }
+            .None => fail .ReadFailed
+        }
+        if n == 0 {
+            return .None
+        }
+        fail .BodyTooLarge
+    }
+    let max_step = stream.max_body_bytes - stream.total_body
+    let want = if max_step < UPSTREAM_RECV_CHUNK_BYTES { max_step } else { UPSTREAM_RECV_CHUNK_BYTES }
+    let buf = std.bytes.Bytes.with_capacity(want)
+    let n = match stream.fd {
+        .Some(fd) => try {
+            std.sys.Net.recv_upto(fd, mut buf, want)?
+        } catch {
+            std.sys.IoError { .. } => fail .ReadFailed
+        }
+        .None => fail .ReadFailed
+    }
+    if n == 0 {
+        return .None
+    }
+    stream.total_body += n
+    .Some(std.bytes.Bytes.into_vec(move buf))
+}
 
 // Incremental cleartext HTTP/1.1 upstream transport over std.sys.Net + sans-I/O pkg/http framing
 // (`http.parse_reply_head` + `http.ChunkedDecoder`), compliant with ADR 0003.
@@ -592,30 +698,7 @@ pub layer UpstreamTransport.CleartextHttp: UpstreamTransport needs { std.sys.Net
             std.sys.IoError { .. } => fail .ConnectFailed
         }
 
-        // Read incrementally until the HTTP response head ends (\r\n\r\n).
-        let raw = std.bytes.Bytes.with_capacity(4096)
-        loop {
-            if find_head_end(raw.view_of()).is_some() {
-                break
-            }
-            if raw.len() >= MAX_UPSTREAM_HEAD_BYTES {
-                fail .InvalidResponse
-            }
-            let n = try {
-                std.sys.Net.recv_upto(fd, mut raw, MAX_UPSTREAM_HEAD_BYTES - raw.len())?
-            } catch {
-                std.sys.IoError { .. } => fail .ReadFailed
-            }
-            if n == 0 {
-                fail .InvalidResponse
-            }
-        }
-
-        let parsed_head = try {
-            http.parse_reply_head(raw.view_of(), req.method is .Head)?
-        } catch {
-            http.BadReply { .. } => fail .InvalidResponse
-        }
+        let (parsed_head, pending) = read_final_reply_head(fd, req.method is .Head)?
         let (content_type, headers) = parse_header_lines(parsed_head.headers)
         let head = UpstreamResponseHead {
             status: parsed_head.status,
@@ -635,11 +718,6 @@ pub layer UpstreamTransport.CleartextHttp: UpstreamTransport needs { std.sys.Net
             .UntilClose => (.UntilClose, 0)
         }
 
-        let pending = std.bytes.Bytes.new()
-        if parsed_head.body_start < raw.len() {
-            pending.push_bytes(raw.view_of()[parsed_head.body_start..raw.len()])
-        }
-
         UpstreamStream {
             head,
             framing,
@@ -651,6 +729,7 @@ pub layer UpstreamTransport.CleartextHttp: UpstreamTransport needs { std.sys.Net
             pending_off: 0,
             remaining,
             total_body: 0,
+            max_body_bytes: MAX_UPSTREAM_BODY_BYTES,
             chunked: http.ChunkedDecoder.new(),
         }
     }
@@ -741,38 +820,7 @@ pub layer UpstreamTransport.CleartextHttp: UpstreamTransport needs { std.sys.Net
                     }
                 }
             }
-            .UntilClose => {
-                if stream.pending_off < stream.pending.len() {
-                    let out = std.bytes.Bytes.with_capacity(stream.pending.len() - stream.pending_off)
-                    out.push_bytes(stream.pending.view_of()[stream.pending_off..stream.pending.len()])
-                    stream.pending.clear()
-                    stream.pending_off = 0
-                    if stream.total_body + out.len() > MAX_UPSTREAM_BODY_BYTES {
-                        fail .BodyTooLarge
-                    }
-                    stream.total_body += out.len()
-                    return .Some(std.bytes.Bytes.into_vec(move out))
-                }
-                if stream.total_body >= MAX_UPSTREAM_BODY_BYTES {
-                    fail .BodyTooLarge
-                }
-                let max_step = MAX_UPSTREAM_BODY_BYTES - stream.total_body
-                let want = if max_step < UPSTREAM_RECV_CHUNK_BYTES { max_step } else { UPSTREAM_RECV_CHUNK_BYTES }
-                let buf = std.bytes.Bytes.with_capacity(want)
-                let n = match stream.fd {
-                    .Some(fd) => try {
-                        std.sys.Net.recv_upto(fd, mut buf, want)?
-                    } catch {
-                        std.sys.IoError { .. } => fail .ReadFailed
-                    }
-                    .None => fail .ReadFailed
-                }
-                if n == 0 {
-                    return .None
-                }
-                stream.total_body += n
-                .Some(std.bytes.Bytes.into_vec(move buf))
-            }
+            .UntilClose => read_until_close_step(mut stream)?
         }
     }
 

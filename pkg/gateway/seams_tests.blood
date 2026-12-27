@@ -253,3 +253,97 @@ test "UpstreamTransport.CleartextHttp rejects https URLs with TlsNotConfigured a
         assert bad_rejected
     }
 }
+
+priv fn open_loopback_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 },
+        std.sys.ListenOptions {},
+    )?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let client = std.sys.Net.connect(
+        std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port },
+        .Some(std.os.Timespec { sec: 5, nsec: 0 }),
+    )?
+    errdefer std.sys.Net.close_quiet(move client)
+    let server = std.sys.Net.accept(listener)?
+    (move client, move server)
+}
+
+priv fn send_and_close(move fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = std.sys.Net.send(fd, data)?
+}
+
+priv fn close_net_stream(move stream: UpstreamStream) needs { std.sys.Net } {
+    let UpstreamStream { fd, .. } = move stream
+    match move fd {
+        .Some(raw) => std.sys.Net.close_quiet(move raw)
+        .None => ()
+    }
+}
+
+@tag("native")
+test "read_final_reply_head skips 103 Early Hints and preserves buffered body bytes" {
+    provide { std.sys.Net.Live } {
+        let (client, server) = open_loopback_pair()?
+        defer std.sys.Net.close_quiet(move client)
+        let wire = "HTTP/1.1 103 Early Hints\r\nLink: </preload.js>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}"
+        send_and_close(move server, std.bytes.of_str(wire))?
+
+        let (head, pending) = read_final_reply_head(client, false)?
+        assert head.status == 200
+        assert pending.to_str()? == "{\"ok\":true}"
+    }
+}
+
+@tag("native")
+test "UntilClose accepts EOF at exact max_body_bytes limit and rejects one byte past limit" {
+    provide { std.sys.Net.Live } {
+        // Exact boundary (8 bytes == max_body_bytes 8): EOF returns .None, not BodyTooLarge.
+        let (client_ok, server_ok) = open_loopback_pair()?
+        let stream_ok = UpstreamStream {
+            head: UpstreamResponseHead { status: 200, content_type: "text/plain", headers: [] },
+            framing: .UntilClose,
+            chunks: [],
+            next_idx: 0,
+            tail_err: .None,
+            fd: .Some(move client_ok),
+            pending: std.bytes.Bytes.new(),
+            pending_off: 0,
+            remaining: 0,
+            total_body: 0,
+            max_body_bytes: 8,
+            chunked: http.ChunkedDecoder.new(),
+        }
+        defer close_net_stream(move stream_ok)
+        send_and_close(move server_ok, std.bytes.of_str("12345678"))?
+        let first_ok = read_until_close_step(mut stream_ok)?
+        assert first_ok == .Some(std.bytes.of_str("12345678"))
+        let eof_ok = read_until_close_step(mut stream_ok)?
+        assert eof_ok == .None
+
+        // One byte past boundary (9 bytes > max_body_bytes 8): probe detects extra byte -> BodyTooLarge.
+        let (client_big, server_big) = open_loopback_pair()?
+        let stream_big = UpstreamStream {
+            head: UpstreamResponseHead { status: 200, content_type: "text/plain", headers: [] },
+            framing: .UntilClose,
+            chunks: [],
+            next_idx: 0,
+            tail_err: .None,
+            fd: .Some(move client_big),
+            pending: std.bytes.Bytes.new(),
+            pending_off: 0,
+            remaining: 0,
+            total_body: 0,
+            max_body_bytes: 8,
+            chunked: http.ChunkedDecoder.new(),
+        }
+        defer close_net_stream(move stream_big)
+        send_and_close(move server_big, std.bytes.of_str("123456789"))?
+        let first_big = read_until_close_step(mut stream_big)?
+        assert first_big == .Some(std.bytes.of_str("12345678"))
+        let overflow_err = try read_until_close_step(mut stream_big)
+        assert overflow_err == .Err(.BodyTooLarge)
+    }
+}

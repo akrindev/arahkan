@@ -88,10 +88,28 @@ pub fn main() -> u8 {
         let port = config.port
         let secrets = arahkan.gateway.load_env_secrets(config)
 
+        for provider in config.providers {
+            if !provider.base_url.starts_with("https://") {
+                continue
+            }
+            let has_enabled_account = for acct in config.accounts {
+                if acct.enabled && acct.provider_id == provider.id {
+                    break true
+                }
+            } else {
+                false
+            }
+            if has_enabled_account {
+                std.sys.Stdio.eprintln(
+                    "arahkan-daemon: warning: Provider '${provider.id}' uses https://; cleartext transport rejects HTTPS until TLS transport is configured",
+                )
+            }
+        }
+
         provide {
             arahkan.gateway.SecretStore.Snapshot(move secrets),
             arahkan.gateway.UpstreamTransport.CleartextHttp,
-            arahkan.gateway.GatewayApp(config),
+            arahkan.gateway.GatewayExchange(config),
         } {
             try {
                 let listener = arahkan.gateway.bind_address(host, port)?
