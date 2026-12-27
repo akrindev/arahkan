@@ -435,3 +435,20 @@ test "Provider quota header hints select one parser and preserve Retry-After" {
     assert state.reconcile_live_headers("p", "disabled", "m", 429, headers, usage, 1000, .Some(.Disabled)) == .Some(5000)
     assert state.get_window(.Model, "disabled", "m", .Requests, .Fixed, 60).is_none()
 }
+
+test "Compiled Limit Feed includes gpt-6-luna baseline metadata and pricing" {
+    let feed = compiled_in_limit_feed()
+    let .Some(model) = find_feed_model(feed, "openai", "gpt-6-luna") else {
+        assert false
+        return
+    }
+    assert model.max_context_tokens == 1_050_000
+    assert model.capabilities == .Some(LimitFeedCapabilities {
+        tools: true, vision: true, structured_output: true, reasoning: true,
+    })
+    assert find_model_pricing(feed, "openai", "gpt-6-luna") == .Some(ModelPricing {
+        input_usd_per_million: "0.10",
+        output_usd_per_million: "0.50",
+        cached_input_usd_per_million: "0.01",
+    })
+}

@@ -46,7 +46,7 @@ Each archive contains the executable and an `arahkan.toml.example` starter confi
 
 ## Quick start
 
-The starter configuration uses OpenAI and defines a Route called `chat` for `gpt-4.1-mini`. The default address is `127.0.0.1:8787`. For a standalone download, open a terminal in the extracted folder and run the commands below. For a Bun install, use the API key assignment and invoke `arahkan --config arahkan.toml` in the directory where you ran `arahkan --init`.
+The starter configuration uses OpenAI and defines a Route called `chat` for `gpt-6-luna`. The default address is `127.0.0.1:8787`. For a standalone download, open a terminal in the extracted folder and run the commands below. For a Bun install, use the API key assignment and invoke `arahkan --config arahkan.toml` in the directory where you ran `arahkan --init`.
 
 **Linux or macOS**
 
