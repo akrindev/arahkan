@@ -91,7 +91,7 @@ test "OAuth code login protects management, verifies callback state, and stores 
     let callback_port: u16 = 31001
     provide {
         std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(),
-        LoginCryptoFixture, OAuthRuntime.Live(config), OAuthLogin.Live(config, callback_port),
+        LoginCryptoFixture, QuotaRuntime.Off, OAuthRuntime.Live(config), OAuthLogin.Live(config, callback_port),
     } {
         SecretStore.put("vault:control", arahkan.domain.SecretBytes.from_str("dashboard-test"))?
         let start = r#"{"action":"start_code","account_id":"alice"}"#
@@ -124,6 +124,23 @@ test "OAuth code login protects management, verifies callback state, and stores 
         assert stored_login_access("vault:alice")? == "account-access"
         let other: Option<str> = try stored_login_access("vault:bob")
         assert other.is_none()
+
+        let start_manual = r#"{"action":"start_code","account_id":"bob"}"#
+        assert login_command(LOGIN_HEADERS, start_manual)?.status == 202
+        let wrong = r#"{"action":"submit_code","account_id":"bob","state":"incorrect","code":"manual-grant"}"#
+        assert login_command(LOGIN_HEADERS, wrong)?.status == 409
+        script_oauth_reply(200, LOGIN_TOKEN_REPLY)
+        let submit = r#"{"action":"submit_code","account_id":"bob","state":"loopback-nonce","code":"manual-grant"}"#
+        assert login_command(LOGIN_HEADERS, submit)?.status == 200
+        assert login_command(LOGIN_HEADERS, submit)?.status == 409
+        assert stored_login_access("vault:bob")? == "account-access"
+
+        provide { OAuthRuntime.Live(config), OAuthLogin.Live(config, callback_port) } {
+            let status = r#"{"action":"status","account_id":"bob"}"#
+            let restored = login_response_text(login_command(LOGIN_HEADERS, status)?)
+            assert restored.contains("authenticated")
+            assert !restored.contains("account-access")
+        }
     }
 }
 
@@ -133,7 +150,7 @@ test "OAuth device login polls on the Gateway and respects pending and slow-down
     let callback_port: u16 = 0
     provide {
         std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(),
-        OAuthCrypto.Off, OAuthRuntime.Live(config), OAuthLogin.Live(config, callback_port),
+        OAuthCrypto.Off, QuotaRuntime.Off, OAuthRuntime.Live(config), OAuthLogin.Live(config, callback_port),
     } {
         std.sys.Clock.Test.set_step(std.time.nanos(0))
         SecretStore.put("vault:control", arahkan.domain.SecretBytes.from_str("dashboard-test"))?
@@ -150,19 +167,19 @@ test "OAuth device login polls on the Gateway and respects pending and slow-down
 
         let status = r#"{"action":"status","account_id":"bob"}"#
         assert login_command(LOGIN_HEADERS, status)?.status == 200
-        OAuthLogin.poll_due()
+        OAuthLogin.poll_due("bob")
         assert UpstreamTransportCtrl.recorded_requests().len() == 1
         std.sys.Clock.Test.advance(std.time.seconds(5))
-        OAuthLogin.poll_due()
+        OAuthLogin.poll_due("bob")
         assert UpstreamTransportCtrl.recorded_requests().len() == 2
         std.sys.Clock.Test.advance(std.time.seconds(5))
-        OAuthLogin.poll_due()
+        OAuthLogin.poll_due("bob")
         assert UpstreamTransportCtrl.recorded_requests().len() == 3
         std.sys.Clock.Test.advance(std.time.seconds(9))
-        OAuthLogin.poll_due()
+        OAuthLogin.poll_due("bob")
         assert UpstreamTransportCtrl.recorded_requests().len() == 3
         std.sys.Clock.Test.advance(std.time.seconds(1))
-        OAuthLogin.poll_due()
+        OAuthLogin.poll_due("bob")
         assert UpstreamTransportCtrl.recorded_requests().len() == 4
         let ready = login_response_text(login_command(LOGIN_HEADERS, status)?)
         assert ready.contains("authenticated")

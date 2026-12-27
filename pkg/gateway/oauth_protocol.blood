@@ -21,6 +21,7 @@ pub struct OAuthClient {
     pub device_url: Option<str> = .None
     pub client_id: str
     pub client_secret_ref: Option<str> = .None
+    pub client_secret_auth: arahkan.domain.OAuthClientAuth = .Basic
     pub scopes: Vec<str> = []
 }
 
@@ -92,6 +93,7 @@ pub fn OAuthTokenBundle.from_secret(secret: arahkan.domain.SecretBytes) -> OAuth
 }
 
 priv const OAUTH_MAX_BODY_BYTES: u64 = 64 * 1024
+priv const OAUTH_TLS_TIMEOUT_MS: u64 = 10_000
 
 priv fn validate_oauth_endpoint(url: str) fails { OAuthError } {
     for i in 0..url.len() {
@@ -189,19 +191,38 @@ pub fn oauth_authorize_url(
     url
 }
 
-priv fn append_oauth_client(
+priv fn oauth_client_auth(
     mut form: str,
     client: OAuthClient,
-) needs { SecretStore } fails { OAuthError } {
-    append_form(mut form, "client_id", client.client_id)
-    if client.client_secret_ref is .Some(reference) {
-        let secret = SecretStore.get(reference) catch { _ => fail .MissingCredential }
-        defer arahkan.domain.SecretBytes.zeroize(move secret)
-        if secret.is_empty() {
-            fail .MissingCredential
-        }
-        append_form(mut form, "client_secret", secret.as_bytes())
+) -> UpstreamAuth needs { SecretStore } fails { OAuthError } {
+    let .Some(reference) = client.client_secret_ref else {
+        append_form(mut form, "client_id", client.client_id)
+        return .None
     }
+    let secret = SecretStore.get(reference) catch { _ => fail .MissingCredential }
+    defer arahkan.domain.SecretBytes.zeroize(move secret)
+    if secret.is_empty() { fail .MissingCredential }
+    if client.client_id.len() > OAUTH_MAX_BODY_BYTES || secret.len() > OAUTH_MAX_BODY_BYTES {
+        fail .InvalidClient
+    }
+    if client.client_secret_auth is .Post {
+        append_form(mut form, "client_id", client.client_id)
+        append_form(mut form, "client_secret", secret.as_bytes())
+        return .None
+    }
+
+    // RFC 6749 §2.3.1 form-encodes each component before building the HTTP Basic credential.
+    let user_pass = ""
+    defer zeroize_oauth_text(move user_pass)
+    std.url.encode_form_bytes(mut user_pass, client.client_id)
+    user_pass.push(":")
+    std.url.encode_form_bytes(mut user_pass, secret.as_bytes())
+    let encoded_len = std.enc.base64_encoded_len(user_pass.len(), .Standard)
+    if encoded_len > OAUTH_MAX_BODY_BYTES { fail .InvalidClient }
+    let encoded = Vec.filled(encoded_len, 0u8)
+    let output = encoded.items.slice_mut(0, encoded_len)
+    let _ = std.enc.base64_encode_into(user_pass, .Standard, mut output)
+    .Basic { secret: arahkan.domain.SecretBytes.from_bytes(move encoded) }
 }
 
 @derive(std.Json)
@@ -227,10 +248,10 @@ priv fn oauth_post(
     client: OAuthClient,
     move form: str,
 ) -> Vec<u8> needs { UpstreamTransport, SecretStore } fails { OAuthError } {
-    try {
+    let auth = try {
         validate_oauth_endpoint(endpoint)?
         validate_client(client)?
-        append_oauth_client(mut form, client)?
+        oauth_client_auth(mut form, client)?
     } catch {
         error => {
             zeroize_oauth_text(move form)
@@ -246,12 +267,14 @@ priv fn oauth_post(
         ],
         body: std.bytes.Bytes.into_vec(std.text.into_bytes(move form)),
         sensitive_body: true,
+        tls_timeout_ms: .Some(OAUTH_TLS_TIMEOUT_MS),
     }
     defer arahkan.domain.zeroize_bytes(mut req.body)
     if req.body.len() > OAUTH_MAX_BODY_BYTES {
+        UpstreamAuth.zeroize(move auth)
         fail .InvalidClient
     }
-    let stream = UpstreamTransport.open(req, .None) catch { _ => fail .Unavailable }
+    let stream = UpstreamTransport.open(req, move auth) catch { _ => fail .Unavailable }
     defer UpstreamTransport.close(move stream)
     let status = stream.head.status
     if status == 429 || status >= 500 {

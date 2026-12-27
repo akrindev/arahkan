@@ -17,9 +17,12 @@ pub struct LimitFeedModel {
     pub model_id: str
     pub max_context_tokens: u64 = 0
     pub capabilities: Option<LimitFeedCapabilities> = .None
-    pub input_usd_per_million: str = "0"
-    pub output_usd_per_million: str = "0"
-    pub cached_input_usd_per_million: str = "0"
+    @std.Json(omit_empty)
+    pub input_usd_per_million: Option<str> = .None
+    @std.Json(omit_empty)
+    pub output_usd_per_million: Option<str> = .None
+    @std.Json(omit_empty)
+    pub cached_input_usd_per_million: Option<str> = .None
     pub windows: Vec<LimitFeedWindowDef> = []
 }
 
@@ -79,6 +82,8 @@ priv fn validate_metadata(input: std.json.Cursor, parent: str) fails { std.json.
             if !(field.value.kind()? is .Null) {
                 validate_metadata(field.value, key)?
             }
+        } else if parent == "models" && key.ends_with("_usd_per_million") {
+            let _ = field.value.as_str()?
         } else if field.value.kind()? is .Object {
             // std.Json additionally accepts a wrapped unit variant {"Name":{}}.
             let wrapper = field.value
@@ -102,9 +107,9 @@ priv fn validate_model(model: LimitFeedModel) fails { Error } {
     if model.model_id.trim_view().is_empty() {
         fail .InvalidSchema { message: "empty Limit Feed model_id" }
     }
-    validate_rate(model.input_usd_per_million)?
-    validate_rate(model.output_usd_per_million)?
-    validate_rate(model.cached_input_usd_per_million)?
+    if model.input_usd_per_million is .Some(rate) { validate_rate(rate)? }
+    if model.output_usd_per_million is .Some(rate) { validate_rate(rate)? }
+    if model.cached_input_usd_per_million is .Some(rate) { validate_rate(rate)? }
     let seen = Set.new()
     for w in model.windows {
         if ((w.kind is .Rolling || w.kind is .Fixed) && w.period_sec == 0) || w.period_sec > std.u64.MAX / 1000 {
@@ -131,9 +136,9 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                         model_id: "gpt-4.1",
                         max_context_tokens: 1_047_576,
                         capabilities: .Some(LimitFeedCapabilities { tools: true, vision: true, structured_output: true }),
-                        input_usd_per_million: "2.00",
-                        output_usd_per_million: "8.00",
-                        cached_input_usd_per_million: "0.50",
+                        input_usd_per_million: .Some("2.00"),
+                        output_usd_per_million: .Some("8.00"),
+                        cached_input_usd_per_million: .Some("0.50"),
                         windows: [
                             LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 500 },
                             LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 30_000 },
@@ -143,9 +148,9 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                         model_id: "gpt-4.1-mini",
                         max_context_tokens: 1_047_576,
                         capabilities: .Some(LimitFeedCapabilities { tools: true, vision: true, structured_output: true }),
-                        input_usd_per_million: "0.40",
-                        output_usd_per_million: "1.60",
-                        cached_input_usd_per_million: "0.10",
+                        input_usd_per_million: .Some("0.40"),
+                        output_usd_per_million: .Some("1.60"),
+                        cached_input_usd_per_million: .Some("0.10"),
                         windows: [
                             LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 500 },
                             LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 200_000 },
@@ -155,9 +160,9 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                         model_id: "gpt-4o",
                         max_context_tokens: 128_000,
                         capabilities: .Some(LimitFeedCapabilities { tools: true, vision: true, structured_output: true }),
-                        input_usd_per_million: "2.50",
-                        output_usd_per_million: "10.00",
-                        cached_input_usd_per_million: "1.25",
+                        input_usd_per_million: .Some("2.50"),
+                        output_usd_per_million: .Some("10.00"),
+                        cached_input_usd_per_million: .Some("1.25"),
                         windows: [
                             LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 500 },
                             LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 30_000 },
@@ -174,9 +179,9 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                         model_id: "claude-sonnet-4",
                         max_context_tokens: 200_000,
                         capabilities: .Some(LimitFeedCapabilities { tools: true, vision: true, reasoning: true }),
-                        input_usd_per_million: "3.00",
-                        output_usd_per_million: "15.00",
-                        cached_input_usd_per_million: "0.30",
+                        input_usd_per_million: .Some("3.00"),
+                        output_usd_per_million: .Some("15.00"),
+                        cached_input_usd_per_million: .Some("0.30"),
                         windows: [
                             LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 50 },
                             LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 40_000 },
@@ -187,9 +192,9 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                         model_id: "claude-3-5-haiku",
                         max_context_tokens: 200_000,
                         capabilities: .Some(LimitFeedCapabilities { tools: true }),
-                        input_usd_per_million: "0.80",
-                        output_usd_per_million: "4.00",
-                        cached_input_usd_per_million: "0.08",
+                        input_usd_per_million: .Some("0.80"),
+                        output_usd_per_million: .Some("4.00"),
+                        cached_input_usd_per_million: .Some("0.08"),
                         windows: [
                             LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 50 },
                             LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 50_000 },
@@ -207,9 +212,9 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                         capabilities: .Some(LimitFeedCapabilities {
                             tools: true, vision: true, structured_output: true, reasoning: true,
                         }),
-                        input_usd_per_million: "1.25",
-                        output_usd_per_million: "10.00",
-                        cached_input_usd_per_million: "0.3125",
+                        input_usd_per_million: .Some("1.25"),
+                        output_usd_per_million: .Some("10.00"),
+                        cached_input_usd_per_million: .Some("0.3125"),
                         windows: [
                             LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 150 },
                             LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 250_000 },
@@ -221,9 +226,9 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                         capabilities: .Some(LimitFeedCapabilities {
                             tools: true, vision: true, structured_output: true, reasoning: true,
                         }),
-                        input_usd_per_million: "0.15",
-                        output_usd_per_million: "0.60",
-                        cached_input_usd_per_million: "0.0375",
+                        input_usd_per_million: .Some("0.15"),
+                        output_usd_per_million: .Some("0.60"),
+                        cached_input_usd_per_million: .Some("0.0375"),
                         windows: [
                             LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 1000 },
                             LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 1_000_000 },
@@ -310,12 +315,22 @@ priv fn merge_provider(mut target: Vec<LimitFeedProvider>, incoming: LimitFeedPr
     for model in incoming.models {
         match find_model_idx(existing_prov.models, model.model_id) {
             .Some(midx) => {
+                let previous = existing_prov.models[midx]
                 let merged = model.clone()
                 if merged.capabilities.is_none() {
-                    merged.capabilities = existing_prov.models[midx].capabilities
+                    merged.capabilities = previous.capabilities
                 }
                 if merged.max_context_tokens == 0 {
-                    merged.max_context_tokens = existing_prov.models[midx].max_context_tokens
+                    merged.max_context_tokens = previous.max_context_tokens
+                }
+                if merged.input_usd_per_million.is_none() {
+                    merged.input_usd_per_million = previous.input_usd_per_million.clone()
+                }
+                if merged.output_usd_per_million.is_none() {
+                    merged.output_usd_per_million = previous.output_usd_per_million.clone()
+                }
+                if merged.cached_input_usd_per_million.is_none() {
+                    merged.cached_input_usd_per_million = previous.cached_input_usd_per_million.clone()
                 }
                 existing_prov.models[midx] = merged
             }
@@ -371,15 +386,15 @@ priv fn apply_local_override(
     let model = prov.models[midx].clone()
     if ov.input_usd_per_million is .Some(v) {
         validate_rate(v)?
-        model.input_usd_per_million = v.clone()
+        model.input_usd_per_million = .Some(v.clone())
     }
     if ov.output_usd_per_million is .Some(v) {
         validate_rate(v)?
-        model.output_usd_per_million = v.clone()
+        model.output_usd_per_million = .Some(v.clone())
     }
     if ov.cached_input_usd_per_million is .Some(v) {
         validate_rate(v)?
-        model.cached_input_usd_per_million = v.clone()
+        model.cached_input_usd_per_million = .Some(v.clone())
     }
     if ov.rpm_limit is .Some(lim) {
         upsert_window_def(
@@ -471,9 +486,12 @@ pub fn find_feed_model(feed: LimitFeedV1, provider_id: str, model_id: str) -> Op
 
 pub fn find_model_pricing(feed: LimitFeedV1, provider_id: str, model_id: str) -> Option<ModelPricing> {
     let .Some(m) = find_feed_model(feed, provider_id, model_id) else { return .None }
+    let .Some(input) = m.input_usd_per_million else { return .None }
+    let .Some(output) = m.output_usd_per_million else { return .None }
+    let .Some(cached_input) = m.cached_input_usd_per_million else { return .None }
     .Some(ModelPricing {
-        input_usd_per_million: m.input_usd_per_million.clone(),
-        output_usd_per_million: m.output_usd_per_million.clone(),
-        cached_input_usd_per_million: m.cached_input_usd_per_million.clone(),
+        input_usd_per_million: input.clone(),
+        output_usd_per_million: output.clone(),
+        cached_input_usd_per_million: cached_input.clone(),
     })
 }

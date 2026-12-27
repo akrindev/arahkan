@@ -53,7 +53,7 @@ test "Limit Feed resolves local overrides over a validated cache and compiled de
     let defaults = compiled_in_limit_feed()
     let remote = LimitFeedV1 { providers: [
         LimitFeedProvider { provider_id: "openai", display_name: "OpenAI", models: [
-            LimitFeedModel { model_id: "gpt-4.1", input_usd_per_million: "2.05", output_usd_per_million: "9.00" },
+            LimitFeedModel { model_id: "gpt-4.1", input_usd_per_million: .Some("2.05"), output_usd_per_million: .Some("9.00") },
         ] },
     ] }
     let parsed = parse_and_validate_remote_limit_feed(std.json.encode(remote))?
@@ -109,6 +109,7 @@ test "untrusted Limit Feed rejects unsafe keys, malformed schema and invalid qua
         "{}", "{\"providers\":[]}", "{\"schema_version\":1}", "{\"schema_version\":2,\"providers\":[]}",
         "{\"schema_version\":1,\"schema_version\":1,\"providers\":[]}",
         valid.replace("1.0", "-2"), valid.replace("1.0", "0.00000000000000000000001"),
+        valid.replace("\"1.0\"", "null"),
         valid.replace("\"model_id\"", "\"max_context_tokens\":-1,\"model_id\""),
         valid.replace("\"model_id\"", "\"unknown\":{\"base_url\":123},\"model_id\""),
         valid.replace("\"model_id\":\"m\"", "\"model_id\":\" \""),
@@ -354,10 +355,32 @@ test "Gateway catalog prefers local Provider models and quota headers over remot
     assert provider.models.len() == 2
     assert provider.models[0].model_id == "local-only"
     assert provider.models[1].model_id == "gpt-4.1"
-    assert provider.models[1].input_usd_per_million == "2.75"
+    assert provider.models[1].input_usd_per_million == .Some("2.75")
     assert provider.models[1].capabilities.is_some()
     assert provider.models[1].max_context_tokens == 1_047_576
     assert find_feed_provider(feed, "anthropic").is_some()
+}
+
+test "Model pricing keeps missing rates distinct from explicit zero across Limit Feed layers" {
+    let remote = parse_and_validate_remote_limit_feed(r#"{"schema_version":1,"providers":[{"provider_id":"openai","display_name":"OpenAI","models":[{"model_id":"gpt-4.1","input_usd_per_million":"0"}]},{"provider_id":"custom","display_name":"Custom","models":[{"model_id":"partial","input_usd_per_million":"0"},{"model_id":"free","input_usd_per_million":"0","output_usd_per_million":"0","cached_input_usd_per_million":"0"}]}]}"#)?
+    let local = arahkan.domain.ProviderConfig {
+        id: "custom",
+        dialect: .OpenAiChat,
+        base_url: "http://127.0.0.1:11434",
+        auth_kind: .None,
+        models: ["local-only", "partial", "free"],
+    }
+    let overrides = [
+        arahkan.domain.LimitOverrideConfig { provider_id: "openai", model_id: "gpt-4.1", output_usd_per_million: .Some("4.00") },
+        arahkan.domain.LimitOverrideConfig { provider_id: "custom", model_id: "partial", output_usd_per_million: .Some("0") },
+    ]
+    let feed = resolve_limit_feed(compiled_in_limit_feed(), .Some(remote), overrides, [local])?
+    assert find_model_pricing(feed, "custom", "local-only").is_none()
+    assert find_model_pricing(feed, "custom", "partial").is_none()
+    assert find_model_pricing(feed, "custom", "free") == .Some(ModelPricing {})
+    assert find_model_pricing(feed, "openai", "gpt-4.1") == .Some(ModelPricing {
+        input_usd_per_million: "0", output_usd_per_million: "4.00", cached_input_usd_per_million: "0.50",
+    })
 }
 
 test "Provider quota header hints select one parser and preserve Retry-After" {

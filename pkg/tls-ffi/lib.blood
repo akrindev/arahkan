@@ -153,6 +153,7 @@ priv fn effective_tls_config(
     arahkan.gateway.TlsConfig {
         custom_ca_bundle: ca_bundle,
         allow_h2: call_cfg.allow_h2 && default_cfg.allow_h2,
+        deadline_ns: call_cfg.deadline_ns,
     }
 }
 
@@ -173,7 +174,7 @@ priv fn map_tls_rc(rc: i32) -> arahkan.gateway.TlsError {
 priv fn flush_conn_tls(
     conn: TlsConnHandle,
     session: arahkan.gateway.TlsSession,
-) needs { std.sys.Net, TlsFfi } fails { arahkan.gateway.TlsError } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, TlsFfi } fails { arahkan.gateway.TlsError } {
     let buf: Vec<u8> = Vec.filled(TLS_IO_CHUNK_BYTES, 0u8)
     while TlsFfi.conn_wants_write(conn) != 0 {
         let written = SizeOut { value: 0 }
@@ -188,6 +189,7 @@ priv fn flush_conn_tls(
         try {
             arahkan.gateway.TlsSession.send(session, buf.view_of()[0..written.value])?
         } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => fail .TimedOut
             std.sys.IoError { .. } => fail .WriteFailed
         }
     }
@@ -239,7 +241,7 @@ priv fn free_conn_and_close_fd(move session: arahkan.gateway.TlsSession) needs {
 pub fn drive_handshake_blocking(
     conn: TlsConnHandle,
     session: arahkan.gateway.TlsSession,
-) -> arahkan.gateway.TlsAlpn needs { std.sys.Net, TlsFfi } fails { arahkan.gateway.TlsError } {
+) -> arahkan.gateway.TlsAlpn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, TlsFfi } fails { arahkan.gateway.TlsError } {
     let rx = std.bytes.Bytes.with_capacity(TLS_IO_CHUNK_BYTES)
     let steps: u64 = 0
     while TlsFfi.conn_is_handshaking(conn) != 0 {
@@ -255,6 +257,7 @@ pub fn drive_handshake_blocking(
         let n = try {
             arahkan.gateway.TlsSession.recv_upto(session, mut rx, TLS_IO_CHUNK_BYTES)?
         } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => fail .TimedOut
             std.sys.IoError { .. } => fail .HandshakeFailed
         }
         if n == 0 {
@@ -266,7 +269,9 @@ pub fn drive_handshake_blocking(
     read_negotiated_alpn(conn)
 }
 
-pub layer TlsTransport.Rustls(default_cfg: arahkan.gateway.TlsConfig): arahkan.gateway.TlsTransport needs { std.sys.Net, TlsFfi } {
+pub layer TlsTransport.Rustls(default_cfg: arahkan.gateway.TlsConfig): arahkan.gateway.TlsTransport needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, TlsFfi,
+} {
     fn connect(
         move fd: std.os.Fd,
         server_name: str,
@@ -302,6 +307,9 @@ pub layer TlsTransport.Rustls(default_cfg: arahkan.gateway.TlsConfig): arahkan.g
 
         let session = arahkan.gateway.TlsSession.from_opaque(conn.raw(), move fd, .None)
         errdefer free_conn_and_close_fd(move session)
+        if eff.deadline_ns is .Some(deadline_ns) {
+            session.use_deadline(deadline_ns) catch { _ => fail .HandshakeFailed }
+        }
 
         let negotiated = drive_handshake_blocking(conn, session)?
         session.set_alpn(negotiated)
@@ -319,9 +327,13 @@ pub layer TlsTransport.Rustls(default_cfg: arahkan.gateway.TlsConfig): arahkan.g
         if max_bytes == 0 {
             return 0
         }
+        if session.deadline_expired() {
+            fail .TimedOut
+        }
         let conn = TlsConnHandle.from_raw(session.handle())
         let want = if max_bytes < TLS_IO_CHUNK_BYTES { max_bytes } else { TLS_IO_CHUNK_BYTES }
         let plain: Vec<u8> = Vec.filled(want, 0u8)
+        defer arahkan.domain.zeroize_bytes(mut plain)
         let rx = std.bytes.Bytes.with_capacity(TLS_IO_CHUNK_BYTES)
 
         loop {
@@ -347,6 +359,7 @@ pub layer TlsTransport.Rustls(default_cfg: arahkan.gateway.TlsConfig): arahkan.g
             let n = try {
                 arahkan.gateway.TlsSession.recv_upto(session, mut rx, TLS_IO_CHUNK_BYTES)?
             } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => fail .TimedOut
                 std.sys.IoError { .. } => fail .ReadFailed
             }
             if n == 0 {
@@ -360,6 +373,9 @@ pub layer TlsTransport.Rustls(default_cfg: arahkan.gateway.TlsConfig): arahkan.g
     fn write_all(mut session: arahkan.gateway.TlsSession, data: [u8]) fails { arahkan.gateway.TlsError } {
         if session.is_closed() {
             fail .Closed
+        }
+        if session.deadline_expired() {
+            fail .TimedOut
         }
         let conn = TlsConnHandle.from_raw(session.handle())
         let off: u64 = 0

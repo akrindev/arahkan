@@ -20,6 +20,7 @@ pub enum TransportError {
 pub linear enum UpstreamAuth {
     None
     Bearer { secret: arahkan.domain.SecretBytes }
+    Basic { secret: arahkan.domain.SecretBytes }
     XApiKey { secret: arahkan.domain.SecretBytes }
     XGoogApiKey { secret: arahkan.domain.SecretBytes }
 }
@@ -31,7 +32,7 @@ pub fn UpstreamAuth.none() -> UpstreamAuth {
 pub fn UpstreamAuth.zeroize(move auth: UpstreamAuth) {
     match move auth {
         .None => ()
-        .Bearer { secret } => arahkan.domain.SecretBytes.zeroize(move secret)
+        .Bearer { secret } | .Basic { secret } => arahkan.domain.SecretBytes.zeroize(move secret)
         .XApiKey { secret } | .XGoogApiKey { secret } => arahkan.domain.SecretBytes.zeroize(move secret)
     }
 }
@@ -40,6 +41,7 @@ pub fn UpstreamAuth.kind(auth: UpstreamAuth) -> arahkan.domain.AuthKind {
     match auth {
         .None => .None
         .Bearer { .. } => .Bearer
+        .Basic { .. } => .Basic
         .XApiKey { .. } => .XApiKey
         .XGoogApiKey { .. } => .XGoogApiKey
     }
@@ -49,6 +51,7 @@ pub fn UpstreamAuth.matches_bytes(auth: UpstreamAuth, expected_kind: arahkan.dom
     match auth {
         .None => expected_kind is .None && expected_secret.is_empty()
         .Bearer { secret } => expected_kind is .Bearer && secret.as_bytes() == expected_secret
+        .Basic { secret } => expected_kind is .Basic && secret.as_bytes() == expected_secret
         .XApiKey { secret } => expected_kind is .XApiKey && secret.as_bytes() == expected_secret
         .XGoogApiKey { secret } => expected_kind is .XGoogApiKey && secret.as_bytes() == expected_secret
     }
@@ -64,6 +67,8 @@ pub struct UpstreamRequest {
     pub sensitive_body: bool = false
     pub connect_timeout_ms: u64 = arahkan.domain.DEFAULT_CONNECT_TIMEOUT_MS
     pub idle_timeout_ms: u64 = arahkan.domain.DEFAULT_IDLE_TIMEOUT_MS
+    /// Budget shared by the handshake and all TLS I/O after TCP connects.
+    pub tls_timeout_ms: Option<u64> = .None
 }
 
 @derive(Eq, Show)
@@ -404,6 +409,12 @@ priv fn zeroize_bytes_buf(mut buf: std.bytes.Bytes) {
     }
 }
 
+priv fn clear_stream_pending(mut stream: UpstreamStream) {
+    zeroize_bytes_buf(mut stream.pending)
+    stream.pending.clear()
+    stream.pending_off = 0
+}
+
 priv fn method_str(m: http.Method) -> str {
     match m {
         .Get => "GET"
@@ -516,14 +527,14 @@ priv fn connect_host(host: str, port: u16, connect_timeout_ms: u64) -> std.os.Fd
     fail .ConnectFailed
 }
 
-priv fn is_transport_managed_header(name: str) -> bool {
+priv fn is_transport_managed_header(name: str, auth: UpstreamAuth) -> bool {
     name.eq_ignore_ascii_case("host")
         || name.eq_ignore_ascii_case("connection")
         || name.eq_ignore_ascii_case("content-length")
         || name.eq_ignore_ascii_case("transfer-encoding")
         || name.eq_ignore_ascii_case("authorization")
         || name.eq_ignore_ascii_case("x-api-key")
-        || name.eq_ignore_ascii_case("x-goog-api-key")
+        || (auth is .XGoogApiKey && name.eq_ignore_ascii_case("x-goog-api-key"))
 }
 
 priv fn api_key_header(auth: UpstreamAuth) -> str {
@@ -548,7 +559,7 @@ priv fn build_http1_request(
     }
     wire.push_str("\r\nConnection: close\r\n")
     for h in req.headers {
-        if is_transport_managed_header(h.name) {
+        if is_transport_managed_header(h.name, auth) {
             continue
         }
         if !arahkan.domain.is_valid_header_name(h.name) || !arahkan.domain.is_valid_header_value(h.value) {
@@ -562,12 +573,12 @@ priv fn build_http1_request(
     }
     match auth {
         .None => ()
-        .Bearer { secret } => {
+        .Bearer { secret } | .Basic { secret } => {
             if !secret.is_valid_header_value() {
                 zeroize_bytes_buf(mut wire)
                 fail .InvalidHeader
             }
-            wire.push_str("Authorization: Bearer ")
+            wire.push_str(if auth is .Basic { "Authorization: Basic " } else { "Authorization: Bearer " })
             wire.push_bytes(secret.as_bytes())
             wire.push_str("\r\n")
         }
@@ -616,6 +627,7 @@ priv fn read_final_reply_head(
     is_head_method: bool,
 ) -> (http.ReplyHead, std.bytes.Bytes) needs { std.sys.Net } fails { TransportError } {
     let raw = std.bytes.Bytes.with_capacity(4096)
+    defer zeroize_bytes_buf(mut raw)
     let total_head_bytes: u64 = 0
     let interim_count: u64 = 0
 
@@ -649,6 +661,7 @@ priv fn read_final_reply_head(
         total_head_bytes += parsed_head.body_start
 
         let rest = std.bytes.Bytes.new()
+        errdefer zeroize_bytes_buf(mut rest)
         if parsed_head.body_start < raw.len() {
             rest.push_bytes(raw.view_of()[parsed_head.body_start..raw.len()])
         }
@@ -659,6 +672,7 @@ priv fn read_final_reply_head(
             if interim_count > MAX_INTERIM_HEADS {
                 fail .InvalidResponse
             }
+            zeroize_bytes_buf(mut raw)
             raw = move rest
             continue
         }
@@ -673,9 +687,9 @@ priv fn read_until_close_step(
     if stream.pending_off < stream.pending.len() {
         let out = std.bytes.Bytes.with_capacity(stream.pending.len() - stream.pending_off)
         out.push_bytes(stream.pending.view_of()[stream.pending_off..stream.pending.len()])
-        stream.pending.clear()
-        stream.pending_off = 0
+        clear_stream_pending(mut stream)
         if stream.total_body + out.len() > stream.max_body_bytes {
+            zeroize_bytes_buf(mut out)
             fail .BodyTooLarge
         }
         stream.total_body += out.len()
@@ -683,6 +697,7 @@ priv fn read_until_close_step(
     }
     if stream.total_body >= stream.max_body_bytes {
         let probe = std.bytes.Bytes.with_capacity(1)
+        defer zeroize_bytes_buf(mut probe)
         let n = match stream.fd {
             .Some(fd) => try {
                 std.sys.Net.recv_upto(fd, mut probe, 1)?
@@ -742,6 +757,7 @@ pub layer UpstreamTransport.CleartextHttp: UpstreamTransport needs { std.sys.Net
         }
 
         let (parsed_head, pending) = read_final_reply_head(fd, req.method is .Head)?
+        errdefer zeroize_bytes_buf(mut pending)
         let (content_type, headers) = parse_header_lines(parsed_head.headers)
         let head = UpstreamResponseHead {
             status: parsed_head.status,
@@ -793,8 +809,7 @@ pub layer UpstreamTransport.CleartextHttp: UpstreamTransport needs { std.sys.Net
                     stream.pending_off += take
                     stream.remaining -= take
                     if stream.pending_off >= stream.pending.len() {
-                        stream.pending.clear()
-                        stream.pending_off = 0
+                        clear_stream_pending(mut stream)
                     }
                     return .Some(std.bytes.Bytes.into_vec(move out))
                 }
@@ -821,6 +836,7 @@ pub layer UpstreamTransport.CleartextHttp: UpstreamTransport needs { std.sys.Net
                 loop {
                     if stream.pending_off < stream.pending.len() {
                         let decoded = std.bytes.Bytes.new()
+                        errdefer zeroize_bytes_buf(mut decoded)
                         let cap = MAX_UPSTREAM_BODY_BYTES - stream.total_body
                         let used = try {
                             stream.chunked.feed_bounded(
@@ -834,8 +850,7 @@ pub layer UpstreamTransport.CleartextHttp: UpstreamTransport needs { std.sys.Net
                         }
                         stream.pending_off += used
                         if stream.pending_off >= stream.pending.len() {
-                            stream.pending.clear()
-                            stream.pending_off = 0
+                            clear_stream_pending(mut stream)
                         }
                         if decoded.len() > 0 {
                             stream.total_body += decoded.len()
@@ -869,7 +884,8 @@ pub layer UpstreamTransport.CleartextHttp: UpstreamTransport needs { std.sys.Net
     }
 
     fn close(move stream: UpstreamStream) {
-        let UpstreamStream { fd, tls, .. } = move stream
+        let UpstreamStream { fd, tls, pending, .. } = move stream
+        zeroize_bytes_buf(mut pending)
         match move fd {
             .Some(raw_fd) => std.sys.Net.close_quiet(move raw_fd)
             .None => ()
@@ -951,7 +967,8 @@ priv fn stream_recv_upto(
 }
 
 priv fn close_stream_handles(move stream: UpstreamStream) needs { std.sys.Net, TlsTransport } {
-    let UpstreamStream { fd, tls, .. } = move stream
+    let UpstreamStream { fd, tls, pending, .. } = move stream
+    zeroize_bytes_buf(mut pending)
     match move tls {
         .Some(session) => TlsTransport.close(move session)
         .None => ()
@@ -967,6 +984,7 @@ priv fn read_final_reply_head_tls(
     is_head_method: bool,
 ) -> (http.ReplyHead, std.bytes.Bytes) needs { TlsTransport } fails { TransportError } {
     let raw = std.bytes.Bytes.with_capacity(4096)
+    defer zeroize_bytes_buf(mut raw)
     let total_head_bytes: u64 = 0
     let interim_count: u64 = 0
 
@@ -1000,6 +1018,7 @@ priv fn read_final_reply_head_tls(
         total_head_bytes += parsed_head.body_start
 
         let rest = std.bytes.Bytes.new()
+        errdefer zeroize_bytes_buf(mut rest)
         if parsed_head.body_start < raw.len() {
             rest.push_bytes(raw.view_of()[parsed_head.body_start..raw.len()])
         }
@@ -1010,6 +1029,7 @@ priv fn read_final_reply_head_tls(
             if interim_count > MAX_INTERIM_HEADS {
                 fail .InvalidResponse
             }
+            zeroize_bytes_buf(mut raw)
             raw = move rest
             continue
         }
@@ -1035,7 +1055,7 @@ priv fn build_h2_request_fields(
     fields.push(http.H2Field { name: std.bytes.of_str(":path"), value: std.bytes.of_str(parsed.target) })
 
     for h in req.headers {
-        if is_transport_managed_header(h.name) {
+        if is_transport_managed_header(h.name, auth) {
             continue
         }
         if !arahkan.domain.is_valid_header_name(h.name) || !arahkan.domain.is_valid_header_value(h.value) {
@@ -1045,12 +1065,12 @@ priv fn build_h2_request_fields(
     }
     match auth {
         .None => ()
-        .Bearer { secret } => {
+        .Bearer { secret } | .Basic { secret } => {
             if !secret.is_valid_header_value() {
                 fail .InvalidHeader
             }
             let val = std.bytes.Bytes.with_capacity(7 + secret.len())
-            val.push_str("Bearer ")
+            val.push_str(if auth is .Basic { "Basic " } else { "Bearer " })
             val.push_bytes(secret.as_bytes())
             fields.push(http.H2Field {
                 name: std.bytes.of_str("authorization"),
@@ -1123,6 +1143,10 @@ priv fn compact_pending(mut pending: std.bytes.Bytes, off: u64) -> std.bytes.Byt
     if off == 0 {
         return std.mem.replace(mut pending, std.bytes.Bytes.new())
     }
+    defer {
+        zeroize_bytes_buf(mut pending)
+        pending.clear()
+    }
     if off >= pending.len() {
         return std.bytes.Bytes.new()
     }
@@ -1191,6 +1215,7 @@ priv fn open_h2_stream(
     flush_tls_out(mut session, mut out)?
 
     let pending = std.bytes.Bytes.new()
+    defer zeroize_bytes_buf(mut pending)
     let pending_off: u64 = 0
     let body_off: u64 = 0
     while body_off < req.body.len() {
@@ -1224,13 +1249,18 @@ priv fn open_h2_stream(
             http.H2Error { .. } => fail .InvalidResponse
         }
         pending_off = at
-        flush_tls_out(mut session, mut out)?
-        if ev_opt is .Some(ev) {
-            match ev {
-                .Reset { stream, .. } if stream == stream_id => fail .ReadFailed
-                .GoAway { .. } => fail .ReadFailed
-                _ => ()
+        flush_tls_out(mut session, mut out) catch {
+            err => {
+                zeroize_h2_event_body(move ev_opt)
+                fail err
             }
+        }
+        let .Some(ev) = move ev_opt else { continue }
+        match move ev {
+            .Reset { stream, .. } if stream == stream_id => fail .ReadFailed
+            .GoAway { .. } => fail .ReadFailed
+            .Data { bytes, .. } => arahkan.domain.zeroize_bytes(mut bytes)
+            _ => ()
         }
     }
 
@@ -1245,9 +1275,14 @@ priv fn open_h2_stream(
             }
             let progressed = at > pending_off
             pending_off = at
-            flush_tls_out(mut session, mut out)?
-            if ev_opt is .Some(ev) {
-                match ev {
+            flush_tls_out(mut session, mut out) catch {
+                err => {
+                    zeroize_h2_event_body(move ev_opt)
+                    fail err
+                }
+            }
+            match move ev_opt {
+                .Some(ev) => match move ev {
                     .Headers { stream, headers, end_stream } if stream == stream_id => {
                         let head = parse_h2_response_head(headers)?
                         if head.status >= 100 && head.status < 200 && head.status != 101 {
@@ -1286,8 +1321,13 @@ priv fn open_h2_stream(
                     }
                     .Reset { stream, .. } if stream == stream_id => fail .ReadFailed
                     .GoAway { .. } => fail .ReadFailed
+                    .Data { bytes, .. } => {
+                        arahkan.domain.zeroize_bytes(mut bytes)
+                        continue
+                    }
                     _ => continue
                 }
+                .None => ()
             }
             if progressed {
                 continue
@@ -1303,6 +1343,13 @@ priv fn open_h2_stream(
         if n == 0 {
             fail .InvalidResponse
         }
+    }
+}
+
+priv fn zeroize_h2_event_body(move event: Option<http.H2StreamEvent>) {
+    match move event {
+        .Some(.Data { bytes, .. }) => arahkan.domain.zeroize_bytes(mut bytes)
+        _ => ()
     }
 }
 
@@ -1350,10 +1397,16 @@ priv fn read_h2_step(mut stream: UpstreamStream) -> Option<Vec<u8>> needs { std.
             }
             let progressed = at > stream.pending_off
             stream.pending_off = at
-            stream_flush_tls_out(mut stream, mut out)?
-            if ev_opt is .Some(ev) {
-                match ev {
+            stream_flush_tls_out(mut stream, mut out) catch {
+                err => {
+                    zeroize_h2_event_body(move ev_opt)
+                    fail err
+                }
+            }
+            match move ev_opt {
+                .Some(ev) => match move ev {
                     .Data { stream: sid, bytes, end_stream } if sid == target_id => {
+                        errdefer arahkan.domain.zeroize_bytes(mut bytes)
                         let dlen = bytes.len()
                         if dlen > 0 {
                             if stream.total_body + dlen > stream.max_body_bytes {
@@ -1393,8 +1446,13 @@ priv fn read_h2_step(mut stream: UpstreamStream) -> Option<Vec<u8>> needs { std.
                     }
                     .Reset { stream: sid, .. } if sid == target_id => fail .ReadFailed
                     .GoAway { .. } => fail .ReadFailed
+                    .Data { bytes, .. } => {
+                        arahkan.domain.zeroize_bytes(mut bytes)
+                        continue
+                    }
                     _ => continue
                 }
+                .None => ()
             }
             if progressed {
                 continue
@@ -1415,9 +1473,9 @@ priv fn read_until_close_step_live(
     if stream.pending_off < stream.pending.len() {
         let out = std.bytes.Bytes.with_capacity(stream.pending.len() - stream.pending_off)
         out.push_bytes(stream.pending.view_of()[stream.pending_off..stream.pending.len()])
-        stream.pending.clear()
-        stream.pending_off = 0
+        clear_stream_pending(mut stream)
         if stream.total_body + out.len() > stream.max_body_bytes {
+            zeroize_bytes_buf(mut out)
             fail .BodyTooLarge
         }
         stream.total_body += out.len()
@@ -1425,6 +1483,7 @@ priv fn read_until_close_step_live(
     }
     if stream.total_body >= stream.max_body_bytes {
         let probe = std.bytes.Bytes.with_capacity(1)
+        defer zeroize_bytes_buf(mut probe)
         let n = stream_recv_upto(mut stream, mut probe, 1)?
         if n == 0 {
             return .None
@@ -1458,7 +1517,9 @@ priv fn framing_from_reply_head(parsed_head: http.ReplyHead) -> (StreamFraming, 
 
 // Production upstream transport supporting cleartext http:// and audited https:// (HTTP/1.1 + HTTP/2
 // streaming via pure sans-I/O pkg/http framing) behind the shareable TlsTransport seam.
-pub layer UpstreamTransport.Live(tls_cfg: TlsConfig): UpstreamTransport needs { std.sys.Net, std.sys.Dns, TlsTransport } {
+pub layer UpstreamTransport.Live(tls_cfg: TlsConfig): UpstreamTransport needs {
+    std.sys.Net, std.sys.Dns, std.sys.Clock, TlsTransport,
+} {
     fn open(req: UpstreamRequest, move auth: UpstreamAuth) -> UpstreamStream fails { TransportError } {
         defer UpstreamAuth.zeroize(move auth)
         let parsed = try {
@@ -1469,8 +1530,12 @@ pub layer UpstreamTransport.Live(tls_cfg: TlsConfig): UpstreamTransport needs { 
 
         if parsed.scheme is .Https {
             let fd = connect_host(parsed.host, parsed.port, req.connect_timeout_ms)?
+            let connection_config = tls_cfg.clone()
+            if req.tls_timeout_ms is .Some(timeout_ms) {
+                connection_config.deadline_ns = .Some(std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000)))
+            }
             let session = try {
-                TlsTransport.connect(move fd, parsed.host, tls_cfg)?
+                TlsTransport.connect(move fd, parsed.host, connection_config)?
             } catch {
                 err => fail .TlsFailed { err }
             }
@@ -1486,6 +1551,7 @@ pub layer UpstreamTransport.Live(tls_cfg: TlsConfig): UpstreamTransport needs { 
                 err => fail .TlsFailed { err }
             }
             let (parsed_head, pending) = read_final_reply_head_tls(mut session, req.method is .Head)?
+            errdefer zeroize_bytes_buf(mut pending)
             let (content_type, headers) = parse_header_lines(parsed_head.headers)
             let head = UpstreamResponseHead {
                 status: parsed_head.status,
@@ -1521,6 +1587,7 @@ pub layer UpstreamTransport.Live(tls_cfg: TlsConfig): UpstreamTransport needs { 
         send_all_plain_fd(fd, wire.view_of())?
 
         let (parsed_head, pending) = read_final_reply_head(fd, req.method is .Head)?
+        errdefer zeroize_bytes_buf(mut pending)
         let (content_type, headers) = parse_header_lines(parsed_head.headers)
         let head = UpstreamResponseHead {
             status: parsed_head.status,
@@ -1566,8 +1633,7 @@ pub layer UpstreamTransport.Live(tls_cfg: TlsConfig): UpstreamTransport needs { 
                     stream.pending_off += take
                     stream.remaining -= take
                     if stream.pending_off >= stream.pending.len() {
-                        stream.pending.clear()
-                        stream.pending_off = 0
+                        clear_stream_pending(mut stream)
                     }
                     return .Some(std.bytes.Bytes.into_vec(move out))
                 }
@@ -1587,6 +1653,7 @@ pub layer UpstreamTransport.Live(tls_cfg: TlsConfig): UpstreamTransport needs { 
                 loop {
                     if stream.pending_off < stream.pending.len() {
                         let decoded = std.bytes.Bytes.new()
+                        errdefer zeroize_bytes_buf(mut decoded)
                         let cap = MAX_UPSTREAM_BODY_BYTES - stream.total_body
                         let used = try {
                             stream.chunked.feed_bounded(
@@ -1600,8 +1667,7 @@ pub layer UpstreamTransport.Live(tls_cfg: TlsConfig): UpstreamTransport needs { 
                         }
                         stream.pending_off += used
                         if stream.pending_off >= stream.pending.len() {
-                            stream.pending.clear()
-                            stream.pending_off = 0
+                            clear_stream_pending(mut stream)
                         }
                         if decoded.len() > 0 {
                             stream.total_body += decoded.len()

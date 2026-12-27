@@ -51,7 +51,7 @@ pub shareable service QuotaRuntime default QuotaRuntime.Off {
     fn switch_profile(profile: arahkan.domain.RouteProfile) {
         let _ = profile
     }
-    fn account_needs_reauth(account_id: str) {
+    fn sync_account_auth(account_id: str) {
         let _ = account_id
     }
     fn on_close(conn_id: http.ConnId) {
@@ -73,12 +73,6 @@ priv struct BurstWindow {
     priv count: u32 = 0
 }
 
-@derive(std.Json)
-priv struct AccountNeedsReauthEvent {
-    priv account_id: str
-    priv label: str
-}
-
 priv struct HeadroomSync {
     priv account_id: str
     priv model_id: str
@@ -92,6 +86,7 @@ priv struct QuotaState {
     priv coalescer: EventCoalescer
     priv widget_debouncer: WidgetSnapshotDebouncer
     priv widget_dirty: bool = false
+    priv needs_reauth: Set<str>
     priv profile: arahkan.domain.RouteProfile
     priv current_month_start_ms: i64 = 0
     priv spend_restored: bool = true
@@ -428,6 +423,7 @@ priv fn initial_quota_state(
         coalescer: EventCoalescer.new(),
         widget_debouncer: WidgetSnapshotDebouncer.new(),
         widget_dirty: false,
+        needs_reauth: Set.new(),
         profile: config.default_profile,
         current_month_start_ms: month_start,
         spend_restored,
@@ -475,7 +471,20 @@ priv fn build_snapshot(
     now_ms: u64,
 ) -> arahkan.quota.SnapshotV1 {
     let warnings = compute_budget_warnings(config, st)
-    st.engine.build_snapshot(st.ring.latest_seq(), now_ms, profile_name(st.profile), warnings)
+    let snapshot = st.engine.build_snapshot(st.ring.latest_seq(), now_ms, profile_name(st.profile), warnings)
+    for account in config.accounts {
+        if st.needs_reauth.contains(account.id) {
+            snapshot.needs_reauth.push(account_reauth_notice(account, config.privacy_mode))
+        }
+    }
+    snapshot
+}
+
+priv fn account_reauth_notice(account: arahkan.domain.UpstreamAccountConfig, privacy_mode: bool) -> arahkan.quota.AccountReauthNotice {
+    arahkan.quota.AccountReauthNotice {
+        account_id: account.id.clone(),
+        label: account.display_label(privacy_mode),
+    }
 }
 
 priv fn abs_diff_u32(a: u32, b: u32) -> u64 {
@@ -588,18 +597,25 @@ pub layer QuotaRuntime.Live(
         wall_ms()
     }
 
-    fn account_needs_reauth(account_id: str) {
+    fn sync_account_auth(account_id: str) {
         let .Some(account) = config.find_account(account_id) else { return }
-        let payload = std.json.encode(AccountNeedsReauthEvent {
-            account_id: account_id.clone(),
-            label: account.display_label(config.privacy_mode),
-        })
-        let event = EventKind.wire_name(.AccountNeedsReauth)
-        let record: SseEventRecord = std.sync.Mutex.with(state, { mut st =>
+        let payload = std.json.encode(account_reauth_notice(account, config.privacy_mode))
+        let record: Option<SseEventRecord> = std.sync.Mutex.with(state, { mut st =>
+            let needs_reauth = OAuthRuntime.needs_reauth(account_id)
+            if needs_reauth == st.needs_reauth.contains(account_id) { return .None }
+            let kind: EventKind = if needs_reauth {
+                let _ = st.needs_reauth.insert(account_id.clone())
+                .AccountNeedsReauth
+            } else {
+                let _ = st.needs_reauth.remove(account_id)
+                .AccountReauthenticated
+            }
+            let event = EventKind.wire_name(kind)
             let id = st.ring.push(event, payload)
-            SseEventRecord { id, wire_id: st.ring.format_wire_id(id), event: event.clone(), data: payload.clone() }
+            st.widget_dirty = true
+            .Some(SseEventRecord { id, wire_id: st.ring.format_wire_id(id), event, data: payload.clone() })
         })
-        emit_sse_frame(record)
+        if record is .Some(frame) { emit_sse_frame(frame) }
     }
 
     fn control(meta: http.RequestMeta, req: http.Request) -> http.Outcome {

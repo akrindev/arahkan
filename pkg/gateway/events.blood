@@ -11,6 +11,7 @@ pub enum EventKind {
     ProviderHealth
     QuotaExhausted
     AccountNeedsReauth
+    AccountReauthenticated
     Snapshot
     Heartbeat
 }
@@ -22,6 +23,7 @@ pub fn EventKind.wire_name(kind: EventKind) -> str {
         .ProviderHealth => "provider.health"
         .QuotaExhausted => "quota.exhausted"
         .AccountNeedsReauth => "account.needs_reauth"
+        .AccountReauthenticated => "account.reauthenticated"
         .Snapshot => "snapshot"
         .Heartbeat => "heartbeat"
     }

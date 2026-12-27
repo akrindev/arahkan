@@ -217,6 +217,29 @@ test "UpstreamTransport.Memory verifies linear auth and records sanitized reques
     }
 }
 
+test "Upstream transport preserves a local Gemini API key header when auth is unmanaged" {
+    let req = UpstreamRequest {
+        method: .Post,
+        url: "https://gemini.example/v1/models/example:generateContent",
+        headers: [arahkan.domain.HeaderPair { name: "x-goog-api-key", value: "local-key" }],
+        body: [],
+    }
+    let endpoint = http.parse_url(req.url)?
+    let no_auth = UpstreamAuth.none()
+    defer UpstreamAuth.zeroize(move no_auth)
+    let unmanaged = build_http1_request(req, no_auth, endpoint)?
+    defer zeroize_bytes_buf(mut unmanaged)
+    assert std.text.from_utf8_slice(unmanaged.view_of())?.contains("x-goog-api-key: local-key\r\n")
+
+    let auth = UpstreamAuth.XGoogApiKey { secret: arahkan.domain.SecretBytes.from_str("managed-key") }
+    defer UpstreamAuth.zeroize(move auth)
+    let managed = build_http1_request(req, auth, endpoint)?
+    defer zeroize_bytes_buf(mut managed)
+    let wire = std.text.from_utf8_slice(managed.view_of())?
+    assert wire.contains("x-goog-api-key: managed-key\r\n")
+    assert !wire.contains("x-goog-api-key: local-key\r\n")
+}
+
 @tag("native")
 test "UpstreamTransport.CleartextHttp rejects https URLs with TlsNotConfigured and rejects bad URLs" {
     provide { std.sys.Net.Live, std.sys.Dns.Memory, UpstreamTransport.CleartextHttp } {

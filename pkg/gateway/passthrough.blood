@@ -238,7 +238,6 @@ priv fn is_gateway_managed_request_header(name: str) -> bool {
         || name.eq_ignore_ascii_case("accept")
         || name.eq_ignore_ascii_case("authorization")
         || name.eq_ignore_ascii_case("x-api-key")
-        || name.eq_ignore_ascii_case("x-goog-api-key")
 }
 
 priv fn build_upstream_headers(
@@ -264,7 +263,8 @@ priv fn build_upstream_headers(
         }
     }
     for h in target.extra_headers {
-        if is_gateway_managed_request_header(h.name) {
+        if is_gateway_managed_request_header(h.name)
+            || (target.auth_kind is .XGoogApiKey && h.name.eq_ignore_ascii_case("x-goog-api-key")) {
             continue
         }
         headers.push(h.clone())
@@ -278,6 +278,7 @@ priv fn resolve_upstream_auth(
 ) -> UpstreamAuth needs { SecretStore } fails { SecretError } {
     match kind {
         .None => .None
+        .Basic => fail .InvalidRef
         .Bearer => {
             let secret = SecretStore.get(secret_ref)?
             if !secret.is_valid_header_value() {
@@ -1258,7 +1259,7 @@ priv fn handle_inference_with_runtime(
         }
         let res = attempt_target(target.clone(), client_dialect, meta, clean_path, body, connect_timeout_ms, idle_timeout_ms, now_ms)
         if target.oauth && OAuthRuntime.take_reauth_event(target.account_id) {
-            QuotaRuntime.account_needs_reauth(target.account_id)
+            QuotaRuntime.sync_account_auth(target.account_id)
         }
         match move res {
             .Buffered { result, failure } => {

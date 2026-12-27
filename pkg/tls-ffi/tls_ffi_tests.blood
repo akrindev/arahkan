@@ -77,7 +77,7 @@ priv fn open_loopback_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fai
 priv fn tls_server_accept_session(
     move fd: std.os.Fd,
     alpn_h2: u8,
-) -> arahkan.gateway.TlsSession needs { std.sys.Net, TlsFfi } fails { arahkan.gateway.TlsError } {
+) -> arahkan.gateway.TlsSession needs { std.sys.Net, std.sys.Poll, std.sys.Clock, TlsFfi } fails { arahkan.gateway.TlsError } {
     let .Some(server_cfg) = TlsFfi.server_config_new(TEST_SERVER_CERT_PEM, TEST_SERVER_KEY_PEM, alpn_h2) else {
         std.sys.Net.close_quiet(move fd)
         fail .HandshakeFailed
@@ -99,7 +99,7 @@ priv fn tls_server_accept_session(
 priv fn tls_server_write_all(
     mut session: arahkan.gateway.TlsSession,
     data: [u8],
-) needs { std.sys.Net, TlsFfi } fails { arahkan.gateway.TlsError } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, TlsFfi } fails { arahkan.gateway.TlsError } {
     let conn = TlsConnHandle.from_raw(session.handle())
     let off: u64 = 0
     while off < data.len() {
@@ -117,7 +117,7 @@ priv fn tls_server_read(
     mut session: arahkan.gateway.TlsSession,
     mut out: std.bytes.Bytes,
     max_bytes: u64,
-) -> u64 needs { std.sys.Net, TlsFfi } fails { arahkan.gateway.TlsError } {
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, TlsFfi } fails { arahkan.gateway.TlsError } {
     let conn = TlsConnHandle.from_raw(session.handle())
     let plain: Vec<u8> = Vec.filled(max_bytes, 0u8)
     let rx = std.bytes.Bytes.with_capacity(4096)
@@ -152,7 +152,7 @@ priv fn tls_server_read(
     }
 }
 
-priv fn tls_server_close(move session: arahkan.gateway.TlsSession) needs { std.sys.Net, TlsFfi } {
+priv fn tls_server_close(move session: arahkan.gateway.TlsSession) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, TlsFfi } {
     let raw = session.handle()
     if raw != 0 && !session.is_closed() {
         let conn = TlsConnHandle.from_raw(raw)
@@ -166,7 +166,7 @@ priv fn tls_server_close(move session: arahkan.gateway.TlsSession) needs { std.s
     free_conn_and_close_fd(move session)
 }
 
-priv fn run_h1_sse_server(move listener: std.os.Fd) -> bool needs { std.sys.Net, TlsFfi } {
+priv fn run_h1_sse_server(move listener: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, TlsFfi } {
     defer std.sys.Net.close_quiet(move listener)
     let .Ok(fd) = (try std.sys.Net.accept(listener)) else {
         return false
@@ -198,7 +198,7 @@ priv fn run_h1_sse_server(move listener: std.os.Fd) -> bool needs { std.sys.Net,
     (try tls_server_write_all(mut session, std.bytes.of_str(reply))).is_ok()
 }
 
-priv fn run_h2_sse_server(move listener: std.os.Fd) -> bool needs { std.sys.Net, TlsFfi } {
+priv fn run_h2_sse_server(move listener: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, TlsFfi } {
     defer std.sys.Net.close_quiet(move listener)
     let .Ok(fd) = (try std.sys.Net.accept(listener)) else {
         return false
@@ -321,8 +321,31 @@ priv fn drain_stream_to_str(
 }
 
 @tag("native")
+test "rustls-ffi reaches the TLS deadline when a loopback peer never handshakes" {
+    provide { TlsFfi, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let (client, peer) = open_loopback_pair()?
+        defer std.sys.Net.close_quiet(move peer)
+        let deadline = std.sys.Clock.now().saturating_add(250_000_000)
+        let cfg = arahkan.gateway.TlsConfig { deadline_ns: .Some(deadline) }
+        provide { TlsTransport.Rustls(cfg) } {
+            let result = try arahkan.gateway.TlsTransport.connect(move client, "localhost", cfg)
+            match move result {
+                .Err(err) => assert err is .TimedOut
+                .Ok(session) => {
+                    arahkan.gateway.TlsTransport.close(move session)
+                    assert false
+                }
+            }
+        }
+    }
+}
+
+@tag("native")
 test "rustls-ffi verifies custom_ca_bundle over TLS 1.3 HTTP/1.1 SSE via UpstreamTransport.Live" {
-    provide { TlsFfi, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Net.Live, std.sys.Dns.Memory, std.tasks.PoolTasks } {
+    provide {
+        TlsFfi, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Net.Live, std.sys.Dns.Memory,
+        std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks,
+    } {
         let tmp = std.r#test.TempDir.with_prefix("arahkan-tls-h1-")?
         defer { tmp.close() ?? () }
         let ca_path = std.path.join(tmp.path(), "ca.pem")
@@ -365,7 +388,10 @@ test "rustls-ffi verifies custom_ca_bundle over TLS 1.3 HTTP/1.1 SSE via Upstrea
 
 @tag("native")
 test "rustls-ffi resolves SSL_CERT_FILE and streams HTTPS HTTP/2 via H2Conn and UpstreamTransport.Live" {
-    provide { TlsFfi, std.sys.Env.Test, std.sys.SystemFs, std.sys.Net.Live, std.sys.Dns.Memory, std.tasks.PoolTasks } {
+    provide {
+        TlsFfi, std.sys.Env.Test, std.sys.SystemFs, std.sys.Net.Live, std.sys.Dns.Memory,
+        std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks,
+    } {
         let tmp = std.r#test.TempDir.with_prefix("arahkan-tls-h2-")?
         defer { tmp.close() ?? () }
         let ca_path = std.path.join(tmp.path(), "ca.pem")
@@ -388,6 +414,7 @@ test "rustls-ffi resolves SSL_CERT_FILE and streams HTTPS HTTP/2 via H2Conn and 
                         url: "https://localhost:$port/v1/chat/completions",
                         headers: [arahkan.domain.HeaderPair { name: "Content-Type", value: "application/json" }],
                         body: std.bytes.of_str(r#"{"stream":true}"#),
+                        tls_timeout_ms: .Some(5_000),
                     }
                     let stream = arahkan.gateway.UpstreamTransport.open(req, arahkan.gateway.UpstreamAuth.none())?
                     defer arahkan.gateway.UpstreamTransport.close(move stream)
@@ -412,7 +439,10 @@ test "rustls-ffi resolves SSL_CERT_FILE and streams HTTPS HTTP/2 via H2Conn and 
 
 @tag("native")
 test "rustls-ffi rejects untrusted CA, wrong SNI hostname, and missing custom_ca_bundle" {
-    provide { TlsFfi, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Net.Live, std.tasks.PoolTasks } {
+    provide {
+        TlsFfi, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Net.Live,
+        std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks,
+    } {
         let tmp = std.r#test.TempDir.with_prefix("arahkan-tls-err-")?
         defer { tmp.close() ?? () }
         let untrusted_path = std.path.join(tmp.path(), "untrusted.pem")

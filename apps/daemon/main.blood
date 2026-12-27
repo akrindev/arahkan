@@ -99,7 +99,7 @@ priv fn run_poll_loop(
 
 priv fn run_oauth_loop(
     move stop_rx: std.sync.Receiver<()>,
-    config: arahkan.domain.GatewayConfig,
+    account_id: str,
 ) needs {
     arahkan.gateway.OAuthLogin,
     arahkan.gateway.OAuthRuntime,
@@ -110,13 +110,11 @@ priv fn run_oauth_loop(
     loop {
         match stop_rx.recv_timeout(MAINTENANCE_TICK_NS) {
             .Err(.Timeout) => {
-                arahkan.gateway.OAuthRuntime.refresh_due(arahkan.gateway.wall_ms())
-                for account in config.accounts {
-                    if account.oauth.is_some() && arahkan.gateway.OAuthRuntime.take_reauth_event(account.id) {
-                        arahkan.gateway.QuotaRuntime.account_needs_reauth(account.id)
-                    }
+                arahkan.gateway.OAuthRuntime.refresh_due(account_id, arahkan.gateway.wall_ms())
+                if arahkan.gateway.OAuthRuntime.take_reauth_event(account_id) {
+                    arahkan.gateway.QuotaRuntime.sync_account_auth(account_id)
                 }
-                arahkan.gateway.OAuthLogin.poll_due()
+                arahkan.gateway.OAuthLogin.poll_due(account_id)
             }
             .Ok(()) | .Err(.Closed) => break
         }
@@ -130,6 +128,41 @@ priv fn needs_oauth_callback(config: arahkan.domain.GatewayConfig) -> bool {
         }
     }
     false
+}
+
+priv fn release_callback_socket(
+    move socket: std.sync.Shared<std.sync.Mutex<Option<std.os.Fd>>>,
+) needs { std.sys.Net } {
+    std.sync.Shared.release_mutex_with(move socket, { move unclaimed =>
+        match move unclaimed {
+            .Some(listener) => std.sys.Net.close_quiet(move listener)
+            .None => ()
+        }
+    })
+}
+
+priv fn run_callback_listener(
+    move socket: std.sync.Shared<std.sync.Mutex<Option<std.os.Fd>>>,
+    receive: std.sync.Receiver<()>,
+) -> bool needs {
+    arahkan.gateway.OAuthLogin,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    defer release_callback_socket(move socket)
+    let claimed = std.sync.Shared.with_mutex(socket, { mut slot => std.mem.replace(mut slot, .None) })
+    let .Some(listener) = move claimed else { return true }
+    try {
+        arahkan.gateway.serve_oauth_callback(move listener, receive.share())?
+        true
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("arahkan-daemon: OAuth callback listener failed")
+            false
+        }
+    }
 }
 
 priv fn serve_daemon_inner(
@@ -163,22 +196,16 @@ priv fn serve_daemon_inner(
         (.None, 0u16)
     }
     let (callback_listener, callback_port) = move callback_binding
-    let callback_socket = std.sync.Mutex.new(move callback_listener)
-    defer {
-        let unclaimed = std.sync.Mutex.into_inner(move callback_socket)
-        match move unclaimed {
-            .Some(listener) => std.sys.Net.close_quiet(move listener)
-            .None => ()
-        }
-    }
+    let callback_socket = std.sync.Shared.new_mutex(move callback_listener)
+    defer release_callback_socket(move callback_socket)
     let rt = arahkan.gateway.RouterRuntime.from_config(config)
     let rt_q = arahkan.gateway.RouterRuntime.share(rt)
     let result_code: u8 = 0u8
     try {
         provide {
             arahkan.gateway.OAuthRuntime.Live(config),
-            arahkan.gateway.OAuthLogin.Live(config, callback_port),
             arahkan.gateway.QuotaRuntime.Live(config, move rt_q, feed),
+            arahkan.gateway.OAuthLogin.Live(config, callback_port),
             arahkan.gateway.GatewayExchangeWithRuntime(config, move rt),
         } {
             let stop_ch: std.sync.Channel<()> = std.sync.Channel.new(1)
@@ -191,22 +218,13 @@ priv fn serve_daemon_inner(
                 scope {
                     let maint = fork { run_maintenance_loop(rx.share(), retention_days) }
                     let poller = fork { run_poll_loop(rx.share()) }
-                    let oauth = fork { run_oauth_loop(rx.share(), config) }
-                    let callback = fork {
-                        let listener = std.sync.Mutex.with(callback_socket, { mut slot =>
-                            std.mem.replace(mut slot, .None)
-                        })
-                        match move listener {
-                            .Some(listener) => try {
-                                arahkan.gateway.serve_oauth_callback(move listener, rx.share())?
-                                true
-                            } catch {
-                                _ => {
-                                    std.sys.Stdio.eprintln("arahkan-daemon: OAuth callback listener failed")
-                                    false
-                                }
-                            }
-                            .None => true
+                    let callback = fork { run_callback_listener(callback_socket.share(), rx) }
+                    let oauth_tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                    for index in 0..config.accounts.len() {
+                        let account = config.accounts[index]
+                        if account.enabled && account.oauth.is_some() {
+                            let task = fork { run_oauth_loop(rx.share(), config.accounts[index].id) }
+                            Vec.push_linear(mut oauth_tasks, move task)
                         }
                     }
                     try {
@@ -228,7 +246,7 @@ priv fn serve_daemon_inner(
                     std.sync.Sink.release(move stop_sink)
                     std.tasks.Task.join_ok(move maint)
                     std.tasks.Task.join_ok(move poller)
-                    std.tasks.Task.join_ok(move oauth)
+                    Vec.drain_with(move oauth_tasks, { move task => std.tasks.Task.join_ok(move task) })
                     if !std.tasks.Task.join_ok(move callback) {
                         conflict_msg = .Some("OAuth callback listener failed")
                     }

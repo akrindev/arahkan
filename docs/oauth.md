@@ -30,10 +30,13 @@ label = "Work account"
 # Optional overrides for this Upstream Account.
 # client_id = "another-registered-client-id"
 # client_secret_ref = "env:EXAMPLE_OAUTH_CLIENT_SECRET"
+# client_secret_auth = "client_secret_post"
 # scopes = ["inference"]
 ```
 
 Keep `[accounts.oauth]` to opt this account into OAuth. Repeat `[[accounts]]` with a distinct `id` and writable `secret_ref` for each sign-in. The Gateway stores and rotates a single token bundle at that reference. The `env:` and `file:` backends are read-only and can supply the Control Plane bearer or a client secret. Use a separate reference for each OAuth token bundle.
+
+Client secrets use HTTP Basic by default. Set `client_secret_auth = "client_secret_post"` when the Provider registers the client for form-body authentication.
 
 On Linux without a writable desktop keyring, set `ARAHKAN_VAULT_PATH` and supply the vault key through `ARAHKAN_VAULT_KEY_FILE` or `ARAHKAN_VAULT_KEY`. The account label in login responses becomes `Upstream Account` when Privacy Mode is enabled.
 
@@ -53,6 +56,8 @@ Send a JSON object with `action` and `account_id` to `POST /api/v1/oauth`. Inclu
 | `submit_code` | Completes a pending `start_code` flow manually. Include the `code` and `state` from the same callback URL as top-level JSON fields. This applies when the browser can show the callback URL but cannot reach the loopback listener. |
 
 The callback listener binds to `127.0.0.1` on a temporary port. OAuth login responses carry only verification details and account status. The Gateway exchanges and refreshes tokens over HTTPS and saves them in SecretStore.
+
+Account status changes appear on the Control Plane event stream. The snapshot's `needs_reauth` list preserves the state for clients that reconnect after a grant was revoked.
 
 ## Use a Provider with an API key
 

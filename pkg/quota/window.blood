@@ -89,6 +89,12 @@ pub struct AccountQuotaSummary {
 }
 
 @derive(Eq, Show, std.Json)
+pub struct AccountReauthNotice {
+    pub account_id: str
+    pub label: str
+}
+
+@derive(Eq, Show, std.Json)
 pub struct SnapshotV1 {
     pub schema_version: u32 = QUOTA_SNAPSHOT_SCHEMA_VERSION
     pub seq: u64 = 0
@@ -97,6 +103,7 @@ pub struct SnapshotV1 {
     pub accounts: Vec<AccountQuotaSummary> = []
     pub windows: Vec<Window> = []
     pub budget_warnings: Vec<BudgetWarning> = []
+    pub needs_reauth: Vec<AccountReauthNotice> = []
 }
 
 
