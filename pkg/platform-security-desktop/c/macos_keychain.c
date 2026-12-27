@@ -146,7 +146,7 @@ int32_t arahkan_macos_keychain_get(
     }
     OSStatus st = errSecSuccess;
     int32_t rc = kc_get_impl(ref_ptr, ref_len, out_ptr, out_cap, out_len, 1, &st);
-    if (should_fallback_dp_status(st)) {
+    if (st == errSecItemNotFound || should_fallback_dp_status(st)) {
         rc = kc_get_impl(ref_ptr, ref_len, out_ptr, out_cap, out_len, 0, &st);
     }
     return rc;
@@ -272,8 +272,11 @@ int32_t arahkan_macos_keychain_delete(const uint8_t *ref_ptr, size_t ref_len) {
     }
     OSStatus st = errSecSuccess;
     int32_t rc = kc_delete_impl(ref_ptr, ref_len, 1, &st);
-    if (should_fallback_dp_status(st)) {
+    if (st == errSecItemNotFound || should_fallback_dp_status(st)) {
         rc = kc_delete_impl(ref_ptr, ref_len, 0, &st);
+    } else if (rc == ARAHKAN_KC_OK) {
+        OSStatus legacy_st = errSecSuccess;
+        (void)kc_delete_impl(ref_ptr, ref_len, 0, &legacy_st);
     }
     return rc;
 }
