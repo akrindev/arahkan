@@ -105,6 +105,12 @@ pub fn RouterRuntime.begin_probe(
     })
 }
 
+pub fn RouterRuntime.can_attempt(rt: RouterRuntime, target: arahkan.router.ResolvedTarget, now_ms: u64) -> bool {
+    std.sync.Shared.with_mutex<RouterRuntimeState, bool>(rt.inner, { st =>
+        st.circuits.can_attempt(target.provider_id, target.account_id, target.model_id, now_ms)
+    })
+}
+
 pub fn RouterRuntime.release_probe(
     rt: RouterRuntime,
     provider_id: str,
@@ -158,6 +164,18 @@ pub fn RouterRuntime.record_failure(
     })
 }
 
+pub fn RouterRuntime.rate_limited_until(rt: RouterRuntime, account_id: str, now_ms: u64) -> Option<u64> {
+    std.sync.Shared.with_mutex<RouterRuntimeState, Option<u64>>(rt.inner, { st =>
+        st.circuits.rate_limited_until(account_id, now_ms)
+    })
+}
+
+pub fn RouterRuntime.zero_quota_retry_at(rt: RouterRuntime, account_id: str, now_ms: u64) -> Option<u64> {
+    std.sync.Shared.with_mutex<RouterRuntimeState, Option<u64>>(rt.inner, { mut st =>
+        st.circuits.zero_quota_retry_at(account_id, now_ms)
+    })
+}
+
 pub fn RouterRuntime.circuit_snapshot(
     rt: RouterRuntime,
     scope: arahkan.router.CircuitScope,
@@ -169,20 +187,26 @@ pub fn RouterRuntime.circuit_snapshot(
     })
 }
 
-pub fn parse_retry_after_ms(headers: [arahkan.domain.HeaderPair]) -> Option<u64> {
+pub fn parse_retry_after_ms(headers: [arahkan.domain.HeaderPair], wall_ms: Option<u64> = .None) -> Option<u64> {
     for h in headers {
         if h.name.eq_ignore_ascii_case("retry-after") {
             let trimmed = h.value.trim_view()
             if trimmed.is_empty() {
                 return .None
             }
-            let secs = try {
-                std.num.parse_u64(trimmed)?
+            let secs: Option<u64> = try {
+                .Some(std.num.parse_u64(trimmed)?)
             } catch {
-                std.Malformed {} | std.Overflow {} => return .None
+                std.Overflow {} => return .Some(std.u64.MAX),
+                std.Malformed {} => .None,
             }
-            let ms = if std.u64.MAX / 1000 >= secs { secs * 1000 } else { std.u64.MAX }
-            return .Some(ms)
+            if secs is .Some(n) { return .Some(n.saturating_mul(1000)) }
+            let .Some(now_ms) = wall_ms else { return .None }
+            if now_ms > std.i64.MAX.to_u64() / 1_000_000 { return .None }
+            let now = std.time.Timestamp { ns: now_ms.to_i64() * 1_000_000 }
+            let .Some(date) = http.parse_date_at(trimmed, now) else { return .None }
+            let end_ms = std.num.max(date.ns / 1_000_000, 0i64).to_u64()
+            return .Some(end_ms.saturating_sub(now_ms))
         }
     }
     .None

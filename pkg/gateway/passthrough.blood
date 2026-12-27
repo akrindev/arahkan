@@ -1105,7 +1105,8 @@ priv fn prepare_inference(
     method: http.Method,
     clean_path: str,
     body: [u8],
-) -> Result<(arahkan.protocol.OpenAiRequestMeta, u64, u64, arahkan.domain.CapabilityMask), http.Response> {
+    profile: arahkan.domain.RouteProfile,
+) -> Result<(arahkan.protocol.OpenAiRequestMeta, u64, u64, arahkan.domain.CapabilityMask, u64), http.Response> {
     if !(method is .Post) {
         return .Err(http.Response.wrong_method_json("POST"))
     }
@@ -1120,16 +1121,28 @@ priv fn prepare_inference(
         .Some(r) => (r.connect_timeout_ms, r.idle_timeout_ms, r.strict_capabilities)
         .None => (arahkan.domain.DEFAULT_CONNECT_TIMEOUT_MS, arahkan.domain.DEFAULT_IDLE_TIMEOUT_MS, false)
     }
-    let required_caps = if strict_caps && clean_path != "/v1/embeddings" {
+    let use_pools = config.profile_tier_policy(profile).is_some() || (match config.find_route(meta.model) {
+        .Some(route) => !route.tier_policy.pools.is_empty()
+        .None => false
+    })
+    let (required_caps, requested_tokens) = if (strict_caps || use_pools) && clean_path != "/v1/embeddings" {
         try {
-            arahkan.protocol.parse_canonical_request(client_dialect, body, meta.model)?.required_capabilities()
+            let canonical = arahkan.protocol.parse_canonical_request(client_dialect, body, meta.model)?
+            let required = canonical.required_capabilities()
+            if use_pools && canonical.response_format is .JsonObject { required.structured_json_schema = true }
+            (required, canonical.max_tokens ?? 0u64)
         } catch {
-            arahkan.protocol.Error { .. } => arahkan.domain.CapabilityMask { streaming: meta.stream }
+            arahkan.protocol.Error { status, code, message } => {
+                if use_pools {
+                    return .Err(client_error_response(client_dialect, status, "invalid_request_error", code, message))
+                }
+                (arahkan.domain.CapabilityMask { streaming: meta.stream }, 0u64)
+            }
         }
     } else {
-        arahkan.domain.CapabilityMask { streaming: meta.stream }
+        (arahkan.domain.CapabilityMask { streaming: meta.stream }, 0u64)
     }
-    .Ok((move meta, connect_timeout_ms, idle_timeout_ms, required_caps))
+    .Ok((move meta, connect_timeout_ms, idle_timeout_ms, required_caps, requested_tokens))
 }
 
 priv fn route_error_response(
@@ -1151,7 +1164,7 @@ priv fn handle_inference_stateless(
     clean_path: str,
     body: [u8],
 ) -> Decision needs { UpstreamTransport, SecretStore, OAuthRuntime } {
-    let (meta, connect_timeout_ms, idle_timeout_ms, required_caps) = match prepare_inference(config, client_dialect, method, clean_path, body) {
+    let (meta, connect_timeout_ms, idle_timeout_ms, required_caps, requested_tokens) = match prepare_inference(config, client_dialect, method, clean_path, body, config.default_profile) {
         .Ok(v) => v
         .Err(resp) => return .Buffered(DispatchResult { response: move resp, observation: .None })
     }
@@ -1160,20 +1173,65 @@ priv fn handle_inference_stateless(
         profile: config.default_profile,
         now_ms: 0,
     }
-    let targets = try {
-        arahkan.router.select_targets(config, meta.model, ctx)?
-    } catch {
-        err => return .Buffered(DispatchResult { response: route_error_response(client_dialect, err), observation: .None })
+    let pool_dispatch: Option<TierPoolDispatch> = if config.tier_pools.is_empty() {
+        .None
+    } else {
+        prepare_tier_pool_dispatch(config, meta.model, ctx, requested_tokens, default_tier_pool_catalog(config))
+    }
+    let from_pools = pool_dispatch.is_some()
+    let free_only = false
+    let targets = match move pool_dispatch {
+        .Some(plan) => {
+            free_only = plan.free_only
+            let targets: Vec<arahkan.router.ResolvedTarget> = []
+            let seen = Set.new<str>()
+            for pool in move plan.pools {
+                append_pool_targets(mut targets, mut seen, arahkan.router.rank_pool_targets(pool, ctx, Map.new<str, u32>(), plan.strategy))
+            }
+            if targets.is_empty() && !free_only {
+                let err = arahkan.router.RouteError.NoCompatibleTargets { route_name: meta.model.clone() }
+                return .Buffered(DispatchResult { response: route_error_response(client_dialect, err), observation: .None })
+            }
+            move targets
+        }
+        .None => try {
+            arahkan.router.select_targets(config, meta.model, ctx)?
+        } catch {
+            err => return .Buffered(DispatchResult { response: route_error_response(client_dialect, err), observation: .None })
+        }
     }
     let last_failure: Option<http.Response> = .None
+    let rate_limited = Set.new<str>()
+    let failed_accounts = Set.new<str>()
+    let prior_tier: Option<arahkan.domain.BillingTier> = .None
+    let retry_at: Option<u64> = .None
     for target in move targets {
+        let account_id = target.account_id.clone()
+        if from_pools && prior_tier.is_some() && prior_tier != .Some(target.tier) {
+            let earlier_target_healthy = for account in failed_accounts.items_view() {
+                if !rate_limited.contains(account) { break true }
+            } else { false }
+            if earlier_target_healthy { break }
+            failed_accounts = Set.new<str>()
+        }
+        prior_tier = .Some(target.tier)
+        if from_pools && rate_limited.contains(account_id) { continue }
         match attempt_target(move target, client_dialect, meta, clean_path, body, connect_timeout_ms, idle_timeout_ms, 0) {
             .Buffered { result, .. } => return .Buffered(result)
             .Streaming(active) => return .Streaming(move active)
-            .PreFirstByteFailure { response, .. } => {
+            .PreFirstByteFailure { response, status, resp_headers, .. } => {
+                if from_pools && status == 429 {
+                    let delay = parse_retry_after_ms(resp_headers) ?? 30_000u64
+                    if delay > 0 { let _ = rate_limited.insert(account_id.clone()) }
+                    retry_at = earlier_retry(retry_at, .Some(delay))
+                }
+                if from_pools { let _ = failed_accounts.insert(move account_id) }
                 last_failure = .Some(move response)
             }
         }
+    }
+    if free_only {
+        return .Buffered(DispatchResult { response: free_pool_exhausted_response(client_dialect, retry_at, 0), observation: .None })
     }
     match move last_failure {
         .Some(resp) => .Buffered(DispatchResult { response: move resp, observation: .None })
@@ -1207,7 +1265,8 @@ priv fn handle_inference_with_runtime(
     clean_path: str,
     body: [u8],
 ) -> Decision needs { UpstreamTransport, SecretStore, QuotaRuntime, OAuthRuntime } {
-    let (meta, connect_timeout_ms, idle_timeout_ms, required_caps) = match prepare_inference(config, client_dialect, method, clean_path, body) {
+    let profile = rt.get_profile()
+    let (meta, connect_timeout_ms, idle_timeout_ms, required_caps, requested_tokens) = match prepare_inference(config, client_dialect, method, clean_path, body, profile) {
         .Ok(v) => v
         .Err(resp) => return .Buffered(DispatchResult { response: move resp, observation: .None })
     }
@@ -1218,21 +1277,49 @@ priv fn handle_inference_with_runtime(
             "",
             meta.model,
             429,
-            [],
             arahkan.quota.LIMIT_REASON_LOCAL_BUDGET,
             now_ms,
         )
         return .Buffered(DispatchResult { response: local_budget_cap_response(client_dialect), observation: .None })
     }
     let ctx = rt.next_routing_context(meta.model, required_caps, now_ms)
-    let targets = try {
-        arahkan.router.select_targets(config, meta.model, ctx)?
-    } catch {
-        err => return .Buffered(DispatchResult { response: route_error_response(client_dialect, err), observation: .None })
+    ctx.profile = profile
+    let pool_dispatch: Option<TierPoolDispatch> = if config.tier_pools.is_empty() {
+        .None
+    } else {
+        prepare_tier_pool_dispatch(config, meta.model, ctx, requested_tokens, QuotaRuntime.tier_pool_catalog(config))
+    }
+    let from_pools = pool_dispatch.is_some()
+    let free_only = false
+    let targets = match move pool_dispatch {
+        .Some(plan) => {
+            free_only = plan.free_only
+            let targets = rank_tier_pool_dispatch(move plan, ctx)
+            if targets.is_empty() && !free_only {
+                let err = arahkan.router.RouteError.NoCompatibleTargets { route_name: meta.model.clone() }
+                return .Buffered(DispatchResult { response: route_error_response(client_dialect, err), observation: .None })
+            }
+            move targets
+        }
+        .None => try {
+            arahkan.router.select_targets(config, meta.model, ctx)?
+        } catch {
+            err => return .Buffered(DispatchResult { response: route_error_response(client_dialect, err), observation: .None })
+        }
     }
     let last_failure: Option<http.Response> = .None
     let skipped_by_budget = false
+    let retry_at: Option<u64> = .None
+    let prior_tier: Option<arahkan.domain.BillingTier> = .None
+    let prior_pool_targets: Vec<arahkan.router.ResolvedTarget> = []
     for target in move targets {
+        let attempt_ms = QuotaRuntime.current_wall_ms(now_ms)
+        if from_pools && prior_tier.is_some() && prior_tier != .Some(target.tier) {
+            if any_pool_target_still_healthy(rt, prior_pool_targets, attempt_ms) { break }
+            prior_pool_targets.clear()
+        }
+        prior_tier = .Some(target.tier)
+        if from_pools { prior_pool_targets.push(target.clone()) }
         if target.oauth && OAuthRuntime.needs_reauth(target.account_id) { continue }
         match QuotaRuntime.check_budget_before_dispatch(target.account_id, now_ms) {
             .GlobalHardCapped => {
@@ -1242,7 +1329,6 @@ priv fn handle_inference_with_runtime(
                     target.account_id,
                     target.model_id,
                     429,
-                    [],
                     arahkan.quota.LIMIT_REASON_LOCAL_BUDGET,
                     now_ms,
                 )
@@ -1254,51 +1340,71 @@ priv fn handle_inference_with_runtime(
             }
             .Allowed => ()
         }
-        if !rt.begin_probe(target.provider_id, target.account_id, target.model_id, now_ms) {
+        if from_pools && pool_retry_at(rt, target, attempt_ms) is .Some(deadline) {
+            retry_at = earlier_retry(retry_at, .Some(deadline))
             continue
         }
-        let res = attempt_target(target.clone(), client_dialect, meta, clean_path, body, connect_timeout_ms, idle_timeout_ms, now_ms)
+        if !rt.begin_probe(target.provider_id, target.account_id, target.model_id, attempt_ms) {
+            continue
+        }
+        let res = attempt_target(target.clone(), client_dialect, meta, clean_path, body, connect_timeout_ms, idle_timeout_ms, attempt_ms)
+        let end_ms = QuotaRuntime.current_wall_ms(attempt_ms)
+        let latency_ms = end_ms.saturating_sub(attempt_ms)
         if target.oauth && OAuthRuntime.take_reauth_event(target.account_id) {
             QuotaRuntime.sync_account_auth(target.account_id)
         }
         match move res {
             .Buffered { result, failure } => {
                 match failure {
-                    .Some(fkind) => rt.record_failure(target.provider_id, target.account_id, target.model_id, fkind, now_ms)
-                    .None => rt.record_success(target.provider_id, target.account_id, target.model_id, 0, now_ms)
+                    .Some(fkind) => rt.record_failure(target.provider_id, target.account_id, target.model_id, fkind, end_ms)
+                    .None => rt.record_success(target.provider_id, target.account_id, target.model_id, latency_ms, end_ms)
                 }
                 if result.observation is .Some(obs) {
-                    let end_ms = QuotaRuntime.current_wall_ms(now_ms)
-                    let latency_ms = if end_ms >= now_ms { end_ms - now_ms } else { 0 }
                     QuotaRuntime.record_observation(obs, latency_ms, end_ms)
                 }
                 return .Buffered(result)
             }
             .Streaming(active) => {
-                active.start_ms = now_ms
-                rt.record_success(target.provider_id, target.account_id, target.model_id, 0, now_ms)
+                active.start_ms = attempt_ms
+                rt.record_success(target.provider_id, target.account_id, target.model_id, latency_ms, end_ms)
                 return .Streaming(move active)
             }
             .PreFirstByteFailure { response, failure, status, resp_headers } => {
-                match failure {
-                    .Some(fkind) => rt.record_failure(target.provider_id, target.account_id, target.model_id, fkind, now_ms)
-                    .None => rt.release_probe(target.provider_id, target.account_id, target.model_id)
-                }
                 if status == 429 {
+                    let quota = QuotaRuntime.observe_rate_limit(target.provider_id, target.account_id, target.model_id, resp_headers, end_ms)
+                    let delay: Option<u64> = match parse_retry_after_ms(resp_headers, .Some(end_ms)) {
+                        .Some(ms) => .Some(ms)
+                        .None => {
+                            let reset = if quota.exhausted { quota.exhausted_resets_at_ms } else { quota.resets_at_ms }
+                            reset.map { move deadline => deadline.saturating_sub(end_ms) }
+                        }
+                    }
+                    rt.record_failure(target.provider_id, target.account_id, target.model_id, .RateLimited { retry_after_ms: delay }, end_ms)
+                    if from_pools {
+                        retry_at = earlier_retry(retry_at, pool_retry_at(rt, target, end_ms))
+                    }
                     QuotaRuntime.record_limit_event(
                         target.route_name,
                         target.provider_id,
                         target.account_id,
                         target.model_id,
                         429,
-                        resp_headers,
                         "upstream_rate_limit",
-                        now_ms,
+                        end_ms,
                     )
+                } else {
+                    match failure {
+                        .Some(fkind) => rt.record_failure(target.provider_id, target.account_id, target.model_id, fkind, end_ms)
+                        .None => rt.release_probe(target.provider_id, target.account_id, target.model_id)
+                    }
                 }
                 last_failure = .Some(move response)
             }
         }
+    }
+    if free_only && !(skipped_by_budget && last_failure.is_none() && retry_at.is_none()) {
+        let end_ms = QuotaRuntime.current_wall_ms(now_ms)
+        return .Buffered(DispatchResult { response: free_pool_exhausted_response(client_dialect, retry_at, end_ms), observation: .None })
     }
     match move last_failure {
         .Some(resp) => .Buffered(DispatchResult { response: move resp, observation: .None })
@@ -1310,7 +1416,6 @@ priv fn handle_inference_with_runtime(
                     "",
                     meta.model,
                     429,
-                    [],
                     arahkan.quota.LIMIT_REASON_LOCAL_BUDGET,
                     now_ms,
                 )

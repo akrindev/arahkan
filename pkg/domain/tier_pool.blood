@@ -1,0 +1,142 @@
+namespace arahkan.domain
+
+@derive(Eq, Show)
+pub struct RoutingModel {
+    pub id: str
+    pub capabilities: CapabilityMask = CapabilityMask {}
+    pub max_context_tokens: u64 = 0
+    pub cost_per_million_micro_usd: u64 = std.u64.MAX
+}
+
+@derive(Eq, Show)
+pub struct TierPoolConfig {
+    pub name: str
+    pub tier: BillingTier
+    pub tags: Vec<str> = []
+    pub capabilities: CapabilityMask = CapabilityMask {}
+    pub max_context_tokens: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct TierPoolPolicy {
+    pub pools: Vec<str> = []
+    pub allow_paid_spillover: bool = false
+}
+
+@derive(Eq, Show)
+pub struct RouteProfileConfig {
+    pub profile: RouteProfile
+    pub tier_policy: TierPoolPolicy
+}
+
+pub fn GatewayConfig.find_tier_pool(config: GatewayConfig, name: str) -> Option<view TierPoolConfig> from { config } {
+    for i in 0..config.tier_pools.len() {
+        if config.tier_pools[i].name == name { return config.tier_pools.get_view(i) }
+    }
+    .None
+}
+
+pub fn GatewayConfig.profile_tier_policy(config: GatewayConfig, profile: RouteProfile) -> Option<TierPoolPolicy> {
+    for item in config.route_profiles {
+        if item.profile == profile { return .Some(item.tier_policy.clone()) }
+    }
+    .None
+}
+
+priv fn parse_billing_tier(raw: str, path: str) -> BillingTier fails { ConfigError } {
+    match raw {
+        "free" | "Free" => .Free
+        "subscription" | "Subscription" => .Subscription
+        "pay-as-you-go" | "PayAsYouGo" => .PayAsYouGo
+        "local" | "Local" => .Local
+        _ => fail config_error(path, "expected free, subscription, pay-as-you-go, or local")
+    }
+}
+
+priv fn normalized_caps(table: toml.Value, path: str) -> CapabilityMask fails { ConfigError } {
+    CapabilityMask {
+        tools: optional_bool(table, "tools", false, "$path.tools")?,
+        vision_images: optional_bool(table, "vision", false, "$path.vision")?,
+        structured_json_schema: optional_bool(table, "structured_output", false, "$path.structured_output")?,
+        reasoning: optional_bool(table, "reasoning", false, "$path.reasoning")?,
+    }
+}
+
+priv fn parse_routing_models(table: toml.Value, models: Vec<str>, path: str) -> Vec<RoutingModel> fails { ConfigError } {
+    let .Some(value) = table.get("model_metadata") else { return [] }
+    let .Array { items } = value else { fail config_error(path, "expected array of model metadata tables") }
+    let out: Vec<RoutingModel> = []
+    let seen = Set.new<str>()
+    for i in 0..items.len() {
+        let entry = "$path[$i]"
+        reject_unknown_keys(items[i], ["id", "tools", "vision", "structured_output", "reasoning", "max_context_tokens"], entry)?
+        let id = require_str(items[i], "id", "$entry.id")?
+        if !seen.insert(id.clone()) || (!models.is_empty() && !models.contains(id)) {
+            fail config_error("$entry.id", "expected a unique model id included in the Provider model list, if specified")
+        }
+        out.push(RoutingModel {
+            id,
+            capabilities: normalized_caps(items[i], entry)?,
+            max_context_tokens: parse_nonneg_u64(items[i], "max_context_tokens", 0, "$entry.max_context_tokens")?,
+        })
+    }
+    out
+}
+
+priv fn parse_tier_pools(doc: toml.Value) -> Vec<TierPoolConfig> fails { ConfigError } {
+    let .Some(value) = doc.get("tier_pools") else { return [] }
+    let .Array { items } = value else { fail config_error("tier_pools", "expected array of tables [[tier_pools]]") }
+    let out: Vec<TierPoolConfig> = []
+    let seen = Set.new<str>()
+    for i in 0..items.len() {
+        let path = "tier_pools[$i]"
+        reject_unknown_keys(items[i], ["name", "tier", "tags", "tools", "vision", "structured_output", "reasoning", "max_context_tokens"], path)?
+        let name = require_str(items[i], "name", "$path.name")?
+        if !seen.insert(name.clone()) {
+            fail config_error("$path.name", "duplicate Tier Pool name '$name'")
+        }
+        out.push(TierPoolConfig {
+            name,
+            tier: parse_billing_tier(require_str(items[i], "tier", "$path.tier")?, "$path.tier")?,
+            tags: string_list(items[i], "tags", "$path.tags")? ?? [],
+            capabilities: normalized_caps(items[i], path)?,
+            max_context_tokens: parse_nonneg_u64(items[i], "max_context_tokens", 0, "$path.max_context_tokens")?,
+        })
+    }
+    out
+}
+
+priv fn parse_tier_pool_policy(table: toml.Value, pools: [TierPoolConfig], path: str) -> TierPoolPolicy fails { ConfigError } {
+    let names = string_list(table, "tier_pools", "$path.tier_pools")? ?? []
+    for name in names {
+        let exists = for pool in pools {
+            if pool.name == name { break true }
+        } else { false }
+        if !exists { fail config_error("$path.tier_pools", "unknown Tier Pool '$name'") }
+    }
+    if names.is_empty() && table.get("allow_paid_spillover").is_some() {
+        fail config_error("$path.allow_paid_spillover", "requires at least one Tier Pool")
+    }
+    TierPoolPolicy {
+        pools: move names,
+        allow_paid_spillover: optional_bool(table, "allow_paid_spillover", false, "$path.allow_paid_spillover")?,
+    }
+}
+
+priv fn parse_route_profiles(doc: toml.Value, pools: [TierPoolConfig]) -> Vec<RouteProfileConfig> fails { ConfigError } {
+    let .Some(value) = doc.get("route_profiles") else { return [] }
+    let .Array { items } = value else { fail config_error("route_profiles", "expected array of tables [[route_profiles]]") }
+    let out: Vec<RouteProfileConfig> = []
+    for i in 0..items.len() {
+        let path = "route_profiles[$i]"
+        reject_unknown_keys(items[i], ["name", "tier_pools", "allow_paid_spillover"], path)?
+        let profile = parse_profile(require_str(items[i], "name", "$path.name")?, "$path.name")?
+        for existing in out {
+            if existing.profile == profile { fail config_error("$path.name", "duplicate Route Profile") }
+        }
+        let tier_policy = parse_tier_pool_policy(items[i], pools, path)?
+        if tier_policy.pools.is_empty() { fail config_error("$path.tier_pools", "expected at least one Tier Pool") }
+        out.push(RouteProfileConfig { profile, tier_policy })
+    }
+    out
+}

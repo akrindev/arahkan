@@ -22,7 +22,7 @@ pub fn RoutingContext.default() -> RoutingContext {
 }
 
 pub fn metrics_key(account_id: str, model_id: str) -> str {
-    "${account_id}:${model_id}"
+    "${account_id.len()}:$account_id$model_id"
 }
 
 priv struct Candidate {
@@ -30,7 +30,7 @@ priv struct Candidate {
     priv target: ResolvedTarget
     priv ewma_latency_ms: u64
     priv latency_samples: u64
-    priv quota_remaining_permille: u32
+    priv quota_remaining_bps: u32
 }
 
 priv fn cmp_latency(a: Candidate, b: Candidate) -> std.Ordering {
@@ -59,6 +59,7 @@ priv fn cmp_strategy(
     strategy: arahkan.domain.RouteStrategy,
     a: Candidate,
     b: Candidate,
+    latency_tiebreak: bool = false,
 ) -> std.Ordering {
     match strategy {
         .PriorityFallback | .RoundRobin | .Weighted => cmp_priority_then_idx(a, b)
@@ -70,8 +71,14 @@ priv fn cmp_strategy(
             .Equal => cmp_priority_then_idx(a, b)
             ord => ord
         }
-        .QuotaAware => match b.quota_remaining_permille.cmp(a.quota_remaining_permille) {
-            .Equal => cmp_priority_then_idx(a, b)
+        .QuotaAware => match b.quota_remaining_bps.cmp(a.quota_remaining_bps) {
+            .Equal => {
+                if latency_tiebreak {
+                    let latency = cmp_latency(a, b)
+                    if !(latency is .Equal) { return latency }
+                }
+                cmp_priority_then_idx(a, b)
+            }
             ord => ord
         }
     }
@@ -161,7 +168,7 @@ pub fn select_targets(
             target: resolved_target(route.name, rt, acct, prov),
             ewma_latency_ms: m.ewma_latency_ms,
             latency_samples: m.latency_samples,
-            quota_remaining_permille: m.quota_remaining_permille,
+            quota_remaining_bps: m.quota_remaining_permille.saturating_mul(10),
         })
     }
 
