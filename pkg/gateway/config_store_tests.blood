@@ -1,0 +1,43 @@
+namespace arahkan.gateway
+
+@tag("native")
+test "config store persists TOML atomically without leaving temp files" {
+    provide { std.sys.MemFs } {
+        persist_config_toml("arahkan.toml", "[gateway]\nport = 8787\n")?
+        assert std.sys.Fs.read_text("arahkan.toml")? == "[gateway]\nport = 8787\n"
+        persist_config_toml("arahkan.toml", "[gateway]\nport = 9999\n")?
+        assert std.sys.Fs.read_text("arahkan.toml")? == "[gateway]\nport = 9999\n"
+        assert std.sys.Fs.list(".")?.map { entry => entry.name.clone() } == ["arahkan.toml"]
+    }
+}
+
+@tag("native")
+test "config store failure leaves the previous config intact and cleans up" {
+    provide { std.sys.MemFs } {
+        persist_config_toml("arahkan.toml", "original\n")?
+        std.sys.Fs.make_dir_all("blocked")?
+        assert (try persist_config_toml("blocked", "replacement\n")).is_err()
+        assert (try persist_config_toml("arahkan.toml/nested.toml", "replacement\n")).is_err()
+        assert std.sys.Fs.read_text("arahkan.toml")? == "original\n"
+        let names = std.sys.Fs.list(".")?.map { entry => entry.name.clone() }
+        assert names.len() == 2
+        assert names.contains("arahkan.toml") && names.contains("blocked")
+    }
+}
+
+@tag("native")
+test "config store writes owner-only files on the host filesystem" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("arahkan-config-store")?
+        defer { tmp.close() ?? () }
+        let target = std.path.join(tmp.path(), "real.toml")
+        std.sys.Fs.write(target, std.bytes.of_str("old\n"))?
+        persist_config_toml(target, "new\n")?
+        assert std.sys.Fs.read_text(target)? == "new\n"
+        if !(std.os.target() is .Windows) {
+            assert (std.sys.Fs.lstat(target)?.mode & 0o777u16) == 0o600u16
+        }
+        let names = std.sys.Fs.list(tmp.path())?.map { entry => entry.name.clone() }
+        assert names == ["real.toml"]
+    }
+}

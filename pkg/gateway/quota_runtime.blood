@@ -1123,7 +1123,7 @@ pub layer QuotaRuntime.Live(
                 }
             }
             if path is .Some(file) {
-                if (try std.sys.write_text(file, toml)).is_err() {
+                if (try persist_config_toml(file, toml)).is_err() {
                     if !secret_ref.is_empty() { SecretStore.delete(secret_ref) ?? () }
                     return .Err(.ConfigUnavailable)
                 }
