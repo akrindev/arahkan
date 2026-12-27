@@ -1,85 +1,92 @@
 <p align="center">
-  <img src="docs/assets/arahkan-mark.svg" width="112" height="112" alt="Arahkan logo">
+  <img src="docs/assets/arahkan-mark.png" width="112" height="112" alt="Arahkan's crimson arrow with blood drops">
 </p>
 
 <h1 align="center">Arahkan</h1>
 
-<p align="center">A native AI inference gateway with configurable routing and live quota visibility.</p>
+<p align="center">A local AI Gateway that routes requests across accounts and tracks their live quota.</p>
 
 <p align="center">
+  <a href="https://github.com/akrindev/arahkan/releases"><img alt="Latest Gateway preview" src="https://img.shields.io/github/v/release/akrindev/arahkan?include_prereleases&label=Gateway&color=dc2638"></a>
   <a href="https://github.com/akrindev/arahkan/actions/workflows/ci.yml"><img alt="CI on main" src="https://github.com/akrindev/arahkan/actions/workflows/ci.yml/badge.svg?branch=main"></a>
-  <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.24"><img alt="Blood 0.0.24" src="https://img.shields.io/badge/Blood-0.0.24-0d9488"></a>
+  <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.25"><img alt="Blood 0.0.25" src="https://img.shields.io/badge/Blood-0.0.25-dc2638"></a>
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-64748b"></a>
 </p>
 
 <p align="center">
+  <a href="https://github.com/akrindev/arahkan/releases"><strong>Download Arahkan</strong></a> ·
+  <a href="#install-with-bun">Install with Bun</a> ·
   <a href="#quick-start">Quick start</a> ·
-  <a href="#how-routing-works">Routing</a> ·
-  <a href="#project-status">Roadmap</a>
+  <a href="#connect-a-client">Connect a client</a>
 </p>
 
-Point an inference client at Arahkan and give it a Route name as the model. The Gateway chooses an Upstream Account and model, forwards the request, and tracks usage and quota. Tier Pools can prioritize free or subscription capacity. Free Tier Pools require an explicit opt-in before sending traffic to a paid tier.
+## Install with Bun
+
+Install the Gateway CLI from npm using [Bun](https://bun.sh/). The package supports the same platforms listed below.
+
+```sh
+bun add -g arahkan
+arahkan --version
+arahkan --init
+```
+
+`arahkan --init` creates `arahkan.toml` in the current directory. Set `OPENAI_API_KEY` in your terminal as shown in the quick start, then run `arahkan --config arahkan.toml`.
+
+## Download a standalone executable
+
+Open [GitHub Releases](https://github.com/akrindev/arahkan/releases), select the newest Gateway preview, and extract the archive for your platform.
+
+| Platform | Download |
+| --- | --- |
+| Linux x64 (Ubuntu 26.04 LTS) | `arahkan-linux-x64.tar.gz` |
+| macOS 26 (Apple silicon) | `arahkan-macos-arm64.tar.gz` |
+| Windows x64 | `arahkan-windows-x64.zip` |
+
+Each archive contains the executable and an `arahkan.toml.example` starter configuration. Release assets include `SHA256SUMS.txt` and GitHub build attestations. Merges to `main` publish numbered Gateway previews once the platform checks pass.
 
 ## Quick start
 
-The example below builds and runs the Gateway on Linux or macOS. Install [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24), a C toolchain with Clang, and Rust with Cargo.
+The starter configuration uses OpenAI and defines a Route called `chat` for `gpt-4.1-mini`. The default address is `127.0.0.1:8787`. For a standalone download, open a terminal in the extracted folder and run the commands below. For a Bun install, use the API key assignment and invoke `arahkan --config arahkan.toml` in the directory where you ran `arahkan --init`.
+
+**Linux or macOS**
 
 ```sh
-git clone https://github.com/akrindev/arahkan.git
-cd arahkan
-blood pkg fetch
-bash scripts/build-tls-ffi.sh
-mkdir -p target
-blood build arahkan.daemon.main -o target/arahkan-daemon
+cp arahkan.toml.example arahkan.toml
+export OPENAI_API_KEY='your-openai-api-key'
+./arahkan-daemon --version
+./arahkan-daemon --config arahkan.toml
 ```
 
-Save this as `arahkan.toml` in the project directory. The config uses the built-in OpenAI Provider and reads its key from the environment.
+**Windows PowerShell**
 
-```toml
-[[accounts]]
-id = "openai-main"
-provider = "openai"
-secret_ref = "env:OPENAI_API_KEY"
-
-[[routes]]
-name = "chat"
-
-[[routes.targets]]
-account = "openai-main"
-model = "gpt-4.1-mini"
+```powershell
+Copy-Item arahkan.toml.example arahkan.toml
+$env:OPENAI_API_KEY = 'your-openai-api-key'
+.\arahkan-daemon.exe --version
+.\arahkan-daemon.exe --config arahkan.toml
 ```
 
-Set `OPENAI_API_KEY` in the shell that starts the Gateway.
+## Connect a client
 
-```sh
-./target/arahkan-daemon --config arahkan.toml
-```
+In an OpenAI-compatible client, set the **base URL** to `http://127.0.0.1:8787/v1` and the **model** to `chat`. Arahkan reads the upstream API key from the environment that started the Gateway.
 
-From another terminal, check the Gateway and send a request through the `chat` Route.
+In a second terminal, send a request to confirm your setup. On Linux or macOS:
 
 ```sh
 curl -fsS http://127.0.0.1:8787/health
-
 curl -fsS http://127.0.0.1:8787/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"chat","messages":[{"role":"user","content":"Say hello in one sentence."}]}'
 ```
 
-For an OpenAI-compatible client, set its base URL to `http://127.0.0.1:8787/v1` and its model to `chat`.
+In Windows PowerShell:
 
-## How routing works
+```powershell
+Invoke-RestMethod http://127.0.0.1:8787/health
+$body = @{ model = 'chat'; messages = @(@{ role = 'user'; content = 'Say hello in one sentence.' }) } | ConvertTo-Json -Depth 4
+Invoke-RestMethod http://127.0.0.1:8787/v1/chat/completions -Method Post -ContentType 'application/json' -Body $body
+```
 
-| Concept | What it controls |
-| --- | --- |
-| **Route** | The virtual model name the client sends and the strategy used to choose a Target. |
-| **Target** | One Upstream Account paired with a model on its Provider. |
-| **Tier Pool** | A set of eligible Targets selected by billing tier, account tags, and model capabilities. |
-| **Quota Window** | Remaining capacity and reset time for a usage limit on an account or Target. |
+## Configure routing
 
-The Gateway streams requests on the matching dialect without reserializing the payload when it can. It translates across supported dialects and can fail over before the first response byte. [Tier Pool configuration](docs/tier-pools.md) · [Provider credentials and OAuth](docs/oauth.md)
-
-## Project status
-
-Arahkan is in early v0.1 development. The Gateway supports inference routing, live quota tracking, and a SQLite Usage Ledger. The roadmap covers the unified Control Plane, Web Dashboard, native Notch Bar, and release packaging. [v0.1 specification](https://github.com/akrindev/arahkan/issues/23)
-
-Development uses `blood test` for the inner loop and `blood check`, `blood lint`, and a daemon build before merge. GitHub Actions checks the Gateway on Linux, macOS, and Windows. [CI workflow](.github/workflows/ci.yml) · [Open issues](https://github.com/akrindev/arahkan/issues)
+Edit `arahkan.toml` to add Upstream Accounts, change the models behind a Route, or select a routing strategy. Use Tier Pools to select Targets by billing tier, account tags, and model capabilities. Free Tier Pools require explicit opt-in before falling through to a paid tier. [Tier Pool configuration](docs/tier-pools.md) · [API keys and OAuth](docs/oauth.md)

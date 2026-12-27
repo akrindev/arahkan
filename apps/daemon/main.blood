@@ -418,6 +418,16 @@ priv fn run_daemon_server(
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "--version" {
+            let version = "arahkan-daemon ${arahkan.domain.VERSION}\n"
+            return try {
+                std.sys.Stdio.write_out(std.bytes.of_str(version))?
+                0u8
+            } catch {
+                std.sys.IoError { .. } => 1u8
+            }
+        }
         // Mask SIGINT and SIGTERM on the main thread before spawning PoolTasks workers so
         // every carrier thread inherits the blocked mask and shutdown drains cleanly.
         let root_signals = try {

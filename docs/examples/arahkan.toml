@@ -1,0 +1,12 @@
+# Set OPENAI_API_KEY in the environment before starting Arahkan.
+[[accounts]]
+id = "openai-main"
+provider = "openai"
+secret_ref = "env:OPENAI_API_KEY"
+
+[[routes]]
+name = "chat"
+
+[[routes.targets]]
+account = "openai-main"
+model = "gpt-4.1-mini"
