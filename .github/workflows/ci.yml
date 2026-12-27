@@ -901,7 +901,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ needs.linux.outputs.preview_version }}
-          NPM_BOOTSTRAP_TOKEN: ${{ secrets.NPM_BOOTSTRAP_TOKEN }}
         run: |
           set -euo pipefail
           if [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" != "$GITHUB_SHA" ]]; then
@@ -913,9 +912,6 @@ jobs:
           if [[ "$(npm view "arahkan@$RELEASE_VERSION" dist.integrity --registry https://registry.npmjs.org 2>/dev/null)" == "$integrity" ]]; then
             echo "This package is already published"
           else
-            if [[ -n "$NPM_BOOTSTRAP_TOKEN" ]]; then
-              export NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/npm-bootstrap.npmrc"
-              printf '%s\n' '//registry.npmjs.org/:_authToken=${NPM_BOOTSTRAP_TOKEN}' > "$NPM_CONFIG_USERCONFIG"
-            fi
+            # npm exchanges the release job's GitHub OIDC identity for a publish token.
             npm publish "$archive" --registry https://registry.npmjs.org --tag latest --access public --provenance
           fi
