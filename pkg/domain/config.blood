@@ -409,10 +409,11 @@ priv fn parse_dialect(raw: str, path: str) -> Dialect fails { ConfigError } {
 priv fn parse_auth_kind(raw: str, path: str) -> AuthKind fails { ConfigError } {
     match raw {
         "bearer" => .Bearer
+        "basic" => .Basic
         "x_api_key" => .XApiKey
         "x_goog_api_key" => .XGoogApiKey
         "none" => .None
-        _ => fail config_error(path, "unsupported auth_kind '$raw' (expected bearer, x_api_key, x_goog_api_key, or none)")
+        _ => fail config_error(path, "unsupported auth_kind '$raw' (expected bearer, basic, x_api_key, x_goog_api_key, or none)")
     }
 }
 

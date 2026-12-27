@@ -111,3 +111,29 @@ weight = 2
     assert secret_backend_kind("vault:openai") == "store"
     assert secret_backend_kind("") == "none"
 }
+
+test "Control Plane enum wire names round-trip through their parsers for every variant" {
+    for dialect in [Dialect.OpenAiChat, Dialect.OpenAiResponses, Dialect.AnthropicMessages, Dialect.Gemini] {
+        assert parse_dialect_name(dialect_wire_name(dialect)) == .Some(dialect)
+    }
+    for kind in [AuthKind.Bearer, AuthKind.Basic, AuthKind.XApiKey, AuthKind.XGoogApiKey, AuthKind.None] {
+        assert parse_auth_kind_name(auth_kind_wire_name(kind)) == .Some(kind)
+    }
+    for strategy in [
+        RouteStrategy.PriorityFallback, RouteStrategy.RoundRobin, RouteStrategy.Weighted,
+        RouteStrategy.LowestLatency, RouteStrategy.CostAware, RouteStrategy.QuotaAware,
+    ] {
+        assert parse_strategy_name(strategy_wire_name(strategy)) == .Some(strategy)
+    }
+    for profile in [RouteProfile.Balanced, RouteProfile.FreeFirst, RouteProfile.Fastest, RouteProfile.CostSaver] {
+        assert parse_profile_name(profile_wire_name(profile)) == .Some(profile)
+        assert all_profile_names().contains(profile_wire_name(profile))
+    }
+    for tier in [BillingTier.Free, BillingTier.Subscription, BillingTier.PayAsYouGo, BillingTier.Local] {
+        assert parse_billing_tier_name(billing_tier_wire_name(tier)) == .Some(tier)
+    }
+    for parser in [QuotaHeaderParser.OpenAi, QuotaHeaderParser.Anthropic, QuotaHeaderParser.Disabled] {
+        assert parse_quota_header_name(quota_header_wire_name(parser)) == .Some(parser)
+    }
+    assert parse_auth_kind_name("basic") == .Some(AuthKind.Basic)
+}

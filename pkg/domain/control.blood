@@ -499,6 +499,7 @@ pub fn parse_dialect_name(raw: str) -> Option<Dialect> {
 pub fn parse_auth_kind_name(raw: str) -> Option<AuthKind> {
     match raw {
         "bearer" => .Some(.Bearer)
+        "basic" => .Some(.Basic)
         "x_api_key" => .Some(.XApiKey)
         "x_goog_api_key" => .Some(.XGoogApiKey)
         "none" => .Some(.None)
