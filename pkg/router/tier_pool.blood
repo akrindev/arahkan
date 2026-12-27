@@ -4,7 +4,8 @@ priv fn model_usable_for_dialect(model_id: str, dialect: arahkan.domain.Dialect)
     if !(dialect is .Gemini) { return true }
     // Gemini puts the catalog model ID into a URL path segment.
     if model_id.is_empty() { return false }
-    for c in std.bytes.of_str(model_id) {
+    for i in 0..model_id.len() {
+        let c = model_id.byte(i)
         if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
             || c == '-' || c == '_' || c == '.') {
             return false
@@ -42,23 +43,24 @@ pub fn resolve_pool_targets(
                 account_id: account.id.clone(),
                 model_id: model.id.clone(),
                 capabilities: model.capabilities,
+                cost_per_million_micro_usd: model.cost_per_million_micro_usd,
             }, account, provider))
         }
     }
     targets
 }
 
-// Every dispatchable Target in a Tier Pool is ranked by its tightest Quota Window.
 pub fn rank_pool_targets(
     targets: [ResolvedTarget],
-    metrics: Map<str, TargetMetrics>,
+    ctx: RoutingContext,
     remaining_bps: Map<str, u32>,
+    strategy: arahkan.domain.RouteStrategy,
 ) -> Vec<ResolvedTarget> {
     let candidates: Vec<Candidate> = []
     for i in 0..targets.len() {
         let target = targets[i]
         let key = metrics_key(target.account_id, target.model_id)
-        let m = metrics.lookup(key) ?? TargetMetrics {}
+        let m = ctx.metrics.lookup(key) ?? TargetMetrics {}
         candidates.push(Candidate {
             order_idx: i,
             target: target.clone(),
@@ -67,7 +69,12 @@ pub fn rank_pool_targets(
             latency_samples: m.latency_samples,
         })
     }
-    candidates.sort_by { a, b => cmp_strategy(.QuotaAware, a, b) }
+    candidates.sort_by { a, b => cmp_strategy(strategy, a, b, true) }
+    match strategy {
+        .RoundRobin => return apply_round_robin_rotation(candidates, ctx.round_robin_cursor)
+        .Weighted => return apply_weighted_rotation(candidates, ctx.round_robin_cursor)
+        _ => ()
+    }
     let out: Vec<ResolvedTarget> = []
     for item in move candidates {
         out.push(move item.target)

@@ -93,10 +93,34 @@ test "Gateway uses paid spillover only after the eligible free Tier Pool is exha
         tier_pool_upstream_response("free-test", 200, [])
         assert tier_pool_request().status == 200
         assert UpstreamTransportCtrl.recorded_requests().len() == 1
+        tier_pool_upstream_response("free-test", 503, [])
+        assert tier_pool_request().status == 503
+        assert UpstreamTransportCtrl.recorded_requests().len() == 2
         tier_pool_upstream_response("free-test", 429, [])
         tier_pool_upstream_response("paid-test", 200, [])
         assert tier_pool_request().status == 200
-        assert UpstreamTransportCtrl.recorded_requests().len() == 3
+        assert UpstreamTransportCtrl.recorded_requests().len() == 4
+    }
+}
+
+@tag("native")
+test "Gateway keeps a static Free Route on its configured Targets when a Profile selects a paid Tier Pool" {
+    let cfg = tier_pool_config("")?
+    cfg.routes[0].tier_policy = arahkan.domain.TierPoolPolicy {}
+    cfg.routes[0].targets.push(arahkan.domain.RouteTargetConfig { account_id: "free", model_id: "gpt-4.1" })
+    cfg.route_profiles.push(arahkan.domain.RouteProfileConfig {
+        profile: .Balanced,
+        tier_policy: arahkan.domain.TierPoolPolicy { pools: ["paid"], allow_paid_spillover: true },
+    })
+    provide {
+        std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(),
+        QuotaRuntime.Off, OAuthRuntime.Off, OAuthLogin.Off, GatewayExchange(cfg),
+    } {
+        SecretStore.put("free-key", arahkan.domain.SecretBytes.from_str("free-test"))?
+        SecretStore.put("paid-key", arahkan.domain.SecretBytes.from_str("paid-test"))?
+        tier_pool_upstream_response("free-test", 200, [])
+        assert tier_pool_request().status == 200
+        assert UpstreamTransportCtrl.recorded_requests().len() == 1
     }
 }
 

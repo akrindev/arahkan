@@ -35,11 +35,11 @@ name = "smart"
 tier_pools = ["free-tools", "paid-tools"]
 ```
 
-This Route uses the Free Tier Pool. Cross-tier fallback requires `allow_paid_spillover = true` on the Route. The Gateway tries eligible healthy Targets in pool order and only falls through before sending a response. When the free pool is exhausted, the Gateway returns HTTP 429 with `x-arahkan-limit-reason: free_pool_exhausted` and includes `Retry-After` when a reset or cooldown deadline is known.
+This Route uses the Free Tier Pool. Cross-tier fallback requires `allow_paid_spillover = true` on the Route. Before sending a response, the Gateway can fall through when the prior tier has zero eligible healthy Targets. When the free pool is exhausted, the Gateway returns HTTP 429 with `x-arahkan-limit-reason: free_pool_exhausted` and includes `Retry-After` when a reset or cooldown deadline is known.
 
 Valid tiers are `free`, `subscription`, `pay-as-you-go`, and `local`. Unknown billing arrangements default to PayAsYouGo. A local Provider can set `default_tier` for its accounts, and an account can override that value with `tier`. Set `tier = "free"` only when that credential is actually confined to free usage.
 
-Pool tags must all match the account. The optional model filters are `tools`, `vision`, `structured_output`, `reasoning`, and `max_context_tokens`. The context filter sets a minimum catalog capacity. The Gateway also checks the request's capabilities and treats its requested output token limit as a lower bound on context capacity. Targets with the most capacity on their tightest Quota Window come first, with lower observed EWMA latency breaking ties.
+Pool tags must all match the account. The optional model filters are `tools`, `vision`, `structured_output`, `reasoning`, and `max_context_tokens`. The context filter sets a minimum catalog capacity. The Gateway also checks the request's capabilities and treats its requested output token limit as a lower bound on context capacity. The default `quota-aware` strategy orders Targets by headroom on their tightest Quota Window and breaks ties by lower EWMA latency. Set `strategy` on the Route to use a different ordering within each pool.
 
 A Route Profile can set its own ordered `tier_pools` for the active profile:
 

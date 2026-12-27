@@ -59,6 +59,7 @@ priv fn cmp_strategy(
     strategy: arahkan.domain.RouteStrategy,
     a: Candidate,
     b: Candidate,
+    latency_tiebreak: bool = false,
 ) -> std.Ordering {
     match strategy {
         .PriorityFallback | .RoundRobin | .Weighted => cmp_priority_then_idx(a, b)
@@ -71,9 +72,12 @@ priv fn cmp_strategy(
             ord => ord
         }
         .QuotaAware => match b.quota_remaining_bps.cmp(a.quota_remaining_bps) {
-            .Equal => match cmp_latency(a, b) {
-                .Equal => cmp_priority_then_idx(a, b)
-                ord => ord
+            .Equal => {
+                if latency_tiebreak {
+                    let latency = cmp_latency(a, b)
+                    if !(latency is .Equal) { return latency }
+                }
+                cmp_priority_then_idx(a, b)
             }
             ord => ord
         }

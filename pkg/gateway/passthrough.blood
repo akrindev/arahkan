@@ -1186,7 +1186,11 @@ priv fn handle_inference_stateless(
             let targets: Vec<arahkan.router.ResolvedTarget> = []
             let seen = Set.new<str>()
             for pool in move plan.pools {
-                append_pool_targets(mut targets, mut seen, move pool)
+                append_pool_targets(mut targets, mut seen, arahkan.router.rank_pool_targets(pool, ctx, Map.new<str, u32>(), plan.strategy))
+            }
+            if targets.is_empty() && !free_only {
+                let err = arahkan.router.RouteError.NoCompatibleTargets { route_name: meta.model.clone() }
+                return .Buffered(DispatchResult { response: route_error_response(client_dialect, err), observation: .None })
             }
             move targets
         }
@@ -1198,9 +1202,19 @@ priv fn handle_inference_stateless(
     }
     let last_failure: Option<http.Response> = .None
     let rate_limited = Set.new<str>()
+    let failed_accounts = Set.new<str>()
+    let prior_tier: Option<arahkan.domain.BillingTier> = .None
     let retry_at: Option<u64> = .None
     for target in move targets {
         let account_id = target.account_id.clone()
+        if from_pools && prior_tier.is_some() && prior_tier != .Some(target.tier) {
+            let earlier_target_healthy = for account in failed_accounts.items_view() {
+                if !rate_limited.contains(account) { break true }
+            } else { false }
+            if earlier_target_healthy { break }
+            failed_accounts = Set.new<str>()
+        }
+        prior_tier = .Some(target.tier)
         if from_pools && rate_limited.contains(account_id) { continue }
         match attempt_target(move target, client_dialect, meta, clean_path, body, connect_timeout_ms, idle_timeout_ms, 0) {
             .Buffered { result, .. } => return .Buffered(result)
@@ -1208,9 +1222,10 @@ priv fn handle_inference_stateless(
             .PreFirstByteFailure { response, status, resp_headers, .. } => {
                 if from_pools && status == 429 {
                     let delay = parse_retry_after_ms(resp_headers) ?? 30_000u64
-                    if delay > 0 { let _ = rate_limited.insert(move account_id) }
+                    if delay > 0 { let _ = rate_limited.insert(account_id.clone()) }
                     retry_at = earlier_retry(retry_at, .Some(delay))
                 }
+                if from_pools { let _ = failed_accounts.insert(move account_id) }
                 last_failure = .Some(move response)
             }
         }
@@ -1295,7 +1310,16 @@ priv fn handle_inference_with_runtime(
     let last_failure: Option<http.Response> = .None
     let skipped_by_budget = false
     let retry_at: Option<u64> = .None
+    let prior_tier: Option<arahkan.domain.BillingTier> = .None
+    let prior_pool_targets: Vec<arahkan.router.ResolvedTarget> = []
     for target in move targets {
+        let attempt_ms = QuotaRuntime.current_wall_ms(now_ms)
+        if from_pools && prior_tier.is_some() && prior_tier != .Some(target.tier) {
+            if any_pool_target_still_healthy(rt, prior_pool_targets, attempt_ms) { break }
+            prior_pool_targets.clear()
+        }
+        prior_tier = .Some(target.tier)
+        if from_pools { prior_pool_targets.push(target.clone()) }
         if target.oauth && OAuthRuntime.needs_reauth(target.account_id) { continue }
         match QuotaRuntime.check_budget_before_dispatch(target.account_id, now_ms) {
             .GlobalHardCapped => {
@@ -1316,7 +1340,6 @@ priv fn handle_inference_with_runtime(
             }
             .Allowed => ()
         }
-        let attempt_ms = QuotaRuntime.current_wall_ms(now_ms)
         if from_pools && pool_retry_at(rt, target, attempt_ms) is .Some(deadline) {
             retry_at = earlier_retry(retry_at, .Some(deadline))
             continue
@@ -1349,7 +1372,7 @@ priv fn handle_inference_with_runtime(
             .PreFirstByteFailure { response, failure, status, resp_headers } => {
                 if status == 429 {
                     let quota = QuotaRuntime.observe_rate_limit(target.provider_id, target.account_id, target.model_id, resp_headers, end_ms)
-                    let delay: Option<u64> = match parse_retry_after_ms(resp_headers, end_ms) {
+                    let delay: Option<u64> = match parse_retry_after_ms(resp_headers, .Some(end_ms)) {
                         .Some(ms) => .Some(ms)
                         .None => {
                             let reset = if quota.exhausted { quota.exhausted_resets_at_ms } else { quota.resets_at_ms }
@@ -1379,7 +1402,7 @@ priv fn handle_inference_with_runtime(
             }
         }
     }
-    if free_only {
+    if free_only && !(skipped_by_budget && last_failure.is_none() && retry_at.is_none()) {
         let end_ms = QuotaRuntime.current_wall_ms(now_ms)
         return .Buffered(DispatchResult { response: free_pool_exhausted_response(client_dialect, retry_at, end_ms), observation: .None })
     }

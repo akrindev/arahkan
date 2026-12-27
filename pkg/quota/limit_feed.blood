@@ -396,11 +396,24 @@ pub fn routing_catalog(feed: LimitFeedV1, config: arahkan.domain.GatewayConfig) 
                     reasoning: caps.reasoning, streaming: true, system_prompt: true,
                 },
                 max_context_tokens: model.max_context_tokens,
+                cost_per_million_micro_usd: routing_cost(model),
             })
         }
         catalog.insert(provider.id.clone(), move models)
     }
     catalog
+}
+
+priv fn routing_cost(model: LimitFeedModel) -> u64 {
+    let .Some(input) = model.input_usd_per_million else { return std.u64.MAX }
+    let .Some(output) = model.output_usd_per_million else { return std.u64.MAX }
+    let price: Result<u64, Error> = try {
+        let input_cost = cost_to_micro_usd(parse_usd_decimal(input)?)?.to_u64()
+        let output_cost = cost_to_micro_usd(parse_usd_decimal(output)?)?.to_u64()
+        input_cost.saturating_add(output_cost)
+    }
+    if price is .Ok(micros) { return micros }
+    std.u64.MAX
 }
 
 priv fn apply_local_override(

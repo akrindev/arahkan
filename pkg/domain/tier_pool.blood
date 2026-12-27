@@ -5,6 +5,7 @@ pub struct RoutingModel {
     pub id: str
     pub capabilities: CapabilityMask = CapabilityMask {}
     pub max_context_tokens: u64 = 0
+    pub cost_per_million_micro_usd: u64 = std.u64.MAX
 }
 
 @derive(Eq, Show)

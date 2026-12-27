@@ -350,7 +350,9 @@ pub fn CircuitBreakerState.record_failure(
     let tk = target_scope_key(account_id, model_id)
     match kind {
         .AuthFailure => {
-            trip_entry_key(mut state, ak, now_ms, .None)
+            if state.rate_limited_until(account_id, now_ms).is_none() {
+                trip_entry_key(mut state, ak, now_ms, .None)
+            }
             release_probe_key(mut state, pk)
             release_probe_key(mut state, tk)
         }

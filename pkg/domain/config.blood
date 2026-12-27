@@ -1014,12 +1014,13 @@ priv fn parse_routes(doc: toml.Value, accounts: [UpstreamAccountConfig], pools: 
         if !seen.insert(name.clone()) {
             fail config_error("$prefix.name", "duplicate Route name '$name'")
         }
-        let strat_raw = optional_str(items[i], "strategy", "priority-fallback", "$prefix.strategy")?
+        let tier_policy = parse_tier_pool_policy(items[i], pools, prefix)?
+        let default_strategy = if tier_policy.pools.is_empty() { "priority-fallback" } else { "quota-aware" }
+        let strat_raw = optional_str(items[i], "strategy", default_strategy, "$prefix.strategy")?
         let strategy = parse_strategy(strat_raw, "$prefix.strategy")?
         let strict_capabilities = optional_bool(items[i], "strict_capabilities", false, "$prefix.strict_capabilities")?
         let connect_timeout_ms = parse_timeout_ms(items[i], "connect_timeout_ms", DEFAULT_CONNECT_TIMEOUT_MS, "$prefix.connect_timeout_ms")?
         let idle_timeout_ms = parse_timeout_ms(items[i], "idle_timeout_ms", DEFAULT_IDLE_TIMEOUT_MS, "$prefix.idle_timeout_ms")?
-        let tier_policy = parse_tier_pool_policy(items[i], pools, prefix)?
         let targets_val = items[i].get("targets")
         if !tier_policy.pools.is_empty() && targets_val.is_some() {
             fail config_error("$prefix.targets", "declare either static Targets or Tier Pools")

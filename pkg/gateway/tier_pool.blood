@@ -5,11 +5,12 @@ priv const FREE_POOL_EXHAUSTED: str = "free_pool_exhausted"
 priv struct TierPoolDispatch {
     priv pools: Vec<Vec<arahkan.router.ResolvedTarget>> = []
     priv free_only: bool = false
+    priv strategy: arahkan.domain.RouteStrategy = .QuotaAware
 }
 
 priv fn default_tier_pool_catalog(config: arahkan.domain.GatewayConfig) -> Map<str, Vec<arahkan.domain.RoutingModel>> {
     let compiled = arahkan.quota.compiled_in_limit_feed()
-    let resolved = arahkan.quota.resolve_limit_feed(compiled, .None, [], config.providers) ?? compiled.clone()
+    let resolved = arahkan.quota.resolve_limit_feed(compiled, .None, config.limit_overrides, config.providers) ?? compiled.clone()
     arahkan.quota.routing_catalog(resolved, config)
 }
 
@@ -30,6 +31,15 @@ priv fn policy_allows(
     primary.is_none() || primary == .Some(tier) || policy.allow_paid_spillover
 }
 
+priv fn is_static_free_route(config: arahkan.domain.GatewayConfig, route: arahkan.domain.RouteConfig) -> bool {
+    if route.targets.is_empty() { return false }
+    for target in route.targets {
+        let .Some(account) = config.find_account(target.account_id) else { return false }
+        if !(account.tier is .Free) && !target.is_free_tier { return false }
+    }
+    true
+}
+
 priv fn prepare_tier_pool_dispatch(
     config: arahkan.domain.GatewayConfig,
     route_name: str,
@@ -39,9 +49,10 @@ priv fn prepare_tier_pool_dispatch(
 ) -> Option<TierPoolDispatch> {
     let .Some(route) = config.find_route(route_name) else { return .None }
     let route_primary = primary_tier(config, route.tier_policy)
+    let static_free = is_static_free_route(config, route)
     let policy = match config.profile_tier_policy(ctx.profile) {
         // A profile cannot promote a paid pool ahead of a Route's free primary tier.
-        .Some(profile) if route_primary != .Some(.Free) || primary_tier(config, profile) == .Some(.Free) => move profile
+        .Some(profile) if (!(route_primary is .Some(.Free)) && !static_free) || primary_tier(config, profile) == .Some(.Free) => move profile
         _ => route.tier_policy.clone()
     }
     if policy.pools.is_empty() { return .None }
@@ -53,6 +64,7 @@ priv fn prepare_tier_pool_dispatch(
     let has_other_tier = false
     for name in policy.pools {
         let .Some(pool) = config.find_tier_pool(name) else { continue }
+        if static_free && !(pool.tier is .Free) { continue }
         if !policy_allows(primary, policy, pool.tier) || !policy_allows(route_primary, route.tier_policy, pool.tier) {
             continue
         }
@@ -60,7 +72,12 @@ priv fn prepare_tier_pool_dispatch(
         pools.push(arahkan.router.resolve_pool_targets(config, route_name, pool, catalog, ctx.required_capabilities, requested_tokens))
     }
     let free_only = !has_other_tier && (primary == .Some(.Free) || route_primary == .Some(.Free))
-    .Some(TierPoolDispatch { pools, free_only })
+    let strategy: arahkan.domain.RouteStrategy = match ctx.profile {
+        .Fastest => .LowestLatency
+        .CostSaver => .CostAware
+        _ => if route.tier_policy.pools.is_empty() { .QuotaAware } else { route.strategy }
+    }
+    .Some(TierPoolDispatch { pools, free_only, strategy })
 }
 
 priv fn append_pool_targets(
@@ -84,7 +101,7 @@ priv fn rank_tier_pool_dispatch(move plan: TierPoolDispatch, ctx: arahkan.router
             let quota = QuotaRuntime.routing_headroom(target.account_id, target.model_id, ctx.now_ms)
             remaining_bps.insert(key, quota.remaining_bps)
         }
-        append_pool_targets(mut targets, mut seen, arahkan.router.rank_pool_targets(pool, ctx.metrics, remaining_bps))
+        append_pool_targets(mut targets, mut seen, arahkan.router.rank_pool_targets(pool, ctx, remaining_bps, plan.strategy))
     }
     targets
 }
@@ -108,6 +125,22 @@ priv fn pool_retry_at(
         return rt.zero_quota_retry_at(target.account_id, now_ms)
     }
     active
+}
+
+priv fn any_pool_target_still_healthy(
+    rt: RouterRuntime,
+    targets: [arahkan.router.ResolvedTarget],
+    now_ms: u64,
+) -> bool needs { QuotaRuntime, OAuthRuntime } {
+    for target in targets {
+        if rt.can_attempt(target, now_ms)
+            && !(target.oauth && OAuthRuntime.needs_reauth(target.account_id))
+            && QuotaRuntime.check_budget_before_dispatch(target.account_id, now_ms) is .Allowed
+            && pool_retry_at(rt, target, now_ms).is_none() {
+            return true
+        }
+    }
+    false
 }
 
 priv fn free_pool_exhausted_response(
