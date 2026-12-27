@@ -1181,6 +1181,11 @@ pub fn parse_config(text: str) -> GatewayConfig fails { ConfigError } {
     if doc.get("control_plane") is .Some(cp_val) {
         reject_unknown_keys(cp_val, ["cors_allow_origins", "allow_private_network"], "control_plane")?
         let origins = string_list(cp_val, "cors_allow_origins", "control_plane.cors_allow_origins")? ?? []
+        for origin in origins {
+            if !is_allowed_control_origin(origin) {
+                fail config_error("control_plane.cors_allow_origins", "expected an HTTPS or loopback HTTP origin")
+            }
+        }
         let allow_pna = optional_bool(cp_val, "allow_private_network", false, "control_plane.allow_private_network")?
         control_plane = ControlPlaneConfig {
             cors_allow_origins: move origins,

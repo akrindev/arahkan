@@ -151,7 +151,7 @@ priv fn apply_control_settings(
     config.raw_retention_days = input.raw_retention_days ?? config.raw_retention_days
     if input.cors_allow_origins is .Some(origins) {
         for origin in origins {
-            if !arahkan.domain.is_allowed_secret_origin(.Some(origin.clone()), .None, .None) {
+            if !arahkan.domain.is_allowed_control_origin(origin) {
                 fail .Invalid
             }
         }
@@ -160,12 +160,29 @@ priv fn apply_control_settings(
     config.control_plane.allow_private_network = input.allow_private_network ?? config.control_plane.allow_private_network
 }
 
+priv fn allows_control_secret(req: http.Request, loopback_http: bool) -> bool {
+    let origin = req.header("Origin")
+    let raw = req.rx.view_of()
+    if (try http.header(raw, req.head, "Origin")) is .Ok(span) {
+        if origin.is_none() { return false }
+        let end = req.head.headers.off.to_u64() + req.head.headers.len.to_u64()
+        if end > raw.len { return false }
+        let start = http.line_end_of(raw, span.off.to_u64() + span.len.to_u64(), end) + 2
+        if start < end {
+            let remaining = std.bytes.Span { off: start.to_u32(), len: (end - start).to_u32() }
+            if (try http.header_in(raw, remaining, "Origin")).is_ok() { return false }
+        }
+    }
+    arahkan.domain.is_allowed_secret_origin(origin, req.header("Host"), loopback_http)
+}
+
 priv fn control_edit_response(
     path: str,
     view: ControlStateView,
     req: http.Request,
     config_path: Option<str>,
     admin: bool,
+    loopback_http: bool,
 ) -> http.Outcome needs { ControlCrypto, QuotaRuntime } {
     let method = req.method()
     if method is .Get || method is .Head {
@@ -251,8 +268,7 @@ priv fn control_edit_response(
                 }
             }
         }
-        if (writes_secret || input.secret_ref.is_some())
-            && !arahkan.domain.is_allowed_secret_origin(req.header("Origin"), req.header("Host"), req.header("X-Forwarded-Proto")) {
+        if (writes_secret || input.secret_ref.is_some()) && !allows_control_secret(req, loopback_http) {
             return control_error(403, "insecure_origin", "Secret submissions require a loopback or HTTPS origin")
         }
         if writes_secret {

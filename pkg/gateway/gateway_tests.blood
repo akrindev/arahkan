@@ -891,7 +891,7 @@ test "pre-first-byte failover handles 429 Retry-After, 503, and ConnectTimeout a
     let rt = RouterRuntime.from_config(cfg)
     let rt_inspect = RouterRuntime.share(rt)
     defer RouterRuntime.release(move rt_inspect)
-    provide { std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(), QuotaRuntime.Off, OAuthRuntime.Off, OAuthLogin.Off, ControlPlane.Off, GatewayExchangeWithRuntime(cfg, move rt) } {
+    provide { std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(), QuotaRuntime.Off, OAuthRuntime.Off, OAuthLogin.Off, ControlPlane.Off, GatewayExchangeWithRuntime(cfg, move rt, false) } {
         SecretStore.put("openai:primary", arahkan.domain.SecretBytes.from_str("sk-oa-1"))?
         SecretStore.put("openai:backup", arahkan.domain.SecretBytes.from_str("sk-oa-2"))?
 

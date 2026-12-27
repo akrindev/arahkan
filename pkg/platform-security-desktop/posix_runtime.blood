@@ -1,0 +1,184 @@
+namespace arahkan.platform_security_desktop
+
+pub shareable extern service MacosRuntimeAclFfi {
+    @target(os: "macos")
+    fn has_no_acl(fd: i32) -> i32 = "arahkan_macos_runtime_has_no_acl"
+}
+
+priv fn check_runtime_acl(fd: i32) needs { MacosRuntimeAclFfi } fails { arahkan.gateway.RuntimeFileError } {
+    if std.os.target() is .MacOs && MacosRuntimeAclFfi.has_no_acl(fd) != 1 {
+        fail .InsecurePermissions
+    }
+}
+
+priv fn runtime_leaf(path: str) -> str fails { arahkan.gateway.RuntimeFileError } {
+    if path.ends_with("/") { fail .InvalidPath }
+    std.path.file_name(path) catch { std.NotFound {} => fail .InvalidPath }
+}
+
+priv fn current_runtime_uid() -> u32 fails { arahkan.gateway.RuntimeFileError } {
+    std.os.current_euid() ?? fail .InsecurePermissions
+}
+
+priv fn runtime_parent(path: str) -> str needs { std.os.Libc } {
+    let base = std.path.parent(path) ?? ""
+    let parent = if base.is_empty() { "." } else { std.path.normalize(base) }
+    if std.os.target() is .MacOs {
+        // Resolve the system aliases before walking the canonical directory components.
+        for alias in ["/var", "/tmp"] {
+            if (parent == alias || parent.starts_with("$alias/"))
+                && (std.os.physical_path(alias) ?? "") == "/private$alias" {
+                return "/private$parent"
+            }
+        }
+    }
+    parent
+}
+
+priv fn open_runtime_component(dir: std.os.DirFd, component: str, create: bool) -> std.os.DirFd
+needs { std.os.Libc } fails { arahkan.gateway.RuntimeFileError, std.os.Errno } {
+    try {
+        dir.open_dir_at_nofollow(component)?
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOTDIR || code == std.os.ELOOP { fail arahkan.gateway.RuntimeFileError.InsecurePermissions }
+            if code != std.os.ENOENT || !create { fail std.os.Errno { code } }
+            dir.mkdir_at_bytes(component, 0o700u32) catch {
+                std.os.Errno { code: mkdir_code } => {
+                    if mkdir_code != std.os.EEXIST { fail std.os.Errno { code: mkdir_code } }
+                }
+            }
+            dir.open_dir_at_nofollow(component) catch {
+                std.os.Errno { code: open_code } => {
+                    if open_code == std.os.ENOTDIR || open_code == std.os.ELOOP {
+                        fail arahkan.gateway.RuntimeFileError.InsecurePermissions
+                    }
+                    fail std.os.Errno { code: open_code }
+                }
+            }
+        }
+    }
+}
+
+priv fn open_runtime_dir(path: str, create: bool, uid: u32) -> std.os.DirFd
+needs { std.os.Libc, MacosRuntimeAclFfi } fails { arahkan.gateway.RuntimeFileError, std.os.Errno } {
+    let parent = runtime_parent(path)
+    let dir = std.os.DirFd.open_dir_nofollow(if parent.starts_with("/") { "/" } else { "." })?
+    errdefer std.os.DirFd.close_quiet(move dir)
+    for component in parent.split("/") {
+        if component.is_empty() || component == "." { continue }
+        let next = open_runtime_component(dir, component, create)?
+        std.os.DirFd.close_quiet(move dir)
+        dir = move next
+    }
+    let st = std.sys.zero_stat()
+    let _ = std.os.Libc.fstat(dir.raw_fd(), mut st)?
+    if std.sys.stat_uid(st) != uid || (std.sys.stat_mode(st) & 0o777u16) != 0o700u16 {
+        fail arahkan.gateway.RuntimeFileError.InsecurePermissions
+    }
+    check_runtime_acl(dir.raw_fd())?
+    move dir
+}
+
+priv fn check_runtime_file(st: std.sys.CStat, uid: u32) fails { arahkan.gateway.RuntimeFileError } {
+    if std.sys.stat_uid(st) != uid || std.sys.stat_mode(st) != 0o100600u16 || std.sys.stat_nlink(st) != 1 {
+        fail .InsecurePermissions
+    }
+}
+
+priv fn unlink_runtime_inode(dir: std.os.DirFd, name: str, fd: std.os.Fd, uid: u32) needs { std.os.Libc } {
+    let .Ok(opened) = try fd.fstat() else { return }
+    let .Ok(named) = try dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) else { return }
+    if std.sys.stat_uid(named) == uid && std.sys.stat_dev(named) == std.sys.stat_dev(opened)
+        && std.sys.stat_ino(named) == std.sys.stat_ino(opened) {
+        dir.unlink_at(name, 0) ?? ()
+    }
+}
+
+priv fn write_posix_runtime(path: str, content: [u8])
+needs { std.sys.Fs, std.os.Libc, MacosRuntimeAclFfi }
+fails { arahkan.gateway.RuntimeFileError, std.os.Errno } {
+    let leaf = runtime_leaf(path)?
+    let uid = current_runtime_uid()?
+    let dir = open_runtime_dir(path, true, uid)?
+    defer std.os.DirFd.close_quiet(move dir)
+    // The directory descriptor scopes both the lock and every mutation.
+    let _ = std.os.Libc.flock(dir.raw_fd(), std.os.flock_flags(.Exclusive))?
+    try {
+        check_runtime_file(dir.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)?, uid)?
+    } catch {
+        std.os.Errno { code } => {
+            if code != std.os.ENOENT { fail std.os.Errno { code } }
+        }
+        _ => ?
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed(leaf)
+    let temp = ".arahkan-runtime-$pid-$nonce"
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow()
+    let fd = dir.open_at_bytes(temp, flags, 0o600u32)?
+    defer std.os.close_quiet(move fd)
+    let published = false
+    errdefer {
+        unlink_runtime_inode(dir, if published { leaf.clone() } else { temp.clone() }, fd, uid)
+    }
+    std.os.fchmod(fd.borrow().raw_fd(), 0o600u32)?
+    check_runtime_file(fd.fstat()?, uid)?
+    check_runtime_acl(fd.borrow().raw_fd())?
+    std.os.write_all(fd, content)?
+    let _ = std.os.Libc.fsync(fd.borrow().raw_fd())?
+    dir.rename_at_bytes(temp, dir, leaf)?
+    published = true
+    try {
+        let _ = std.os.Libc.fsync(dir.raw_fd())?
+    } catch {
+        std.os.Errno { code } => {
+            if code != std.os.EINVAL && code != std.os.ENOTSUP { fail std.os.Errno { code } }
+        }
+    }
+}
+
+priv fn open_runtime_file(dir: std.os.DirFd, leaf: str, uid: u32) -> std.os.Fd
+needs { std.os.Libc, MacosRuntimeAclFfi } fails { arahkan.gateway.RuntimeFileError, std.os.Errno } {
+    check_runtime_file(dir.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)?, uid)?
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let fd = dir.open_at_bytes(leaf, flags, 0)?
+    errdefer std.os.close_quiet(move fd)
+    check_runtime_file(fd.fstat()?, uid)?
+    check_runtime_acl(fd.borrow().raw_fd())?
+    move fd
+}
+
+priv fn decode_runtime_fd(fd: std.os.Fd) -> arahkan.domain.RuntimeDiscoveryV1
+needs { std.sys.Fs } fails { arahkan.gateway.RuntimeFileError, std.sys.IoError } {
+    let raw = std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded_fd(fd, arahkan.gateway.RUNTIME_DISCOVERY_MAX_BYTES)?)
+    defer arahkan.domain.zeroize_bytes(mut raw)
+    arahkan.gateway.decode_runtime_discovery(raw.view_of())?
+}
+
+priv fn read_posix_runtime(path: str) -> arahkan.domain.RuntimeDiscoveryV1
+needs { std.sys.Fs, std.os.Libc, MacosRuntimeAclFfi }
+fails { arahkan.gateway.RuntimeFileError, std.os.Errno, std.sys.IoError } {
+    let leaf = runtime_leaf(path)?
+    let uid = current_runtime_uid()?
+    let dir = open_runtime_dir(path, false, uid)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let fd = open_runtime_file(dir, leaf, uid)?
+    defer std.os.close_quiet(move fd)
+    decode_runtime_fd(fd)?
+}
+
+priv fn remove_posix_runtime(path: str, owner_token: str) needs { std.sys.Fs, std.os.Libc, MacosRuntimeAclFfi }
+fails { arahkan.gateway.RuntimeFileError, std.os.Errno, std.sys.IoError } {
+    let leaf = runtime_leaf(path)?
+    let uid = current_runtime_uid()?
+    let dir = open_runtime_dir(path, false, uid)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let _ = std.os.Libc.flock(dir.raw_fd(), std.os.flock_flags(.Exclusive))?
+    let fd = open_runtime_file(dir, leaf, uid)?
+    defer std.os.close_quiet(move fd)
+    let current = decode_runtime_fd(fd)?
+    defer arahkan.gateway.zeroize_oauth_text(move current.admin_token)
+    if current.admin_token == owner_token {
+        unlink_runtime_inode(dir, leaf, fd, uid)
+    }
+}

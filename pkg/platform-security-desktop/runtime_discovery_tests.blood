@@ -1,0 +1,95 @@
+namespace arahkan.platform_security_desktop
+
+@target(os: "linux", os: "macos")
+@tag("native")
+test "POSIX runtime discovery refuses insecure directories and files" {
+    provide { std.sys.Host, std.os.Libc, WinAclFfi, MacosRuntimeAclFfi, RuntimeFileAcl.Platform } {
+        let dir = std.r#test.TempDir.with_prefix("arahkan-runtime-")?
+        defer { dir.close() ?? () }
+        let discovery = arahkan.domain.RuntimeDiscoveryV1 {
+            host: "127.0.0.1",
+            port: 8787,
+            control_url: "http://127.0.0.1:8787",
+            admin_token: "test-token",
+        }
+        let public_dir = std.path.join(dir.path(), "public")
+        std.sys.Fs.create_dir_mode(public_dir, 0o755u32)?
+        let public_fd = std.os.DirFd.open_dir_nofollow(public_dir)?
+        defer std.os.DirFd.close_quiet(move public_fd)
+        std.os.fchmod(public_fd.raw_fd(), 0o755u32)?
+        let public_file = std.path.join(public_dir, "runtime.json")
+        assert (try arahkan.gateway.write_runtime_discovery(public_file, discovery)) is .Err(.InsecurePermissions)
+        assert !std.sys.Fs.exists(public_file)?
+
+        let private_dir = std.path.join(dir.path(), "private")
+        let path = std.path.join(private_dir, "runtime.json")
+        arahkan.gateway.write_runtime_discovery(path, discovery)?
+        let st = std.sys.Fs.lstat(path)?
+        assert (st.mode & 0o777u16) == 0o600u16
+        assert st.nlink == 1
+
+        let dir_link = std.path.join(dir.path(), "dir-link")
+        std.os.symlink(private_dir, dir_link)?
+        let linked_path = std.path.join(dir_link, "runtime.json")
+        assert (try arahkan.gateway.load_runtime_discovery(linked_path)) is .Err(.InsecurePermissions)
+        assert (try arahkan.gateway.write_runtime_discovery(linked_path, discovery)) is .Err(.InsecurePermissions)
+        let nested_linked_path = std.path.join(dir_link, "nested/runtime.json")
+        assert (try arahkan.gateway.write_runtime_discovery(nested_linked_path, discovery)) is .Err(.InsecurePermissions)
+        assert !std.sys.Fs.exists(std.path.join(private_dir, "nested"))?
+
+        let file_link = std.path.join(private_dir, "file-link.json")
+        std.os.symlink(path, file_link)?
+        assert (try arahkan.gateway.load_runtime_discovery(file_link)) is .Err(.InsecurePermissions)
+        assert (try arahkan.gateway.write_runtime_discovery(file_link, discovery)) is .Err(.InsecurePermissions)
+        assert (std.sys.Fs.lstat(file_link)?).kind is .Symlink
+
+        let alias = std.path.join(private_dir, "alias.json")
+        std.os.link(path, alias)?
+        assert (try arahkan.gateway.load_runtime_discovery(path)) is .Err(.InsecurePermissions)
+        assert (try arahkan.gateway.write_runtime_discovery(path, discovery)) is .Err(.InsecurePermissions)
+        arahkan.gateway.remove_runtime_discovery(path, discovery.admin_token)
+        assert std.sys.Fs.exists(path)?
+        std.sys.Fs.remove(alias)?
+
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.os.fchmod(fd.borrow().raw_fd(), 0)?
+        assert (try arahkan.gateway.load_runtime_discovery(path)) is .Err(.InsecurePermissions)
+        assert (try arahkan.gateway.write_runtime_discovery(path, discovery)) is .Err(.InsecurePermissions)
+    }
+}
+
+@tag("native")
+test "runtime.json discovery writes owner-only 0o600 files and rejects permissive files" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("arahkan-rt-")?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let path = std.path.join(dir.path(), "state/runtime.json")
+        let discovery = arahkan.domain.RuntimeDiscoveryV1 {
+            host: "127.0.0.1",
+            port: 8787,
+            control_url: "http://127.0.0.1:8787",
+            admin_token: "test-admin-token-1234",
+            pid: 42,
+            started_at_ms: 1000,
+        }
+        provide { WinAclFfi, MacosRuntimeAclFfi, std.os.Libc, RuntimeFileAcl.Platform } {
+            arahkan.gateway.write_runtime_discovery(path, discovery)?
+            let loaded = arahkan.gateway.load_runtime_discovery(path)?
+            assert loaded.port == 8787
+            assert loaded.admin_token == "test-admin-token-1234"
+            if !(std.os.target() is .Windows) {
+                let st = std.sys.Fs.lstat(path)?
+                assert (st.mode & 0o077u16) == 0u16
+            }
+            let replacement = discovery.clone()
+            replacement.admin_token = "new-owner"
+            arahkan.gateway.write_runtime_discovery(path, replacement)?
+            arahkan.gateway.remove_runtime_discovery(path, discovery.admin_token)
+            assert std.sys.Fs.exists(path)?
+            arahkan.gateway.remove_runtime_discovery(path, replacement.admin_token)
+            assert !std.sys.Fs.exists(path)?
+        }
+    }
+}

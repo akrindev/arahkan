@@ -184,7 +184,7 @@ allow_paid_spillover = true
     provide { std.sys.MemFs,
         std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(),
         OAuthRuntime.Off, OAuthLogin.Off, arahkan.ledger.QuotaStore.Memory(), WidgetSnapshotSink.Memory(), http.SseHub.None,
-        ControlPlane.Off, GatewayExchangeWithRuntime(cfg, move rt), QuotaRuntime.Live(cfg, move rt_q, feed),
+        ControlPlane.Off, GatewayExchangeWithRuntime(cfg, move rt, false), QuotaRuntime.Live(cfg, move rt_q, feed),
     } {
         std.sys.Clock.Test.set_step(std.time.nanos(0))
         SecretStore.put("free-key", arahkan.domain.SecretBytes.from_str("free-test"))?
@@ -244,7 +244,7 @@ test "Gateway Tier Pool prefers the Target with more remaining quota on its tigh
     provide { std.sys.MemFs,
         std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(),
         OAuthRuntime.Off, OAuthLogin.Off, arahkan.ledger.QuotaStore.Memory(), WidgetSnapshotSink.Memory(), http.SseHub.None,
-        ControlPlane.Off, GatewayExchangeWithRuntime(cfg, move rt), QuotaRuntime.Live(cfg, move rt_q, feed),
+        ControlPlane.Off, GatewayExchangeWithRuntime(cfg, move rt, false), QuotaRuntime.Live(cfg, move rt_q, feed),
     } {
         SecretStore.put("free-key", arahkan.domain.SecretBytes.from_str("free-test"))?
         SecretStore.put("unused-key", arahkan.domain.SecretBytes.from_str("second-free-test"))?

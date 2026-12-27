@@ -4,14 +4,36 @@ pub shareable extern service WinAclFfi {
     fn write_owner(path_utf8: [u8], content: [u8]) -> i32 = "arahkan_win_acl_write_owner"
 }
 
-pub layer RuntimeFileAcl.Platform: arahkan.gateway.RuntimeFileAcl needs { WinAclFfi } {
+pub layer RuntimeFileAcl.Platform: arahkan.gateway.RuntimeFileAcl needs { WinAclFfi, MacosRuntimeAclFfi, std.os.Libc, std.sys.Fs } {
     fn write_owner_only(path: str, content: [u8]) fails { arahkan.gateway.RuntimeFileError } {
         if !(std.os.target() is .Windows) {
+            try {
+                write_posix_runtime(path, content)?
+            } catch {
+                std.os.Errno { .. } => fail .IoFailed
+                _ => ?
+            }
             return
         }
         let rc = WinAclFfi.write_owner(path, content)
         if rc != OS_SEC_OK {
             fail .InsecurePermissions
+        }
+    }
+
+    fn load_posix(path: str) -> arahkan.domain.RuntimeDiscoveryV1 fails { arahkan.gateway.RuntimeFileError } {
+        if std.os.target() is .Windows { fail .InsecurePermissions }
+        try {
+            read_posix_runtime(path)?
+        } catch {
+            std.os.Errno { .. } | std.sys.IoError { .. } => fail .IoFailed
+            _ => ?
+        }
+    }
+
+    fn remove_posix(path: str, owner_token: str) {
+        if !(std.os.target() is .Windows) {
+            remove_posix_runtime(path, owner_token) ?? ()
         }
     }
 }

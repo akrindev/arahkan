@@ -2,6 +2,8 @@ Package {
     name: "arahkan.daemon"
     version: "0.1.0"
     entry: "arahkan.daemon.main"
+    // Runtime discovery uses Blood's standard libc bindings through the platform adapter.
+    ffi: Ffi { symbols: [] }
     deps: [
         Dep { name: "arahkan.domain", caps: [] }
         Dep { name: "arahkan.quota", caps: [] }

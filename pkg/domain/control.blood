@@ -366,33 +366,30 @@ pub fn is_loopback_origin(origin: str) -> bool {
 }
 
 pub fn is_https_origin(origin: str) -> bool {
-    if !origin.starts_with("https://") || origin.len() <= 8 {
-        return false
-    }
-    let authority = origin[8..]
-    for i in 0..authority.len() {
-        let b = authority.byte(i)
-        if b <= 32 || b >= 127 || b == '/' || b == '?' || b == '#' || b == '@' || b == '\\' {
-            return false
-        }
-    }
-    authority.byte(0) != ':' && authority.byte(0) != '.'
+    if !origin.starts_with("https://") { return false }
+    let .Ok(url) = try std.url.parse(origin) else { return false }
+    if url.port == .Some(0u16) || url.origin() != origin { return false }
+    url.host.starts_with("[") || (try std.url.domain_to_ascii_with(
+        url.host, std.url.IdnaOptions { use_std3_ascii_rules: true },
+    )).is_ok()
+}
+
+pub fn is_allowed_control_origin(origin: str) -> bool {
+    if !is_loopback_origin(origin) { return is_https_origin(origin) }
+    let .Ok(url) = try std.url.parse(origin) else { return false }
+    url.origin() == origin
 }
 
 pub fn is_allowed_secret_origin(
     origin: Option<str>,
     host: Option<str>,
-    forwarded_proto: Option<str>,
+    loopback_http: bool,
 ) -> bool {
-    if origin is .Some(raw_origin) {
-        let trimmed = raw_origin.trim()
-        return is_https_origin(trimmed) || is_loopback_origin(trimmed)
+    if !loopback_http || !is_loopback_authority(host ?? "") {
+        return false
     }
-    if forwarded_proto is .Some(proto) {
-        if proto.trim().eq_ignore_ascii_case("http") {
-            let h = host ?? ""
-            return is_loopback_authority(h.trim())
-        }
+    if origin is .Some(raw_origin) {
+        return is_allowed_control_origin(raw_origin)
     }
     true
 }

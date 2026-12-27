@@ -1,16 +1,55 @@
 namespace arahkan.gateway
 
 @tag("native")
+test "Control Plane refuses non-loopback listener addresses" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        for host in ["0.0.0.0", "192.0.2.10"] {
+            let rejected = try {
+                let server = bind_control_server(host, 0)?
+                http.BoundServer.close(move server)
+                false
+            } catch {
+                arahkan.domain.ConfigError { .. } => true
+                std.sys.IoError { .. } => false
+            }
+            assert rejected
+        }
+        let server = bind_control_server("localhost", 0)?
+        let addr = server.addr()
+        http.BoundServer.close(move server)
+        assert addr is .Tcp { addr: http.LOOPBACK, .. }
+    }
+}
+
+@tag("native")
+test "inference exchange serves inference routes and omits Control Plane routes" {
+    let cfg = arahkan.domain.GatewayConfig.default()
+    let rt = RouterRuntime.from_config(cfg)
+    provide {
+        std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(),
+        QuotaRuntime.Off, OAuthLogin.Off, OAuthRuntime.Off, ControlPlane.Off,
+        GatewayExchangeWithRuntime(cfg, move rt, true),
+    } {
+        assert http.call_exchange(http.TestReq.get("/health")).status == 200
+        assert http.call_exchange(http.TestReq.get("/v1/models")).status == 200
+        assert http.call_exchange(http.TestReq.get("/api/v1/health")).status == 404
+        assert http.call_exchange(http.TestReq.get("/api/v1/events")).status == 404
+        assert http.call_exchange(http.TestReq.post("/api/v1/oauth")).status == 404
+    }
+}
+
+@tag("native")
 test "Control Plane exchanges a pairing code once and revokes the session on logout" {
     let cfg = arahkan.domain.GatewayConfig.default()
     provide {
         std.sys.Clock.Test, std.sys.MemFs, http.SseHub.None, SecretStore.Memory(), UpstreamTransport.Memory(), QuotaRuntime.Off, OAuthLogin.Off, OAuthRuntime.Off,
-        ControlCrypto.Memory("control"), ControlPlane.Live(cfg, "admin-token", "http://127.0.0.1:8787", .None),
-        GatewayExchange(cfg),
+        ControlCrypto.Memory("control"), ControlPlane.Live(cfg, "admin-token", "http://127.0.0.1:8787", .None, true),
+        ControlExchange,
     } {
         let pair_path = "/api/v1/auth/pair"
         let exchange_path = "/api/v1/auth/exchange"
         let health_path = "/api/v1/health"
+        assert http.call_exchange(http.TestReq.get("/v1/models")).status == 404
         assert http.call_exchange(http.TestReq.get(health_path)).status == 401
         assert http.call_exchange(http.TestReq.post(pair_path)).status == 401
         let pair_response = http.call_exchange(http.TestReq.post(pair_path).bearer("admin-token"))
@@ -41,8 +80,8 @@ test "Control Plane reports stale writes and publishes the committed sequence wi
         OAuthRuntime.Off, OAuthLogin.Off, arahkan.ledger.QuotaStore.Memory(),
         WidgetSnapshotSink.Memory(), http.SseHub.None,
         QuotaRuntime.Live(cfg, move quota_rt, arahkan.quota.compiled_in_limit_feed()),
-        ControlCrypto.Memory("test"), ControlPlane.Live(cfg, "admin", "http://127.0.0.1:8787", .Some("arahkan.toml")),
-        GatewayExchangeWithRuntime(cfg, move rt),
+        ControlCrypto.Memory("test"), ControlPlane.Live(cfg, "admin", "http://127.0.0.1:8787", .Some("arahkan.toml"), true),
+        GatewayExchangeWithRuntime(cfg, move rt, false),
     } {
         let current_response = http.call_exchange(http.TestReq.get("/api/v1/config").bearer("admin"))
         assert current_response.status == 200
@@ -74,9 +113,31 @@ test "Control Plane reports stale writes and publishes the committed sequence wi
         let events = http.call_exchange(http.TestReq.get("/api/v1/events").bearer("admin"))
         assert events.body_text()?.contains(r#""privacy_redacted":true"#)
         let denied = http.call_exchange(http.TestReq.put("/api/v1/accounts").bearer("admin")
+            .host("127.0.0.1:8787")
             .header("Origin", "http://dashboard.example")
             .body_json(r#"{"id":"first","provider_id":"openai","secret_value":"private"}"#))
         assert denied.status == 403
         assert !denied.body_text()?.contains("private")
+        let duplicate_origin = http.call_exchange(http.TestReq.put("/api/v1/accounts").bearer("admin")
+            .host("127.0.0.1:8787")
+            .header("Origin", "http://127.0.0.1:8787")
+            .header("Origin", "http://dashboard.example")
+            .body_json(r#"{"id":"first","provider_id":"openai","secret_value":"test-value"}"#))
+        assert duplicate_origin.status == 403
+
+        let rx = std.bytes.Bytes.new()
+        let body = r#"{"id":"first","provider_id":"openai","secret_value":"test-value"}"#
+        rx.push_str("PUT /api/v1/accounts HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nAuthorization: Bearer admin\r\nOrigin: ")
+        rx.push_byte(255u8)
+        rx.push_str("\r\nContent-Length: ${body.len()}\r\n\r\n")
+        let end = rx.len()
+        let head = http.parse_head(rx.view_of(), end)?
+        rx.push_str(body)
+        let span = std.bytes.Span { off: end.to_u32(), len: body.len().to_u32() }
+        let req = http.Request.from_wire(http.WireRequest { head, body: span }, move rx)
+        match ControlPlane.handle(http.RequestMeta {}, req) {
+            .Reply(response) => assert response.status == 403
+            _ => assert false
+        }
     }
 }

@@ -1,0 +1,14 @@
+namespace arahkan.daemon
+
+test "browser launcher argv carries the loopback URL without the pairing fragment" {
+    let url = "http://127.0.0.1:8787/#pair=test-code"
+    for os in [std.os.Os.Linux, std.os.Os.MacOs, std.os.Os.Windows] {
+        let cmd = pairing_browser_command(os, url)
+        if os is .Windows {
+            assert cmd.args == ["url.dll,FileProtocolHandler", "http://127.0.0.1:8787/"]
+        } else {
+            assert cmd.args == ["http://127.0.0.1:8787/"]
+        }
+        assert cmd.raw_win_args.is_none()
+    }
+}

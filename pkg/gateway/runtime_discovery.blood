@@ -52,10 +52,16 @@ pub enum RuntimeFileError {
 
 pub shareable service RuntimeFileAcl default RuntimeFileAcl.Noop {
     fn write_owner_only(path: str, content: [u8]) fails { RuntimeFileError }
+    fn load_posix(path: str) -> arahkan.domain.RuntimeDiscoveryV1 fails { RuntimeFileError }
+    fn remove_posix(path: str, owner_token: str)
 }
 
 pub layer RuntimeFileAcl.Noop: RuntimeFileAcl {
     fn write_owner_only(_path: str, _content: [u8]) fails { RuntimeFileError } { fail .InsecurePermissions }
+    fn load_posix(_path: str) -> arahkan.domain.RuntimeDiscoveryV1 fails { RuntimeFileError } {
+        fail .InsecurePermissions
+    }
+    fn remove_posix(_path: str, _owner_token: str) {}
 }
 
 pub fn default_runtime_path() -> Option<str> needs { std.sys.Env } {
@@ -132,47 +138,6 @@ priv fn ensure_runtime_parent_dir(path: str) needs { std.sys.Fs } fails { Runtim
     }
 }
 
-priv fn remove_stale_or_permissive_posix(path: str) needs { std.sys.Fs } fails { RuntimeFileError } {
-    if std.os.target() is .Windows {
-        return
-    }
-    let st = try {
-        std.sys.Fs.lstat(path)?
-    } catch {
-        std.sys.IoError { kind, .. } => {
-            if kind is .NotFound {
-                return
-            }
-            fail .IoFailed
-        }
-    }
-    let is_symlink = st.kind is .Symlink
-    if !is_symlink && !(st.kind is .File) { fail .InsecurePermissions }
-    let too_open = st.mode != 0u16 && (st.mode & 0o077u16) != 0u16
-    if is_symlink || too_open {
-        std.sys.Fs.remove(path) catch {
-            std.sys.IoError { .. } => fail .IoFailed
-        }
-    }
-}
-
-priv fn verify_runtime_mode_if_posix(path: str) needs { std.sys.Fs } fails { RuntimeFileError } {
-    if std.os.target() is .Windows {
-        return
-    }
-    let st = try {
-        std.sys.Fs.lstat(path)?
-    } catch {
-        std.sys.IoError { .. } => fail .IoFailed
-    }
-    if st.kind is .Symlink {
-        fail .InsecurePermissions
-    }
-    if st.mode != 0u16 && (st.mode & 0o077u16) != 0u16 {
-        fail .InsecurePermissions
-    }
-}
-
 pub fn write_runtime_discovery(
     path: str,
     discovery: arahkan.domain.RuntimeDiscoveryV1,
@@ -180,12 +145,6 @@ pub fn write_runtime_discovery(
     if path.trim_view().is_empty() {
         fail .InvalidPath
     }
-    ensure_runtime_parent_dir(path)?
-    let lock = std.sys.Fs.lock_path(path) catch {
-        std.sys.IoError { .. } => fail .IoFailed
-    }
-    defer std.sys.Fs.Lock.release(move lock)
-    remove_stale_or_permissive_posix(path)?
     let text = std.json.encode(discovery)
     defer zeroize_oauth_text(move text)
     let encoded = std.bytes.of_str(text)
@@ -194,41 +153,53 @@ pub fn write_runtime_discovery(
         fail .InvalidFormat
     }
     if std.os.target() is .Windows {
+        ensure_runtime_parent_dir(path)?
+        let lock = std.sys.Fs.lock_path(path) catch {
+            std.sys.IoError { .. } => fail .IoFailed
+        }
+        defer std.sys.Fs.Lock.release(move lock)
         RuntimeFileAcl.write_owner_only(path, encoded.view_of())?
         return
     }
-    std.sys.Fs.write(path, encoded) catch {
-        std.sys.IoError { .. } => fail .IoFailed
-    }
-    verify_runtime_mode_if_posix(path)?
+    RuntimeFileAcl.write_owner_only(path, encoded.view_of())?
 }
 
 pub fn load_runtime_discovery(
     path: str,
-) -> arahkan.domain.RuntimeDiscoveryV1 needs { std.sys.Fs } fails { RuntimeFileError } {
+) -> arahkan.domain.RuntimeDiscoveryV1 needs { std.sys.Fs, RuntimeFileAcl } fails { RuntimeFileError } {
     if path.trim_view().is_empty() {
         fail .InvalidPath
     }
-    verify_runtime_mode_if_posix(path)?
+    if !(std.os.target() is .Windows) {
+        return RuntimeFileAcl.load_posix(path)?
+    }
     let raw = try {
         std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded_nofollow(path, RUNTIME_DISCOVERY_MAX_BYTES)?)
     } catch {
         std.sys.IoError { .. } => fail .IoFailed
     }
     defer arahkan.domain.zeroize_bytes(mut raw)
-    let bytes = raw.view_of()
+    decode_runtime_discovery(raw.view_of())?
+}
+
+pub fn decode_runtime_discovery(bytes: [u8]) -> arahkan.domain.RuntimeDiscoveryV1 fails { RuntimeFileError } {
     let parsed = std.json.decode_bytes<arahkan.domain.RuntimeDiscoveryV1>(bytes) catch {
         std.json.Bad { .. } => fail .InvalidFormat
     }
     if parsed.schema_version != arahkan.domain.CONTROL_DISCOVERY_SCHEMA_VERSION
         || parsed.port == 0
         || parsed.admin_token.trim_view().is_empty() {
+        zeroize_oauth_text(move parsed.admin_token)
         fail .InvalidFormat
     }
     parsed
 }
 
-pub fn remove_runtime_discovery(path: str, owner_token: str) needs { std.sys.Fs } {
+pub fn remove_runtime_discovery(path: str, owner_token: str) needs { std.sys.Fs, RuntimeFileAcl } {
+    if !(std.os.target() is .Windows) {
+        RuntimeFileAcl.remove_posix(path, owner_token)
+        return
+    }
     let .Ok(lock) = try std.sys.Fs.lock_path(path) else { return }
     defer std.sys.Fs.Lock.release(move lock)
     let .Ok(current) = try load_runtime_discovery(path) else { return }

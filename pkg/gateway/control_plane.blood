@@ -179,6 +179,7 @@ pub layer ControlPlane.Live(
     admin_token: str,
     origin: str,
     config_path: Option<str>,
+    loopback_http: bool,
 ): ControlPlane needs { ControlCrypto, SecretStore, QuotaRuntime, OAuthLogin, std.sys.Clock, http.SseHub } {
     let state: std.sync.Mutex<ControlSessions> = std.sync.Mutex.new(ControlSessions {})
     defer clear_control_sessions(move state)
@@ -228,7 +229,7 @@ pub layer ControlPlane.Live(
             }
             return control_response(move response)
         }
-        let outcome = handle_control_request(state, meta, req, view, admin_token, origin, config_path)
+        let outcome = handle_control_request(state, meta, req, view, admin_token, origin, config_path, loopback_http)
         match move outcome {
             .Reply(response) => {
                 req.apply_cors(mut response, cors)
@@ -251,7 +252,7 @@ pub layer ControlPlane.Live(
 
 priv fn handle_control_request(
     state: std.sync.Mutex<ControlSessions>, meta: http.RequestMeta, req: http.Request,
-    view: ControlStateView, admin_token: str, origin: str, config_path: Option<str>,
+    view: ControlStateView, admin_token: str, origin: str, config_path: Option<str>, loopback_http: bool,
 ) -> http.Outcome needs { ControlCrypto, SecretStore, QuotaRuntime, OAuthLogin, std.sys.Clock, http.SseHub } {
     if control_query_rejected(req) {
         return control_error(400, "query_credentials", "Credentials belong in an Authorization header or JSON body")
@@ -318,10 +319,10 @@ priv fn handle_control_request(
             privacy_mode: view.config.privacy_mode,
         }))
         "/api/v1/profile" | "/api/v1/providers" | "/api/v1/accounts" | "/api/v1/routes" | "/api/v1/budgets" | "/api/v1/config" =>
-            control_edit_response(path, view, req, config_path, admin)
+            control_edit_response(path, view, req, config_path, admin, loopback_http)
         _ => {
             if req.param(0).is_some() {
-                return control_edit_response(path, view, req, config_path, admin)
+                return control_edit_response(path, view, req, config_path, admin, loopback_http)
             }
             control_error(404, "not_found", "Control Plane endpoint was not found")
         }
