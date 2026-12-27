@@ -1371,8 +1371,12 @@ pub fn serialize_config_toml(config: GatewayConfig) -> str {
             push_toml_str(mut out, model.id)
             out.push("\ntools = ${model.capabilities.tools}\nvision = ${model.capabilities.vision_images}\n")
             out.push("structured_output = ${model.capabilities.structured_json_schema}\nreasoning = ${model.capabilities.reasoning}\n")
+            out.push("streaming = ${model.capabilities.streaming}\nsystem_prompt = ${model.capabilities.system_prompt}\n")
             if model.max_context_tokens > 0 {
                 out.push("max_context_tokens = ${model.max_context_tokens}\n")
+            }
+            if model.cost_per_million_micro_usd != std.u64.MAX {
+                out.push("cost_per_million_micro_usd = ${model.cost_per_million_micro_usd}\n")
             }
         }
         if p.oauth is .Some(o) {
@@ -1422,6 +1426,8 @@ pub fn serialize_config_toml(config: GatewayConfig) -> str {
         if pool.capabilities.vision_images { out.push("vision = true\n") }
         if pool.capabilities.structured_json_schema { out.push("structured_output = true\n") }
         if pool.capabilities.reasoning { out.push("reasoning = true\n") }
+        if pool.capabilities.streaming { out.push("streaming = true\n") }
+        if pool.capabilities.system_prompt { out.push("system_prompt = true\n") }
         if pool.max_context_tokens > 0 { out.push("max_context_tokens = ${pool.max_context_tokens}\n") }
     }
     for rp in config.route_profiles {
@@ -1441,7 +1447,10 @@ pub fn serialize_config_toml(config: GatewayConfig) -> str {
         if !r.tier_policy.pools.is_empty() {
             out.push("tier_pools = ")
             push_toml_str_array(mut out, r.tier_policy.pools)
-            out.push("\nallow_paid_spillover = ${r.tier_policy.allow_paid_spillover}\n")
+            out.push("\n")
+        }
+        if !r.tier_policy.pools.is_empty() || r.tier_policy.allow_paid_spillover {
+            out.push("allow_paid_spillover = ${r.tier_policy.allow_paid_spillover}\n")
         }
         for t in r.targets {
             out.push("\n[[routes.targets]]\naccount = ")

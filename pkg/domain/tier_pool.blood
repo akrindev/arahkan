@@ -59,6 +59,8 @@ priv fn normalized_caps(table: toml.Value, path: str) -> CapabilityMask fails { 
         vision_images: optional_bool(table, "vision", false, "$path.vision")?,
         structured_json_schema: optional_bool(table, "structured_output", false, "$path.structured_output")?,
         reasoning: optional_bool(table, "reasoning", false, "$path.reasoning")?,
+        streaming: optional_bool(table, "streaming", false, "$path.streaming")?,
+        system_prompt: optional_bool(table, "system_prompt", false, "$path.system_prompt")?,
     }
 }
 
@@ -69,7 +71,7 @@ priv fn parse_routing_models(table: toml.Value, models: Vec<str>, path: str) -> 
     let seen = Set.new<str>()
     for i in 0..items.len() {
         let entry = "$path[$i]"
-        reject_unknown_keys(items[i], ["id", "tools", "vision", "structured_output", "reasoning", "max_context_tokens"], entry)?
+        reject_unknown_keys(items[i], ["id", "tools", "vision", "structured_output", "reasoning", "streaming", "system_prompt", "max_context_tokens", "cost_per_million_micro_usd"], entry)?
         let id = require_str(items[i], "id", "$entry.id")?
         if !seen.insert(id.clone()) || (!models.is_empty() && !models.contains(id)) {
             fail config_error("$entry.id", "expected a unique model id included in the Provider model list, if specified")
@@ -78,6 +80,9 @@ priv fn parse_routing_models(table: toml.Value, models: Vec<str>, path: str) -> 
             id,
             capabilities: normalized_caps(items[i], entry)?,
             max_context_tokens: parse_nonneg_u64(items[i], "max_context_tokens", 0, "$entry.max_context_tokens")?,
+            cost_per_million_micro_usd: parse_nonneg_u64(
+                items[i], "cost_per_million_micro_usd", std.u64.MAX, "$entry.cost_per_million_micro_usd",
+            )?,
         })
     }
     out
@@ -90,7 +95,7 @@ priv fn parse_tier_pools(doc: toml.Value) -> Vec<TierPoolConfig> fails { ConfigE
     let seen = Set.new<str>()
     for i in 0..items.len() {
         let path = "tier_pools[$i]"
-        reject_unknown_keys(items[i], ["name", "tier", "tags", "tools", "vision", "structured_output", "reasoning", "max_context_tokens"], path)?
+        reject_unknown_keys(items[i], ["name", "tier", "tags", "tools", "vision", "structured_output", "reasoning", "streaming", "system_prompt", "max_context_tokens"], path)?
         let name = require_str(items[i], "name", "$path.name")?
         if !seen.insert(name.clone()) {
             fail config_error("$path.name", "duplicate Tier Pool name '$name'")
@@ -114,9 +119,8 @@ priv fn parse_tier_pool_policy(table: toml.Value, pools: [TierPoolConfig], path:
         } else { false }
         if !exists { fail config_error("$path.tier_pools", "unknown Tier Pool '$name'") }
     }
-    if names.is_empty() && table.get("allow_paid_spillover").is_some() {
-        fail config_error("$path.allow_paid_spillover", "requires at least one Tier Pool")
-    }
+    // allow_paid_spillover without Tier Pools is inert but preserved, so a
+    // Control Plane edit that clears the pools does not silently drop it.
     TierPoolPolicy {
         pools: move names,
         allow_paid_spillover: optional_bool(table, "allow_paid_spillover", false, "$path.allow_paid_spillover")?,
