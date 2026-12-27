@@ -459,7 +459,7 @@ test "rustls-ffi rejects untrusted CA, wrong SNI hostname, and missing custom_ca
                     .Err(_) => ()
                 }
             }
-            let valid_cfg = arahkan.gateway.TlsConfig { custom_ca_bundle: .Some(valid_path), allow_h2: false }
+            let valid_cfg = arahkan.gateway.TlsConfig { custom_ca_bundle: .Some(valid_path.clone()), allow_h2: false }
             provide { TlsTransport.Rustls(valid_cfg.clone()) } {
                 match (try arahkan.gateway.TlsTransport.connect(move c2, "wrong.example.test", valid_cfg)) {
                     .Err(.CertVerifyFailed) => ()
@@ -502,6 +502,26 @@ test "rustls-ffi rejects untrusted CA, wrong SNI hostname, and missing custom_ca
                 }
             }
         }
+
+        // 5. Explicit blank CA bundle override -> InvalidCaBundle (never falls back to platform trust)
+        let (c5, s5) = open_loopback_pair()?
+        defer std.sys.Net.close_quiet(move s5)
+        let valid_default = arahkan.gateway.TlsConfig { custom_ca_bundle: .Some(valid_path.clone()), allow_h2: false }
+        let blank_override = arahkan.gateway.TlsConfig { custom_ca_bundle: .Some("   "), allow_h2: false }
+        provide { TlsTransport.Rustls(valid_default) } {
+            match (try arahkan.gateway.TlsTransport.connect(move c5, "localhost", blank_override)) {
+                .Err(.InvalidCaBundle) => ()
+                .Err(_) => assert false
+                .Ok(sess) => {
+                    arahkan.gateway.TlsTransport.close(move sess)
+                    assert false
+                }
+            }
+        }
+        let blank_cfg_resolved = resolve_tls_config(arahkan.domain.GatewayConfig {
+            custom_ca_bundle: .Some(""),
+        })
+        assert blank_cfg_resolved.custom_ca_bundle == .Some("")
     }
 }
 

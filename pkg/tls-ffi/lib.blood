@@ -119,16 +119,11 @@ pub fn last_error_message() -> str needs { TlsFfi } {
     std.text.from_utf8_slice(buf.view_of()[0..n]) ?? ""
 }
 
-// Resolves startup TLS configuration once from config.custom_ca_bundle, falling back to SSL_CERT_FILE.
+// Resolves startup TLS configuration once from config.custom_ca_bundle, falling back to SSL_CERT_FILE
+// only when custom_ca_bundle is absent. Explicit blank overrides are preserved to fail closed.
 pub fn resolve_tls_config(config: arahkan.domain.GatewayConfig) -> arahkan.gateway.TlsConfig needs { std.sys.Env } {
     let ca_bundle: Option<str> = match config.custom_ca_bundle {
-        .Some(path) => {
-            if !path.trim_view().is_empty() {
-                .Some(path.clone())
-            } else {
-                .None
-            }
-        }
+        .Some(path) => .Some(path.clone())
         .None => match std.sys.Env.var("SSL_CERT_FILE") {
             .Some(env_path) => {
                 if !env_path.trim_view().is_empty() {
@@ -283,7 +278,13 @@ pub layer TlsTransport.Rustls(default_cfg: arahkan.gateway.TlsConfig): arahkan.g
         }
         let eff = effective_tls_config(default_cfg, config)
         let ca_str: str = match eff.custom_ca_bundle {
-            .Some(p) => p
+            .Some(p) => {
+                if p.trim_view().is_empty() {
+                    std.sys.Net.close_quiet(move fd)
+                    fail .InvalidCaBundle
+                }
+                p
+            }
             .None => ""
         }
         let alpn_h2: u8 = if eff.allow_h2 { 1u8 } else { 0u8 }

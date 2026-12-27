@@ -12,6 +12,7 @@
 #define ARAHKAN_DPAPI_INVALID_ARG -1
 
 #define ARAHKAN_DPAPI_MAX_BYTES (1024u * 1024u)
+#define ARAHKAN_DPAPI_CIPHER_OVERHEAD (4096u)
 
 static const uint8_t kEntropy[] = "arahkan-vault-v1";
 
@@ -82,7 +83,7 @@ int32_t arahkan_win_dpapi_unprotect(
     size_t out_cap,
     size_t *out_len
 ) {
-    if (!in_ptr || in_len == 0 || in_len > ARAHKAN_DPAPI_MAX_BYTES) {
+    if (!in_ptr || in_len == 0 || in_len > ARAHKAN_DPAPI_MAX_BYTES + ARAHKAN_DPAPI_CIPHER_OVERHEAD) {
         return ARAHKAN_DPAPI_INVALID_ARG;
     }
     DATA_BLOB in_blob;

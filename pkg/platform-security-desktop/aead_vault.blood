@@ -23,14 +23,6 @@ priv fn read_u32_le(data: [u8], off: u64) -> Option<u64> {
     .Some(b0 | b1 | b2 | b3)
 }
 
-priv fn zeroize_bytes_buf(mut buf: std.bytes.Bytes) {
-    let n = buf.len()
-    if n > 0 {
-        let slice = buf.slice_mut(0, n)
-        std.mem.volatile_zero(mut slice)
-    }
-}
-
 priv fn zeroize_entries(mut entries: Vec<arahkan.gateway.SecretEntry>) {
     for entry in mut entries {
         arahkan.domain.zeroize_bytes(mut entry.value)
@@ -225,7 +217,11 @@ priv fn save_vault_entries(
     } catch {
         _ => fail .Unavailable
     }
-    let file_buf = std.bytes.Bytes.with_capacity(VAULT_HEADER_LEN + ct.len())
+    let total_len = VAULT_HEADER_LEN + ct.len()
+    if total_len > VAULT_MAX_FILE_BYTES {
+        fail .Unavailable
+    }
+    let file_buf = std.bytes.Bytes.with_capacity(total_len)
     file_buf.push_bytes(magic_bytes)
     file_buf.push_bytes(salt.view_of())
     file_buf.push_bytes(nonce.view_of())
@@ -234,10 +230,7 @@ priv fn save_vault_entries(
     try {
         std.sys.Fs.write(path, file_vec)?
     } catch {
-        std.sys.IoError { .. } => {
-            zeroize_bytes_buf(mut std.bytes.Bytes.new())
-            fail .AccessDenied
-        }
+        std.sys.IoError { .. } => fail .AccessDenied
     }
 }
 
@@ -252,6 +245,20 @@ pub fn aead_vault_get(
     if master_key.is_empty() {
         fail .Unavailable
     }
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => fail .AccessDenied
+    }
+    if !exists {
+        fail .NotFound
+    }
+    let lock = try {
+        std.sys.Fs.lock_path("${path}.lock", .Shared)?
+    } catch {
+        std.sys.IoError { .. } => fail .AccessDenied
+    }
+    defer std.sys.Fs.Lock.release(move lock)
     let entries = load_vault_entries(path, master_key)?
     defer zeroize_entries(mut entries)
     for entry in entries {
@@ -275,6 +282,13 @@ pub fn aead_vault_put(
     if master_key.is_empty() {
         fail .Unavailable
     }
+    ensure_vault_parent_dir(path)?
+    let lock = try {
+        std.sys.Fs.lock_path("${path}.lock", .Exclusive)?
+    } catch {
+        std.sys.IoError { .. } => fail .AccessDenied
+    }
+    defer std.sys.Fs.Lock.release(move lock)
     let entries = load_vault_entries(path, master_key)?
     defer zeroize_entries(mut entries)
 
@@ -306,6 +320,20 @@ pub fn aead_vault_delete(
     if master_key.is_empty() {
         fail .Unavailable
     }
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => fail .AccessDenied
+    }
+    if !exists {
+        fail .NotFound
+    }
+    let lock = try {
+        std.sys.Fs.lock_path("${path}.lock", .Exclusive)?
+    } catch {
+        std.sys.IoError { .. } => fail .AccessDenied
+    }
+    defer std.sys.Fs.Lock.release(move lock)
     let entries = load_vault_entries(path, master_key)?
     defer zeroize_entries(mut entries)
 

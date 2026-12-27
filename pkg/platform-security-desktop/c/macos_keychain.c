@@ -24,6 +24,12 @@ static void zero_bytes(void *ptr, size_t len) {
     }
 }
 
+static int should_fallback_dp_status(OSStatus st) {
+    return st == errSecMissingEntitlement
+        || st == errSecNotAvailable
+        || st == errSecInteractionNotAllowed;
+}
+
 static int32_t map_os_status(OSStatus st) {
     if (st == errSecSuccess) {
         return ARAHKAN_KC_OK;
@@ -139,7 +145,7 @@ int32_t arahkan_macos_keychain_get(
     }
     OSStatus st = errSecSuccess;
     int32_t rc = kc_get_impl(ref_ptr, ref_len, out_ptr, out_cap, out_len, 1, &st);
-    if (st == errSecMissingEntitlement) {
+    if (should_fallback_dp_status(st)) {
         rc = kc_get_impl(ref_ptr, ref_len, out_ptr, out_cap, out_len, 0, &st);
     }
     return rc;
@@ -168,12 +174,17 @@ static int32_t kc_put_impl(
         }
         memcpy(copy, val_ptr, val_len);
     }
-    CFDataRef data = CFDataCreate(kCFAllocatorDefault, copy ? copy : (const UInt8 *)"", (CFIndex)val_len);
-    if (copy) {
-        zero_bytes(copy, val_len);
-        free(copy);
-    }
+    CFDataRef data = CFDataCreateWithBytesNoCopy(
+        kCFAllocatorDefault,
+        copy ? copy : (const UInt8 *)"",
+        (CFIndex)val_len,
+        kCFAllocatorNull
+    );
     if (!data) {
+        if (copy) {
+            zero_bytes(copy, val_len);
+            free(copy);
+        }
         CFRelease(query);
         *raw_status = errSecAllocate;
         return ARAHKAN_KC_UNAVAILABLE;
@@ -187,6 +198,10 @@ static int32_t kc_put_impl(
     );
     if (!attrs) {
         CFRelease(data);
+        if (copy) {
+            zero_bytes(copy, val_len);
+            free(copy);
+        }
         CFRelease(query);
         *raw_status = errSecAllocate;
         return ARAHKAN_KC_UNAVAILABLE;
@@ -201,6 +216,10 @@ static int32_t kc_put_impl(
     }
     CFRelease(data);
     CFRelease(query);
+    if (copy) {
+        zero_bytes(copy, val_len);
+        free(copy);
+    }
     *raw_status = st;
     return map_os_status(st);
 }
@@ -216,7 +235,7 @@ int32_t arahkan_macos_keychain_put(
     }
     OSStatus st = errSecSuccess;
     int32_t rc = kc_put_impl(ref_ptr, ref_len, val_ptr, val_len, 1, &st);
-    if (st == errSecMissingEntitlement) {
+    if (should_fallback_dp_status(st)) {
         rc = kc_put_impl(ref_ptr, ref_len, val_ptr, val_len, 0, &st);
     }
     return rc;
@@ -245,7 +264,7 @@ int32_t arahkan_macos_keychain_delete(const uint8_t *ref_ptr, size_t ref_len) {
     }
     OSStatus st = errSecSuccess;
     int32_t rc = kc_delete_impl(ref_ptr, ref_len, 1, &st);
-    if (st == errSecMissingEntitlement) {
+    if (should_fallback_dp_status(st)) {
         rc = kc_delete_impl(ref_ptr, ref_len, 0, &st);
     }
     return rc;

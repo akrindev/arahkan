@@ -348,8 +348,9 @@ jobs:
           security create-keychain -p "$kc_pass" "$kc_path"
           security set-keychain-settings -lut 21600 "$kc_path"
           security unlock-keychain -p "$kc_pass" "$kc_path"
-          security list-keychains -d user -s "$kc_path" "${prev_list[@]}"
+          security list-keychains -d user -s "$kc_path"
           security default-keychain -d user -s "$kc_path"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_pass" "$kc_path" >/dev/null 2>&1 || true
           blood check
           blood lint
           blood test --engine vm --skip-tag native

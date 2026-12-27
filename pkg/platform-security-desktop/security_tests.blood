@@ -69,6 +69,20 @@ test "AeadFileVault round-trips, overwrites, deletes, handles >4KiB, and rejects
                 assert false
             }
         }
+
+        // Oversized vault update fails cleanly without overwriting existing entries.
+        let bounded_path = std.path.join(tmp.path(), "bounded.vault")
+        aead_vault_put(bounded_path, key1, "keep", arahkan.domain.SecretBytes.from_str("sk-keep"))?
+        let huge = make_large_secret(4 * 1024 * 1024)
+        match (try aead_vault_put(bounded_path, key1, "huge", arahkan.domain.SecretBytes.from_bytes(move huge))) {
+            .Err(.Unavailable) => ()
+            _ => assert false
+        }
+        {
+            let kept = aead_vault_get(bounded_path, key1, "keep")?
+            defer arahkan.domain.SecretBytes.zeroize(move kept)
+            assert kept.to_str()? == "sk-keep"
+        }
     }
 }
 
@@ -103,7 +117,7 @@ test "AeadFileVault enforces POSIX 0o600 permissions and rejects 0o644 fail-clos
 
 @tag("native")
 test "SecretStore.Platform resolves env:, *_FILE, file: fail-closed and zeroizes SecretBytes" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, arahkan.tls_ffi.TlsFfi, MacosKeychainFfi, WinDpapiFfi, PosixDl } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, arahkan.tls_ffi.TlsFfi, MacosKeychainFfi, WinDpapiFfi, LinuxLibSecretFfi } {
         let tmp = std.r#test.TempDir.with_prefix("arahkan-sec-env-")?
         defer { tmp.close() ?? () }
         let env_file_path = std.path.join(tmp.path(), "env_secret.txt")
@@ -162,13 +176,31 @@ secret_ref = "env:ARAHKAN_FILE_ENV"
                 .Err(.Unavailable) => ()
                 _ => assert false
             }
+            for bad_ref in ["env:", "env:   ", "file:", "file:   "] {
+                match (try arahkan.gateway.SecretStore.get(bad_ref)) {
+                    .Err(.InvalidRef) => ()
+                    .Err(_) => assert false
+                    .Ok(s) => {
+                        arahkan.domain.SecretBytes.zeroize(move s)
+                        assert false
+                    }
+                }
+                match (try arahkan.gateway.SecretStore.put(bad_ref, arahkan.domain.SecretBytes.from_str("x"))) {
+                    .Err(.InvalidRef) => ()
+                    _ => assert false
+                }
+                match (try arahkan.gateway.SecretStore.delete(bad_ref)) {
+                    .Err(.InvalidRef) => ()
+                    _ => assert false
+                }
+            }
         }
     }
 }
 
 @target(os: "linux") @tag("native")
 test "Linux SecretStore.Platform probes libsecret via dlopen and falls back headless to AEAD vault or Unavailable" {
-    provide { std.sys.Env.Snapshot, std.sys.SystemFs, arahkan.tls_ffi.TlsFfi, MacosKeychainFfi, WinDpapiFfi, PosixDl } {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, arahkan.tls_ffi.TlsFfi, MacosKeychainFfi, WinDpapiFfi, LinuxLibSecretFfi } {
         let _ = probe_libsecret_available()
 
         // Without DBus or vault -> fail closed Unavailable.
@@ -229,12 +261,23 @@ test "Windows DPAPI stores and restores 4096-byte secret across CredWriteW ceili
 @target(os: "macos") @tag("native")
 test "macOS Keychain put/get/delete round-trips with entitlement fallback" {
     provide { MacosKeychainFfi } {
-        let ref_name = "arahkan-test-keychain-item"
+        let ref_name = "arahkan-test-kc-${std.perf.now_ns()}"
         let _ = try macos_keychain_delete(ref_name)
         macos_keychain_put(ref_name, arahkan.domain.SecretBytes.from_str("sk-macos-test"))?
         defer { let _ = try macos_keychain_delete(ref_name) }
-        let got = macos_keychain_get(ref_name)?
-        defer arahkan.domain.SecretBytes.zeroize(move got)
-        assert got.to_str()? == "sk-macos-test"
+        {
+            let got = macos_keychain_get(ref_name)?
+            defer arahkan.domain.SecretBytes.zeroize(move got)
+            assert got.to_str()? == "sk-macos-test"
+        }
+        macos_keychain_delete(ref_name)?
+        match (try macos_keychain_get(ref_name)) {
+            .Err(.NotFound) => ()
+            .Err(_) => assert false
+            .Ok(s) => {
+                arahkan.domain.SecretBytes.zeroize(move s)
+                assert false
+            }
+        }
     }
 }

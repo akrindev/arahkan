@@ -2,6 +2,35 @@ namespace arahkan.platform_security_desktop
 
 priv const MAX_FILE_SECRET_BYTES: u64 = 1024 * 1024
 
+pub enum SecretRefKind {
+    Env { var_name: str }
+    File { path: str }
+    Native
+}
+
+// Classifies reserved prefixes fail-closed so malformed "env:" or "file:" references
+// never fall through to native or vault backends.
+pub fn classify_secret_ref(secret_ref: str) -> SecretRefKind fails { arahkan.gateway.SecretError } {
+    if secret_ref.trim_view().is_empty() {
+        fail .InvalidRef
+    }
+    if secret_ref.starts_with("env:") {
+        let name = secret_ref[4..]
+        if name.trim_view().is_empty() {
+            fail .InvalidRef
+        }
+        return .Env { var_name: name.clone() }
+    }
+    if secret_ref.starts_with("file:") {
+        let path = secret_ref[5..]
+        if path.trim_view().is_empty() {
+            fail .InvalidRef
+        }
+        return .File { path: path.clone() }
+    }
+    .Native
+}
+
 pub fn env_ref_name(secret_ref: str) -> Option<str> {
     if !secret_ref.starts_with("env:") {
         return .None

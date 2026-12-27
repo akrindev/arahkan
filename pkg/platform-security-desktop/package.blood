@@ -7,10 +7,7 @@ Package {
         symbols: [
             "arahkan_macos_keychain_*"
             "arahkan_win_dpapi_*"
-            "dlopen"
-            "dlsym"
-            "dlclose"
-            "@indirect"
+            "arahkan_linux_libsecret_*"
         ]
         macos: Link {
             c_sources: ["c/macos_keychain.c"]
@@ -21,6 +18,7 @@ Package {
             libs: ["crypt32", "advapi32"]
         }
         linux: Link {
+            c_sources: ["c/linux_libsecret.c"]
             libs: ["dl"]
         }
     }

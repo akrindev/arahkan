@@ -93,7 +93,7 @@ pub fn main() -> u8 {
             arahkan.tls_ffi.TlsFfi,
             arahkan.platform_security_desktop.MacosKeychainFfi,
             arahkan.platform_security_desktop.WinDpapiFfi,
-            arahkan.platform_security_desktop.PosixDl,
+            arahkan.platform_security_desktop.LinuxLibSecretFfi,
             arahkan.platform_security_desktop.SecretStore.Platform(move secret_cfg),
             arahkan.tls_ffi.TlsTransport.Rustls(tls_cfg.clone()),
             arahkan.gateway.UpstreamTransport.Live(tls_cfg),
