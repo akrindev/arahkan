@@ -97,12 +97,13 @@ pub struct AuthPairRequest {
 }
 
 // Intentionally omits Show so pairing code cannot leak through formatting.
+// No ui_url is issued: the Dashboard (issue #32) does not exist yet, so a
+// pairing URL would point at a page nothing serves.
 @derive(Eq, std.Json)
 pub struct AuthPairResponse {
     pub code: str
     pub expires_at_ms: u64
     pub ttl_sec: u64
-    pub ui_url: str
 }
 
 // Intentionally omits Show so pairing code cannot leak through formatting.

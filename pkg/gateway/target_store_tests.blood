@@ -2,16 +2,16 @@ namespace arahkan.gateway
 
 @tag("native")
 test "GatewayTargetStore enforces per-target state isolation in memory" {
-    provide { GatewayTargetStore.Memory() } {
+    provide { std.sys.MemFs, GatewayTargetStore.Memory() } {
         let local = arahkan.domain.GatewayTarget {
             id: "local",
             name: "Local Gateway",
             kind: .Local,
             base_url: "http://127.0.0.1:8787",
             credential_secret_ref: "vault:local-token",
-            ledger_path: "/tmp/local.db",
-            widget_snapshot_path: "/tmp/local-snap.json",
-            config_path: "/tmp/local.toml",
+            ledger_path: "${test_state_root()}/local.db",
+            widget_snapshot_path: "${test_state_root()}/local-snap.json",
+            config_path: "${test_state_root()}/local.toml",
         }
         GatewayTargetStore.upsert(local)?
         assert GatewayTargetStore.active_id() == .Some("local")
@@ -22,7 +22,9 @@ test "GatewayTargetStore enforces per-target state isolation in memory" {
             kind: .Remote,
             base_url: "https://gw.example.com",
             credential_secret_ref: "vault:remote-token",
-            config_path: "/tmp/state/../local.db",
+            ledger_path: "${test_state_root()}/remote.db",
+            widget_snapshot_path: "${test_state_root()}/remote-snap.json",
+            config_path: "${test_state_root()}/state/../local.db",
         }
         assert (try GatewayTargetStore.upsert(shared_ledger)) is .Err(.StateIsolationViolation)
 
@@ -32,9 +34,9 @@ test "GatewayTargetStore enforces per-target state isolation in memory" {
             kind: .Remote,
             base_url: "https://gw.example.com",
             credential_secret_ref: "vault:remote-token",
-            ledger_path: "/tmp/remote.db",
-            widget_snapshot_path: "/tmp/remote-snap.json",
-            config_path: "/tmp/remote.toml",
+            ledger_path: "${test_state_root()}/remote.db",
+            widget_snapshot_path: "${test_state_root()}/remote-snap.json",
+            config_path: "${test_state_root()}/remote.toml",
         }
         GatewayTargetStore.upsert(isolated)?
         assert GatewayTargetStore.list().len() == 2
@@ -55,6 +57,9 @@ test "GatewayTargetStore File adapter persists isolated targets across reloads" 
                 kind: .Local,
                 base_url: "http://127.0.0.1:8787",
                 credential_secret_ref: "vault:t-local",
+                ledger_path: "${test_state_root()}/t-local.db",
+                widget_snapshot_path: "${test_state_root()}/t-local-snap.json",
+                config_path: "${test_state_root()}/t-local.toml",
             })?
         }
         provide { GatewayTargetStore.File("targets/store.json") } {
@@ -73,6 +78,10 @@ test "GatewayTargetStore leaves active state untouched when persistence fails" {
                 id: "local",
                 name: "Local",
                 base_url: "http://127.0.0.1:8787",
+                credential_secret_ref: "vault:t-local",
+                ledger_path: "${test_state_root()}/t-local.db",
+                widget_snapshot_path: "${test_state_root()}/t-local-snap.json",
+                config_path: "${test_state_root()}/t-local.toml",
             }
             assert (try GatewayTargetStore.upsert(target)) is .Err(.IoFailed)
             assert GatewayTargetStore.active_id().is_none()
@@ -88,5 +97,88 @@ test "ControlCrypto.Memory produces unique tokens" {
         let b = ControlCrypto.random_token()?
         assert !a.is_empty()
         assert a != b
+    }
+}
+
+priv fn test_state_root() -> str {
+    if std.os.target() is .Windows { "C:/tmp" } else { "/tmp" }
+}
+
+priv fn isolated_target(id: str) -> arahkan.domain.GatewayTarget {
+    arahkan.domain.GatewayTarget {
+        id: id.clone(),
+        name: id.clone(),
+        kind: .Local,
+        base_url: "http://127.0.0.1:8787",
+        credential_secret_ref: "vault:$id-token",
+        ledger_path: "${test_state_root()}/$id.db",
+        widget_snapshot_path: "${test_state_root()}/$id-snap.json",
+        config_path: "${test_state_root()}/$id.toml",
+    }
+}
+
+@tag("native")
+test "GatewayTargetStore rejects relative empty and shared-default target state" {
+    provide { std.sys.MemFs, GatewayTargetStore.Memory() } {
+        GatewayTargetStore.upsert(isolated_target("local"))?
+        // Empty state paths would fall back to shared defaults in a
+        // production caller, and relative paths alias whatever the
+        // process working directory happens to be; both are refused.
+        let relative = isolated_target("remote")
+        relative.ledger_path = "remote.db"
+        assert (try GatewayTargetStore.upsert(relative)) is .Err(.InvalidTarget)
+        let empty_widget = isolated_target("remote")
+        empty_widget.widget_snapshot_path = "  "
+        assert (try GatewayTargetStore.upsert(empty_widget)) is .Err(.InvalidTarget)
+        let empty_config = isolated_target("remote")
+        empty_config.config_path = ""
+        assert (try GatewayTargetStore.upsert(empty_config)) is .Err(.InvalidTarget)
+        let empty_credential = isolated_target("remote")
+        empty_credential.credential_secret_ref = ""
+        assert (try GatewayTargetStore.upsert(empty_credential)) is .Err(.InvalidTarget)
+        // The same credential reference under a second target shares the
+        // secret even when every path differs.
+        let shared_credential = isolated_target("remote")
+        shared_credential.credential_secret_ref = "vault:local-token"
+        assert (try GatewayTargetStore.upsert(shared_credential)) is .Err(.StateIsolationViolation)
+        // Paths colliding inside one target corrupt each other just as
+        // surely as paths shared across targets.
+        let self_colliding = isolated_target("remote")
+        self_colliding.config_path = "${test_state_root()}/state/../remote.db"
+        assert (try GatewayTargetStore.upsert(self_colliding)) is .Err(.StateIsolationViolation)
+        // Case aliases collide on case-insensitive filesystems and stay
+        // distinct where the filesystem is case-sensitive.
+        let case_alias = isolated_target("remote")
+        case_alias.ledger_path = "${test_state_root()}/LOCAL.db"
+        if std.os.target() is .Windows || std.os.target() is .MacOs {
+            assert (try GatewayTargetStore.upsert(case_alias)) is .Err(.StateIsolationViolation)
+        } else {
+            GatewayTargetStore.upsert(case_alias)?
+            GatewayTargetStore.remove("remote")?
+        }
+        assert GatewayTargetStore.list().len() == 1
+    }
+}
+
+@tag("native")
+test "GatewayTargetStore File adapter writes atomically owner-only without temp leftovers" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("arahkan-target-store")?
+        defer { tmp.close() ?? () }
+        let store_path = std.path.join(tmp.path(), "targets.json")
+        provide { GatewayTargetStore.File(store_path) } {
+            GatewayTargetStore.upsert(isolated_target("local"))?
+            GatewayTargetStore.upsert(isolated_target("remote"))?
+            GatewayTargetStore.set_active("remote")?
+        }
+        if !(std.os.target() is .Windows) {
+            assert (std.sys.Fs.lstat(store_path)?.mode & 0o777u16) == 0o600u16
+        }
+        let names = std.sys.Fs.list(tmp.path())?.map { entry => entry.name.clone() }
+        assert names == ["targets.json"]
+        provide { GatewayTargetStore.File(store_path) } {
+            assert GatewayTargetStore.list().len() == 2
+            assert GatewayTargetStore.active_id() == .Some("remote")
+        }
     }
 }

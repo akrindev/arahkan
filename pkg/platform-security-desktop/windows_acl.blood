@@ -31,9 +31,13 @@ pub layer RuntimeFileAcl.Platform: arahkan.gateway.RuntimeFileAcl needs { WinAcl
         }
     }
 
-    fn remove_posix(path: str, owner_token: str) {
-        if !(std.os.target() is .Windows) {
-            remove_posix_runtime(path, owner_token) ?? ()
+    fn remove_posix(path: str, owner_token: str) fails { arahkan.gateway.RuntimeFileError } {
+        if std.os.target() is .Windows { fail .InsecurePermissions }
+        try {
+            remove_posix_runtime(path, owner_token)?
+        } catch {
+            std.os.Errno { .. } | std.sys.IoError { .. } => fail .IoFailed
+            _ => ?
         }
     }
 }

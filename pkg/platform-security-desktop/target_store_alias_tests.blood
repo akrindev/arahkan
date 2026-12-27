@@ -1,0 +1,66 @@
+namespace arahkan.platform_security_desktop
+
+// Host-filesystem alias proof lives in this package because creating
+// symlinks and hardlinks needs the Libc capability the gateway
+// package does not declare.
+@target(os: "linux", os: "macos")
+@tag("native")
+test "GatewayTargetStore rejects symlink hardlink and directory aliases" {
+    provide { std.sys.Host, std.os.Libc, arahkan.gateway.GatewayTargetStore.Memory() } {
+        let dir = std.r#test.TempDir.with_prefix("arahkan-target-alias-")?
+        defer { dir.close() ?? () }
+        let root = dir.path()
+        let real_ledger = std.path.join(root, "real.db")
+        std.sys.Fs.write(real_ledger, std.bytes.of_str("ledger"))?
+        let local = arahkan.domain.GatewayTarget {
+            id: "local",
+            name: "Local",
+            kind: .Local,
+            base_url: "http://127.0.0.1:8787",
+            credential_secret_ref: "vault:local-token",
+            ledger_path: real_ledger.clone(),
+            widget_snapshot_path: std.path.join(root, "local-snap.json"),
+            config_path: std.path.join(root, "local.toml"),
+        }
+        arahkan.gateway.GatewayTargetStore.upsert(local)?
+        let remote = arahkan.domain.GatewayTarget {
+            id: "remote",
+            name: "Remote",
+            kind: .Remote,
+            base_url: "https://gw.example.com",
+            credential_secret_ref: "vault:remote-token",
+            ledger_path: std.path.join(root, "remote.db"),
+            widget_snapshot_path: std.path.join(root, "remote-snap.json"),
+            config_path: std.path.join(root, "remote.toml"),
+        }
+        // Symlink straight at the other target's ledger file.
+        let file_link = std.path.join(root, "link.db")
+        std.os.symlink(real_ledger, file_link)?
+        let via_link = remote.clone()
+        via_link.ledger_path = file_link.clone()
+        assert (try arahkan.gateway.GatewayTargetStore.upsert(via_link)) is .Err(.StateIsolationViolation)
+        // Hardlink: a second name for the same inode.
+        let hard_link = std.path.join(root, "hard.db")
+        std.os.link(real_ledger, hard_link)?
+        let via_hard = remote.clone()
+        via_hard.ledger_path = hard_link.clone()
+        assert (try arahkan.gateway.GatewayTargetStore.upsert(via_hard)) is .Err(.StateIsolationViolation)
+        // Symlinked directory: the file itself does not exist yet, but
+        // the directory alias resolves onto the other target's snapshot.
+        let dir_link = std.path.join(root, "dir-link")
+        std.os.symlink(root, dir_link)?
+        let via_dir = remote.clone()
+        via_dir.widget_snapshot_path = std.path.join(dir_link, "local-snap.json")
+        assert (try arahkan.gateway.GatewayTargetStore.upsert(via_dir)) is .Err(.StateIsolationViolation)
+        // Dangling symlink whose target is the other target's config.
+        let dangling = std.path.join(root, "dangling.toml")
+        std.os.symlink(std.path.join(root, "local.toml"), dangling)?
+        let via_dangling = remote.clone()
+        via_dangling.config_path = dangling.clone()
+        assert (try arahkan.gateway.GatewayTargetStore.upsert(via_dangling)) is .Err(.StateIsolationViolation)
+        // A genuinely isolated target still succeeds.
+        arahkan.gateway.GatewayTargetStore.upsert(remote)?
+        assert arahkan.gateway.GatewayTargetStore.list().len() == 2
+    }
+}
+

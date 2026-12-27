@@ -15,31 +15,38 @@ priv fn publish_control_discovery(bound_port: u16, path: str, token: str) needs 
     arahkan.gateway.write_runtime_discovery(path, discovery)?
 }
 
+/// The Dashboard (issue #32) does not exist yet, so `arahkan ui` must not
+/// print or open a URL that nothing serves. The command refuses explicitly
+/// until the Dashboard lands; pairing through the CLI and the Control
+/// Plane API keeps working in the meantime.
+priv fn ui_unavailable_message() -> str {
+    "arahkan-daemon: the Dashboard is not available yet (issue #32), so there is no page to open; pairing still works through the CLI (arahkan pair) and the Control Plane API"
+}
+
 priv fn run_pair_command(
     args: Vec<str>, config: arahkan.domain.GatewayConfig,
-) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, arahkan.gateway.UpstreamTransport, arahkan.gateway.RuntimeFileAcl } {
-    let ui = args[0] == "ui"
-    let ttl: u64 = if ui { 120 } else { arahkan.domain.DEFAULT_PAIR_TTL_SEC }
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, arahkan.gateway.UpstreamTransport, arahkan.gateway.RuntimeFileAcl } {
+    if args[0] == "ui" {
+        std.sys.Stdio.eprintln(ui_unavailable_message())
+        return 1u8
+    }
+    let ttl: u64 = arahkan.domain.DEFAULT_PAIR_TTL_SEC
     let path = config.runtime_path.clone()
-    let open_browser = ui
     let idx: u64 = 1
     while idx < args.len() {
         let arg = args[idx]
         if arg == "--runtime-path" && idx + 1 < args.len() {
             path = .Some(args[idx + 1].clone())
             idx += 2
-        } else if !ui && arg == "--ttl" && idx + 1 < args.len() {
+        } else if arg == "--ttl" && idx + 1 < args.len() {
             let .Some(parsed) = arahkan.domain.parse_ttl_duration_sec(args[idx + 1]) else {
                 std.sys.Stdio.eprintln("arahkan-daemon: --ttl must be between 1s and 1h")
                 return 1u8
             }
             ttl = parsed
             idx += 2
-        } else if ui && arg == "--no-open" {
-            open_browser = false
-            idx += 1
         } else {
-            std.sys.Stdio.eprintln("arahkan-daemon: expected pair [--ttl 5m] or ui [--no-open], optionally with --runtime-path PATH")
+            std.sys.Stdio.eprintln("arahkan-daemon: expected pair [--ttl 5m], optionally with --runtime-path PATH")
             return 1u8
         }
     }
@@ -58,32 +65,13 @@ priv fn run_pair_command(
         std.sys.Stdio.eprintln("arahkan-daemon: Gateway did not issue a pairing code")
         return 1u8
     }
-    let line = if ui { pair.ui_url.clone() } else { std.json.encode(pair) }
+    let line = std.json.encode(pair)
     defer {
         arahkan.gateway.zeroize_oauth_text(move line)
         arahkan.gateway.zeroize_oauth_text(move pair.code)
-        arahkan.gateway.zeroize_oauth_text(move pair.ui_url)
     }
     if (try std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))).is_err() {
         return 1u8
     }
-    if open_browser {
-        let cmd = pairing_browser_command(std.os.target(), pair.ui_url)
-        let opened: Option<std.sys.Output> = try std.sys.Process.run(cmd)
-        if opened.is_none() {
-            std.sys.Stdio.eprintln("arahkan-daemon: could not open the browser")
-            return 1u8
-        }
-    }
     0u8
-}
-
-priv fn pairing_browser_command(os: std.os.Os, url: str) -> std.sys.Command {
-    let fragment = (try url.find("#")).ok() ?? url.len()
-    let base = url[0..fragment]
-    match os {
-        .MacOs => std.sys.argv_command(["open", base.clone()])
-        .Windows => std.sys.argv_command(["rundll32.exe", "url.dll,FileProtocolHandler", base.clone()])
-        _ => std.sys.argv_command(["xdg-open", base.clone()])
-    }
 }

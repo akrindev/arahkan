@@ -9,6 +9,16 @@ pub enum TargetStoreError {
     IoFailed
 }
 
+/// Persistence seam for Gateway Target selection. No production caller
+/// wires this store yet: target switching in the daemon and Dashboard
+/// waits for the follow-up issue that adds the endpoint and selection
+/// flow, and the PR must not claim otherwise. The seam is hardened so
+/// that wiring cannot silently share state between targets: every
+/// target declares a non-empty credential reference and non-empty
+/// absolute ledger, widget snapshot, and config paths, and no two
+/// targets (or two paths inside one target) may alias the same file
+/// through normalization, case folding on case-insensitive
+/// filesystems, symlinks, hardlinks, or symlinked directories.
 pub shareable service GatewayTargetStore {
     fn list() -> Vec<arahkan.domain.GatewayTarget>
     fn get(id: str) -> Option<arahkan.domain.GatewayTarget>
@@ -32,23 +42,114 @@ priv fn same_nonempty(a: str, b: str) -> bool {
 }
 
 priv fn target_paths(target: arahkan.domain.GatewayTarget) -> Vec<str> {
-    let paths: Vec<str> = []
-    let configured = [target.ledger_path.clone(), target.widget_snapshot_path.clone(), target.config_path.clone()]
-    for raw in move configured {
+    [target.ledger_path.clone(), target.widget_snapshot_path.clone(), target.config_path.clone()]
+}
+
+/// A target state path must name one file unambiguously: empty would
+/// fall back to a default shared with other targets, and relative (or
+/// Windows drive-relative/rooted) paths alias whatever the process
+/// working directory or current drive happens to be.
+priv fn is_absolute_target_path(path: str) -> bool {
+    if std.os.target() is .Windows {
+        if path.starts_with("\\\\") || path.starts_with("//") {
+            return true
+        }
+        return path.len() >= 3 && path.byte(1) == ':' && (path.byte(2) == '/' || path.byte(2) == '\\')
+    }
+    path.starts_with("/")
+}
+
+priv fn validate_target_state(candidate: arahkan.domain.GatewayTarget) fails { TargetStoreError } {
+    if candidate.credential_secret_ref.trim_view().is_empty() {
+        fail .InvalidTarget
+    }
+    for raw in target_paths(candidate) {
         let trimmed = raw.trim()
-        if !trimmed.is_empty() {
-            let normalized = std.path.normalize_in(std.path.host_flavor(), trimmed)
-            paths.push(move normalized)
+        if trimmed.is_empty() || !is_absolute_target_path(trimmed) {
+            fail .InvalidTarget
         }
     }
-    paths
+}
+
+priv fn fold_path_case(path: str) -> str {
+    let slashed = if std.os.target() is .Windows { path.replace("\\", "/") } else { path.clone() }
+    if std.os.target() is .Windows || std.os.target() is .MacOs {
+        std.text.ascii_lower_str(slashed)
+    } else {
+        slashed
+    }
+}
+
+/// Alias keys for one state path: the normalized lexical path plus,
+/// when the filesystem can prove identity, the file identity of the
+/// path itself (hardlinks and file symlinks) or of its nearest
+/// existing ancestor with the remaining suffix (symlinked directories
+/// and not-yet-created files). Dangling symlinks resolve through
+/// their link target. Two paths alias when any key matches.
+priv fn target_path_keys(raw: str) -> Vec<str> needs { std.sys.Fs } {
+    let normalized = std.path.normalize_in(std.path.host_flavor(), raw.trim())
+    let keys: Vec<str> = ["path:${fold_path_case(normalized)}"]
+    let current = normalized.clone()
+    let suffix = ""
+    for _ in 0..16 {
+        // Fs.stat answers the lstat shape, so a symlink component is
+        // resolved through its link target before identity is read;
+        // that covers file links, dangling links, and directory links
+        // reached while walking to the nearest existing ancestor.
+        let lstat = try std.sys.Fs.lstat(current)
+        if lstat is .Ok(st) {
+            if st.kind is .Symlink {
+                let link = try std.sys.Fs.read_link(current)
+                if link is .Ok(target) {
+                    let resolved = if is_absolute_target_path(target) {
+                        target.clone()
+                    } else {
+                        std.path.join(std.path.parent(current) ?? "", target)
+                    }
+                    current = std.path.normalize_in(std.path.host_flavor(), resolved)
+                    continue
+                }
+                return keys
+            }
+            if std.sys.Stat.file_id(st) is .Some(id) {
+                keys.push("id:${id.dev}:${id.low}:${id.high}${fold_path_case(suffix)}")
+            }
+            return keys
+        }
+        let parent = std.path.parent(current) ?? ""
+        if parent.is_empty() || parent == current {
+            return keys
+        }
+        let leaf = std.path.file_name(current) catch { std.NotFound {} => return keys }
+        suffix = "/$leaf$suffix"
+        current = parent.clone()
+    }
+    keys
+}
+
+priv fn paths_alias(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let b_keys = target_path_keys(b)
+    for key in target_path_keys(a) {
+        if b_keys.contains(key) {
+            return true
+        }
+    }
+    false
 }
 
 pub fn check_target_isolation(
     existing: [arahkan.domain.GatewayTarget],
     candidate: arahkan.domain.GatewayTarget,
-) fails { TargetStoreError } {
+) needs { std.sys.Fs } fails { TargetStoreError } {
+    validate_target_state(candidate)?
     let candidate_paths = target_paths(candidate)
+    for i in 0..candidate_paths.len() {
+        for j in i + 1..candidate_paths.len() {
+            if paths_alias(candidate_paths[i], candidate_paths[j]) {
+                fail .StateIsolationViolation
+            }
+        }
+    }
     for other in existing {
         if other.id == candidate.id {
             continue
@@ -57,8 +158,8 @@ pub fn check_target_isolation(
             fail .StateIsolationViolation
         }
         for path in target_paths(other) {
-            for existing_path in candidate_paths {
-                if existing_path == path || (std.os.target() is .Windows && existing_path.eq_ignore_ascii_case(path)) {
+            for candidate_path in candidate_paths {
+                if paths_alias(candidate_path, path) {
                     fail .StateIsolationViolation
                 }
             }
@@ -78,7 +179,7 @@ priv fn find_target_index(targets: [arahkan.domain.GatewayTarget], id: str) -> O
 priv fn validate_and_upsert(
     mut state: TargetStoreFileV1,
     target: arahkan.domain.GatewayTarget,
-) fails { TargetStoreError } {
+) needs { std.sys.Fs } fails { TargetStoreError } {
     let _ = try {
         arahkan.domain.GatewayTarget.validate(target)?
     } catch {
@@ -119,7 +220,7 @@ priv fn release_target_store(move store: std.sync.Shared<std.sync.Mutex<TargetSt
     std.sync.Shared.release_mutex<TargetStoreFileV1>(move store)
 }
 
-pub layer GatewayTargetStore.Memory(): GatewayTargetStore {
+pub layer GatewayTargetStore.Memory(): GatewayTargetStore needs { std.sys.Fs } {
     let store: std.sync.Shared<std.sync.Mutex<TargetStoreFileV1>> = std.sync.Shared.new_mutex(TargetStoreFileV1 {})
     defer release_target_store(move store)
 
@@ -208,11 +309,14 @@ priv fn save_target_store_file(path: str, state: TargetStoreFileV1) needs { std.
             std.sys.IoError { .. } => fail .IoFailed
         }
     }
-    let encoded = std.bytes.of_str(std.json.encode(state))
+    let encoded = std.json.encode(state)
     if encoded.len() > 1024 * 1024 {
         fail .IoFailed
     }
-    std.sys.Fs.write(path, encoded) catch {
+    // Atomic publish through an owner-only temp file in the same
+    // directory: a crash or failure never leaves a torn store, and
+    // the published file is 0600 on POSIX.
+    write_owner_only_atomic(path, encoded) catch {
         std.sys.IoError { .. } => fail .IoFailed
     }
 }

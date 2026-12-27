@@ -43,12 +43,19 @@ priv fn resolve_config_target(path: str) -> str needs { std.sys.Fs } fails { std
     fail std.sys.io(.Invalid, path)
 }
 
-/// Persists config TOML atomically: an exclusive owner-only temp file in the
-/// same directory is written, synced, closed, and renamed over the target,
-/// then the directory is synced. Any failure before the rename removes the
-/// temp file and leaves the previous config intact. The published file is
-/// owner-only (0600) on POSIX regardless of the previous file mode.
+/// Persists config TOML atomically; see write_owner_only_atomic.
 pub fn persist_config_toml(path: str, toml: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_owner_only_atomic(path, toml)?
+}
+
+/// Writes text atomically: an exclusive owner-only temp file in the
+/// same directory is written, synced, closed, and renamed over the
+/// target, then the directory is synced. Any failure before the
+/// rename removes the temp file and leaves the previous file intact.
+/// The published file is owner-only (0600) on POSIX regardless of the
+/// previous file mode. A symlinked target is followed to the file it
+/// names, never replaced itself.
+pub fn write_owner_only_atomic(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     if path.trim_view().is_empty() {
         fail std.sys.io(.Invalid, path)
     }
@@ -57,7 +64,7 @@ pub fn persist_config_toml(path: str, toml: str) needs { std.sys.Fs } fails { st
     let leaf = std.path.file_name(target) catch {
         std.NotFound {} => fail std.sys.io(.Invalid, target)
     }
-    let bytes = std.bytes.of_str(toml)
+    let bytes = std.bytes.of_str(text)
     for attempt in 0..16 {
         let (pid, nonce) = std.sys.Fs.temp_seed(leaf)
         let temp = join_config_parent(parent, ".${leaf}.tmp-$pid-$nonce-$attempt")
