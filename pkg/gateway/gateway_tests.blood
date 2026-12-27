@@ -459,8 +459,8 @@ test "invalid requests, duplicate model smuggling, unknown Routes, secret failur
         let unknown_route = dispatch_request(cfg, .Post, "/v1/chat/completions", std.bytes.of_str(r#"{"model":"missing-route","messages":[]}"#).view_of())
         assert unknown_route.response.status == 404
 
-        let cross_dialect = dispatch_request(cfg, .Post, "/v1/chat/completions", std.bytes.of_str(r#"{"model":"claude-route","messages":[]}"#).view_of())
-        assert cross_dialect.response.status == 501
+        let cross_dialect_embed = dispatch_request(cfg, .Post, "/v1/embeddings", std.bytes.of_str(r#"{"model":"claude-route","input":"hi"}"#).view_of())
+        assert cross_dialect_embed.response.status == 501
 
         let unknown_path = dispatch_request(cfg, .Get, "/does-not-exist", b"")
         assert unknown_path.response.status == 404
@@ -486,7 +486,7 @@ test "invalid requests, duplicate model smuggling, unknown Routes, secret failur
 @tag("native")
 test "GatewayApp wires stateful SecretStore.Memory and UpstreamTransport.Memory over http.call" {
     let cfg = test_gateway_config()?
-    provide { SecretStore.Memory(), UpstreamTransport.Memory(), GatewayApp(cfg) } {
+    provide { std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(), GatewayApp(cfg) } {
         SecretStore.put("openai:primary", arahkan.domain.SecretBytes.from_str("sk-mem-secret-999"))?
         UpstreamTransportCtrl.push_auth_response(
             .Bearer,
@@ -613,7 +613,7 @@ test "begin_request delivers SSE chunks incrementally before upstream completion
 @tag("native")
 test "GatewayExchange streams SSE responses via http.Outcome.Pull and serves buffered endpoints" {
     let config = test_gateway_config()?
-    provide { SecretStore.Memory(), UpstreamTransport.Memory(), GatewayExchange(config) } {
+    provide { std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(), GatewayExchange(config) } {
         SecretStore.put("openai:primary", arahkan.domain.SecretBytes.from_str("sk-live-secret"))?
         UpstreamTransportCtrl.push_auth_response(
             .Bearer,
@@ -646,5 +646,332 @@ test "GatewayExchange streams SSE responses via http.Outcome.Pull and serves buf
         assert sse_res.has_header("cache-control")
         assert sse_res.has_header("x-accel-buffering")
         assert sse_res.body_text()? == "data: {\"delta\":\"one\"}\n\ndata: [DONE]\n\n"
+    }
+}
+
+priv fn multi_dialect_gateway_config() -> arahkan.domain.GatewayConfig fails { arahkan.domain.ConfigError } {
+    arahkan.domain.parse_config(r#"
+[gateway]
+host = "127.0.0.1"
+port = 8787
+default_profile = "balanced"
+
+[[providers]]
+id = "openai"
+dialect = "openai_chat"
+base_url = "https://api.openai.com/v1"
+auth_kind = "bearer"
+
+[[providers]]
+id = "openai-resp"
+dialect = "openai_responses"
+base_url = "https://api.openai.com/v1"
+auth_kind = "bearer"
+
+[[providers]]
+id = "anthropic"
+dialect = "anthropic_messages"
+base_url = "https://api.anthropic.com"
+auth_kind = "x_api_key"
+
+[[providers]]
+id = "gemini"
+dialect = "gemini"
+base_url = "https://generativelanguage.googleapis.com"
+auth_kind = "none"
+
+[[accounts]]
+id = "oa-1"
+provider = "openai"
+secret_ref = "openai:primary"
+
+[[accounts]]
+id = "oa-2"
+provider = "openai"
+secret_ref = "openai:backup"
+
+[[accounts]]
+id = "oar-1"
+provider = "openai-resp"
+secret_ref = "openai:primary"
+
+[[accounts]]
+id = "ant-1"
+provider = "anthropic"
+secret_ref = "anthropic:main"
+
+[[accounts]]
+id = "gem-1"
+provider = "gemini"
+
+[[routes]]
+name = "chat-to-ant"
+strategy = "priority-fallback"
+[[routes.targets]]
+account = "ant-1"
+model = "claude-sonnet-4"
+priority = 1
+
+[[routes]]
+name = "chat-to-gem"
+strategy = "priority-fallback"
+[[routes.targets]]
+account = "gem-1"
+model = "gemini-2.5-pro"
+priority = 1
+
+[[routes]]
+name = "resp-same"
+strategy = "priority-fallback"
+[[routes.targets]]
+account = "oar-1"
+model = "gpt-5"
+priority = 1
+
+[[routes]]
+name = "ant-same"
+strategy = "priority-fallback"
+[[routes.targets]]
+account = "ant-1"
+model = "claude-sonnet-4"
+priority = 1
+
+[[routes]]
+name = "strict-route"
+strategy = "priority-fallback"
+strict_capabilities = true
+[[routes.targets]]
+account = "oa-1"
+model = "text-only"
+priority = 1
+[routes.targets.capabilities]
+streaming = true
+[[routes.targets]]
+account = "oa-2"
+model = "vision-ok"
+priority = 2
+[routes.targets.capabilities]
+vision_images = true
+streaming = true
+
+[[routes]]
+name = "failover-route"
+strategy = "priority-fallback"
+[[routes.targets]]
+account = "oa-1"
+model = "primary-m"
+priority = 1
+[[routes.targets]]
+account = "oa-2"
+model = "backup-m"
+priority = 2
+"#)?
+}
+
+@tag("native")
+test "cross-dialect buffered and SSE dispatch translates Chat -> Anthropic/Gemini with X-Arahkan-Warnings" {
+    let cfg = multi_dialect_gateway_config()?
+    provide { std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(), GatewayExchange(cfg) } {
+        SecretStore.put("anthropic:main", arahkan.domain.SecretBytes.from_str("sk-ant-1"))?
+
+        // Buffered OpenAI Chat -> Anthropic Messages with dropped `seed` warning
+        UpstreamTransportCtrl.push_auth_response(
+            .XApiKey,
+            "sk-ant-1",
+            UpstreamResponseHead {
+                status: 200,
+                content_type: "application/json",
+                headers: [],
+            },
+            [std.bytes.of_str(r#"{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4","content":[{"type":"text","text":"hello from claude"}],"stop_reason":"end_turn","usage":{"input_tokens":15,"output_tokens":6,"cache_read_input_tokens":4}}"#)],
+        )
+        let req1 = http.TestReq.post("/v1/chat/completions")
+            .body_json(r#"{"model":"chat-to-ant","seed":99,"messages":[{"role":"user","content":"hi"}]}"#)
+        let res1 = http.call_exchange(req1)
+        assert res1.status == 200
+        assert res1.has_header("x-arahkan-warnings")
+        let b1 = res1.body_text()?
+        assert b1.contains("hello from claude")
+        assert b1.contains("\"cached_tokens\":4")
+
+        // Streaming OpenAI Chat -> Gemini SSE
+        UpstreamTransportCtrl.push_response(
+            UpstreamResponseHead {
+                status: 200,
+                content_type: "text/event-stream",
+                headers: [],
+            },
+            [
+                std.bytes.of_str("data: {\"responseId\":\"gr1\",\"modelVersion\":\"gemini-2.5-pro\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"gem \"}]}}]}\n\n"),
+                std.bytes.of_str("data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":9,\"candidatesTokenCount\":3,\"totalTokenCount\":12,\"cachedContentTokenCount\":1}}\n\n"),
+            ],
+        )
+        let req2 = http.TestReq.post("/v1/chat/completions")
+            .body_json(r#"{"model":"chat-to-gem","stream":true,"messages":[{"role":"user","content":"hi"}]}"#)
+        let res2 = http.call_exchange(req2)
+        assert res2.status == 200
+        let b2 = res2.body_text()?
+        assert b2.contains("\"content\":\"gem \"")
+        assert b2.contains("\"content\":\"ok\"")
+        assert b2.contains("[DONE]")
+
+        let recs = UpstreamTransportCtrl.recorded_requests()
+        assert recs.len() == 2
+        assert recs[0].url == "https://api.anthropic.com/v1/messages"
+        assert recs[1].url == "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+    }
+}
+
+@tag("native")
+test "same-dialect lossless pass-through works for /v1/responses and /v1/messages" {
+    let cfg = multi_dialect_gateway_config()?
+    provide { std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(), GatewayExchange(cfg) } {
+        SecretStore.put("openai:primary", arahkan.domain.SecretBytes.from_str("sk-oa-1"))?
+        SecretStore.put("anthropic:main", arahkan.domain.SecretBytes.from_str("sk-ant-1"))?
+
+        UpstreamTransportCtrl.push_auth_response(
+            .Bearer,
+            "sk-oa-1",
+            UpstreamResponseHead { status: 200, content_type: "application/json", headers: [] },
+            [std.bytes.of_str(r#"{"id":"resp_1","vendor_keep":true}"#)],
+        )
+        let r_res = http.call_exchange(
+            http.TestReq.post("/v1/responses")
+                .body_json(r#"{"model":"resp-same","ext_raw":1.50,"input":"hi"}"#),
+        )
+        assert r_res.status == 200
+        assert r_res.body_text()?.contains("\"vendor_keep\":true")
+
+        UpstreamTransportCtrl.push_auth_response(
+            .XApiKey,
+            "sk-ant-1",
+            UpstreamResponseHead { status: 200, content_type: "application/json", headers: [] },
+            [std.bytes.of_str(r#"{"id":"msg_keep","anthropic_extra":"raw"}"#)],
+        )
+        let a_res = http.call_exchange(
+            http.TestReq.post("/v1/messages")
+                .body_json(r#"{"model":"ant-same","max_tokens":64,"beta_flag":true,"messages":[{"role":"user","content":"hi"}]}"#),
+        )
+        assert a_res.status == 200
+        assert a_res.body_text()?.contains("\"anthropic_extra\":\"raw\"")
+
+        let recs = UpstreamTransportCtrl.recorded_requests()
+        assert recs.len() == 2
+        assert recs[0].url == "https://api.openai.com/v1/responses"
+        assert std.text.from_utf8_slice(recs[0].body.view_of())? == r#"{"model":"gpt-5","ext_raw":1.50,"input":"hi"}"#
+        assert recs[1].url == "https://api.anthropic.com/v1/messages"
+        assert std.text.from_utf8_slice(recs[1].body.view_of())? == r#"{"model":"claude-sonnet-4","max_tokens":64,"beta_flag":true,"messages":[{"role":"user","content":"hi"}]}"#
+    }
+}
+
+@tag("native")
+test "strict_capabilities skips incompatible primary target before dispatch" {
+    let cfg = multi_dialect_gateway_config()?
+    provide { std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(), GatewayExchange(cfg) } {
+        SecretStore.put("openai:backup", arahkan.domain.SecretBytes.from_str("sk-oa-2"))?
+        UpstreamTransportCtrl.push_auth_response(
+            .Bearer,
+            "sk-oa-2",
+            UpstreamResponseHead { status: 200, content_type: "application/json", headers: [] },
+            [std.bytes.of_str(r#"{"id":"ok-vision"}"#)],
+        )
+        let req = http.TestReq.post("/v1/chat/completions")
+            .body_json(r#"{"model":"strict-route","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.com/a.png"}}]}]}"#)
+        let res = http.call_exchange(req)
+        assert res.status == 200
+        let recs = UpstreamTransportCtrl.recorded_requests()
+        assert recs.len() == 1
+        assert std.text.from_utf8_slice(recs[0].body.view_of())?.contains("\"vision-ok\"")
+    }
+}
+
+@tag("native")
+test "pre-first-byte failover handles 429 Retry-After, 503, and ConnectTimeout and trips/recovers circuit via Test clock" {
+    let cfg = multi_dialect_gateway_config()?
+    let rt = RouterRuntime.from_config(cfg)
+    let rt_inspect = RouterRuntime.share(rt)
+    defer RouterRuntime.release(move rt_inspect)
+    provide { std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(), GatewayExchangeWithRuntime(cfg, move rt) } {
+        SecretStore.put("openai:primary", arahkan.domain.SecretBytes.from_str("sk-oa-1"))?
+        SecretStore.put("openai:backup", arahkan.domain.SecretBytes.from_str("sk-oa-2"))?
+
+        // First request: primary returns 429 with Retry-After: 5 -> fails over to backup, opens Account oa-1 for 5s.
+        UpstreamTransportCtrl.push_response(
+            UpstreamResponseHead {
+                status: 429,
+                content_type: "application/json",
+                headers: [arahkan.domain.HeaderPair { name: "Retry-After", value: "5" }],
+            },
+            [std.bytes.of_str(r#"{"error":"rate_limited"}"#)],
+        )
+        UpstreamTransportCtrl.push_auth_response(
+            .Bearer,
+            "sk-oa-2",
+            UpstreamResponseHead { status: 200, content_type: "application/json", headers: [] },
+            [std.bytes.of_str(r#"{"id":"backup-1"}"#)],
+        )
+        let r1 = http.call_exchange(
+            http.TestReq.post("/v1/chat/completions").body_json(r#"{"model":"failover-route","messages":[]}"#),
+        )
+        assert r1.status == 200
+        assert r1.body_text()?.contains("backup-1")
+        let t0 = std.sys.Clock.Test.reading() / 1_000_000
+        assert rt_inspect.circuit_snapshot(.Account, "oa-1", t0) == .Open
+
+        // Second request before cooldown expires skips oa-1 completely and hits oa-2 directly.
+        UpstreamTransportCtrl.push_auth_response(
+            .Bearer,
+            "sk-oa-2",
+            UpstreamResponseHead { status: 200, content_type: "application/json", headers: [] },
+            [std.bytes.of_str(r#"{"id":"backup-2"}"#)],
+        )
+        let r2 = http.call_exchange(
+            http.TestReq.post("/v1/chat/completions").body_json(r#"{"model":"failover-route","messages":[]}"#),
+        )
+        assert r2.status == 200
+        assert r2.body_text()?.contains("backup-2")
+        assert UpstreamTransportCtrl.recorded_requests().len() == 3
+
+        // Advance clock past 5s Retry-After -> HalfOpen probe admits oa-1, succeeds, closes circuit.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 6_000_000_000 })
+        let t1 = std.sys.Clock.Test.reading() / 1_000_000
+        assert rt_inspect.circuit_snapshot(.Account, "oa-1", t1) == .HalfOpen
+
+        UpstreamTransportCtrl.push_auth_response(
+            .Bearer,
+            "sk-oa-1",
+            UpstreamResponseHead { status: 200, content_type: "application/json", headers: [] },
+            [std.bytes.of_str(r#"{"id":"primary-recovered"}"#)],
+        )
+        let r3 = http.call_exchange(
+            http.TestReq.post("/v1/chat/completions").body_json(r#"{"model":"failover-route","messages":[]}"#),
+        )
+        assert r3.status == 200
+        assert r3.body_text()?.contains("primary-recovered")
+        assert rt_inspect.circuit_snapshot(.Account, "oa-1", t1) == .Closed
+    }
+}
+
+@tag("native")
+test "post-first-byte IdleTimeout emits single client-dialect terminal SSE error with zero failover" {
+    let cfg = multi_dialect_gateway_config()?
+    provide { std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(), GatewayExchange(cfg) } {
+        SecretStore.put("anthropic:main", arahkan.domain.SecretBytes.from_str("sk-ant-1"))?
+        UpstreamTransportCtrl.push_stream_error(
+            UpstreamResponseHead { status: 200, content_type: "text/event-stream", headers: [] },
+            [std.bytes.of_str("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"model\":\"claude-sonnet-4\",\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n")],
+            .IdleTimeout,
+        )
+        let res = http.call_exchange(
+            http.TestReq.post("/v1/messages")
+                .body_json(r#"{"model":"ant-same","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"hi"}]}"#),
+        )
+        assert res.status == 200
+        let body = res.body_text()?
+        assert body.contains("event: error")
+        assert body.contains("\"type\":\"api_error\"")
+        assert body.contains("IdleTimeout")
+        // Exactly one upstream request attempted (never failed over after first byte).
+        assert UpstreamTransportCtrl.recorded_requests().len() == 1
     }
 }

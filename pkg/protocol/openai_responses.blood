@@ -1,0 +1,779 @@
+namespace arahkan.protocol
+
+// Same-dialect metadata extractor for /v1/responses (shares full JSON & duplicate-key checks).
+pub fn parse_openai_responses_meta(body: [u8]) -> OpenAiRequestMeta fails { Error } {
+    parse_openai_request_meta(body)?
+}
+
+pub fn rewrite_openai_responses_model_with_meta(
+    body: [u8],
+    meta: OpenAiRequestMeta,
+    new_model: str,
+) -> Vec<u8> fails { Error } {
+    rewrite_openai_model_with_meta(body, meta, new_model)?
+}
+
+pub fn extract_openai_responses_usage(body: [u8]) -> arahkan.domain.TokenUsage {
+    let empty = arahkan.domain.TokenUsage {}
+    let cur = std.json.Cursor.new(body)
+    let .Some(usage_cur) = json_opt_field(cur, "usage") else {
+        return empty
+    }
+    if !cur_is_object(usage_cur) {
+        return empty
+    }
+    let in_opt = json_opt_u64(usage_cur, "input_tokens")
+    let out_opt = json_opt_u64(usage_cur, "output_tokens")
+    let total_opt = json_opt_u64(usage_cur, "total_tokens")
+    let cached_opt: Option<u64> = match json_opt_field(usage_cur, "input_tokens_details") {
+        .Some(det) => json_opt_u64(det, "cached_tokens")
+        .None => .None
+    }
+    if in_opt.is_none() && out_opt.is_none() && total_opt.is_none() && cached_opt.is_none() {
+        return empty
+    }
+    let prompt_tokens = in_opt ?? 0
+    let completion_tokens = out_opt ?? 0
+    let total_tokens = total_opt ?? sat_add_u64(prompt_tokens, completion_tokens)
+    arahkan.domain.TokenUsage {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens,
+        cached_tokens: cached_opt ?? 0,
+        observed: true,
+    }
+}
+
+priv fn parse_responses_input_item(
+    item: std.json.Cursor,
+    mut system: Option<str>,
+    mut messages: Vec<CanonicalMessage>,
+) {
+    if !cur_is_object(item) {
+        return
+    }
+    let itype = json_opt_str(item, "type") ?? ""
+    if itype == "function_call" {
+        let id = json_opt_str(item, "call_id") ?? json_opt_str(item, "id") ?? ""
+        let name = json_opt_str(item, "name") ?? ""
+        let args = json_opt_str(item, "arguments") ?? "{}"
+        messages.push(CanonicalMessage {
+            role: .Assistant,
+            parts: [.ToolCall { id, name, arguments_json: args }],
+        })
+        return
+    }
+    if itype == "function_call_output" {
+        let id = json_opt_str(item, "call_id") ?? ""
+        let content = json_opt_str(item, "output") ?? ""
+        messages.push(CanonicalMessage {
+            role: .Tool,
+            parts: [.ToolResult { tool_call_id: id, name: .None, content, is_error: false }],
+        })
+        return
+    }
+    if itype == "reasoning" {
+        if json_opt_field(item, "summary") is .Some(sum) {
+            if cur_is_array(sum) {
+                let sum_it = sum
+                let buf = std.bytes.Bytes.new()
+                loop {
+                    let elem = cur_next_elem(mut sum_it)
+                    let .Some(sc) = elem else { break }
+                    buf.push_str(json_opt_str(sc, "text") ?? "")
+                }
+                if buf.len() > 0 {
+                    messages.push(CanonicalMessage {
+                        role: .Assistant,
+                        parts: [.Reasoning { text: buf.to_str() ?? "", signature: .None }],
+                    })
+                }
+            }
+        }
+        return
+    }
+
+    let role_str = json_opt_str(item, "role") ?? "user"
+    if role_str == "system" || role_str == "developer" {
+        if json_opt_field(item, "content") is .Some(c) {
+            let ck = cur_kind(c)
+            if ck is .Str {
+                append_system_text(mut system, cur_as_str(c))
+            } else if ck is .Array {
+                let c_it = c
+                let buf = std.bytes.Bytes.new()
+                loop {
+                    let elem = cur_next_elem(mut c_it)
+                    let .Some(ec) = elem else { break }
+                    if json_opt_str(ec, "text") is .Some(t) {
+                        if buf.len() > 0 { buf.push_byte('\n') }
+                        buf.push_str(t)
+                    }
+                }
+                append_system_text(mut system, buf.to_str() ?? "")
+            }
+        }
+        return
+    }
+
+    let role: CanonicalRole = if role_str == "assistant" { .Assistant } else { .User }
+    let parts: Vec<CanonicalPart> = []
+    if json_opt_field(item, "content") is .Some(c) {
+        let ck = cur_kind(c)
+        if ck is .Str {
+            parts.push(.Text { text: cur_as_str(c) })
+        } else if ck is .Array {
+            let c_it = c
+            loop {
+                let elem = cur_next_elem(mut c_it)
+                let .Some(ec) = elem else { break }
+                let pt = json_opt_str(ec, "type") ?? ""
+                if pt == "input_text" || pt == "output_text" || pt == "text" {
+                    parts.push(.Text { text: json_opt_str(ec, "text") ?? "" })
+                } else if pt == "input_image" {
+                    let url = json_opt_str(ec, "image_url") ?? ""
+                    let detail = json_opt_str(ec, "detail")
+                    if parse_data_url(url) is .Some((media_type, data)) {
+                        parts.push(.ImageBase64 { media_type, data })
+                    } else if !url.is_empty() {
+                        parts.push(.ImageUrl { url, detail })
+                    }
+                }
+            }
+        }
+    }
+    if !parts.is_empty() {
+        messages.push(CanonicalMessage { role, parts })
+    }
+}
+
+pub fn parse_openai_responses_request(body: [u8]) -> CanonicalRequest fails { Error } {
+    let cur = std.json.Cursor.new(body)
+    let kind = try {
+        cur.kind()?
+    } catch {
+        err => fail bad_request("invalid_json", "malformed JSON request body: ${err.format_in(body)}")
+    }
+    if !(kind is .Object) {
+        fail bad_request("invalid_request", "request body must be a JSON object")
+    }
+    let model: Option<str> = .None
+    let system: Option<str> = .None
+    let messages: Vec<CanonicalMessage> = []
+    let tools: Vec<CanonicalToolDef> = []
+    let tool_choice: CanonicalToolChoice = .Auto
+    let response_format: CanonicalResponseFormat = .Text
+    let max_tokens: Option<u64> = .None
+    let temperature: Option<f64> = .None
+    let top_p: Option<f64> = .None
+    let stop_sequences: Vec<str> = []
+    let stream = false
+    let reasoning_effort: Option<ReasoningEffort> = .None
+
+    loop {
+        let field_opt = try {
+            cur.next_field()?
+        } catch {
+            err => fail bad_request("invalid_json", "malformed JSON request body: ${err.format_in(body)}")
+        }
+        let .Some(field) = field_opt else { break }
+        let key = field_key_str(field)
+        let val = field.value
+        if key == "model" {
+            let m = try { val.as_str()? } catch { _ => fail bad_request("missing_model", "model must be a string") }
+            if m.trim_view().is_empty() {
+                fail bad_request("missing_model", "model must be non-empty")
+            }
+            model = .Some(m)
+        } else if key == "instructions" {
+            if (try val.as_str()) is .Ok(ins) {
+                append_system_text(mut system, ins)
+            }
+        } else if key == "input" {
+            let ik = cur_kind(val)
+            if ik is .Str {
+                messages.push(CanonicalMessage {
+                    role: .User,
+                    parts: [.Text { text: cur_as_str(val) }],
+                })
+            } else if ik is .Array {
+                loop {
+                    let elem = cur_next_elem(mut val)
+                    let .Some(ec) = elem else { break }
+                    parse_responses_input_item(ec, mut system, mut messages)
+                }
+            }
+        } else if key == "tools" {
+            if cur_is_array(val) {
+                let val_it = val
+                loop {
+                    let elem = cur_next_elem(mut val_it)
+                    let .Some(tc) = elem else { break }
+                    let name = json_opt_str(tc, "name") ?? ""
+                    let description = json_opt_str(tc, "description") ?? ""
+                    let params = match json_opt_field(tc, "parameters") {
+                        .Some(pc) => json_raw_str(pc)
+                        .None => "{}"
+                    }
+                    if !name.is_empty() {
+                        tools.push(CanonicalToolDef { name, description, parameters_json: params })
+                    }
+                }
+            }
+        } else if key == "tool_choice" {
+            let tk = cur_kind(val)
+            if tk is .Str {
+                match cur_as_str(val) {
+                    "none" => { tool_choice = .None }
+                    "required" => { tool_choice = .Required }
+                    _ => { tool_choice = .Auto }
+                }
+            } else if tk is .Object {
+                if json_opt_str(val, "name") is .Some(name) {
+                    tool_choice = .Named { name }
+                }
+            }
+        } else if key == "text" {
+            if json_opt_field(val, "format") is .Some(fmt) {
+                let ftype = json_opt_str(fmt, "type") ?? "text"
+                if ftype == "json_object" {
+                    response_format = .JsonObject
+                } else if ftype == "json_schema" {
+                    let name = json_opt_str(fmt, "name") ?? "response"
+                    let schema_json = match json_opt_field(fmt, "schema") {
+                        .Some(sc) => json_raw_str(sc)
+                        .None => "{}"
+                    }
+                    let strict = json_opt_bool(fmt, "strict") ?? false
+                    response_format = .JsonSchema { name, schema_json, strict }
+                }
+            }
+        } else if key == "reasoning" {
+            if json_opt_str(val, "effort") is .Some(eff) {
+                reasoning_effort = parse_reasoning_effort_str(eff)
+            }
+        } else if key == "max_output_tokens" {
+            if (try val.as_u64()) is .Ok(v) {
+                max_tokens = .Some(v)
+            }
+        } else if key == "temperature" {
+            if (try val.as_f64()) is .Ok(v) {
+                temperature = .Some(v)
+            }
+        } else if key == "top_p" {
+            if (try val.as_f64()) is .Ok(v) {
+                top_p = .Some(v)
+            }
+        } else if key == "stop" {
+            stop_sequences = json_str_array(val)
+        } else if key == "stream" {
+            if (try val.kind()) is .Ok(.Bool) {
+                stream = cur_as_bool(val)
+            }
+        } else {
+            let vcur = val
+            try {
+                vcur.skip_value()?
+            } catch {
+                err => fail bad_request("invalid_json", "malformed JSON request body: ${err.format_in(body)}")
+            }
+        }
+    }
+
+    let .Some(found_model) = model else {
+        fail bad_request("missing_model", "request body must include a non-empty string 'model' field")
+    }
+    CanonicalRequest {
+        model: move found_model,
+        system,
+        messages,
+        tools,
+        tool_choice,
+        response_format,
+        max_tokens,
+        temperature,
+        top_p,
+        stop_sequences,
+        stream,
+        reasoning_effort,
+        warnings: [],
+    }
+}
+
+pub fn encode_openai_responses_request(
+    req: CanonicalRequest,
+    target_model: str,
+    source_dialect: arahkan.domain.Dialect,
+) -> TranslatedPayload {
+    let warnings = if source_dialect != .OpenAiResponses {
+        rewrite_warning_target(req.warnings, .OpenAiResponses)
+    } else {
+        []
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"model\":")
+    push_json_str(mut out, target_model)
+
+    if req.system is .Some(sys) {
+        out.push_str(",\"instructions\":")
+        push_json_str(mut out, sys)
+    }
+
+    out.push_str(",\"input\":[")
+    let wrote = false
+    for msg in req.messages {
+        let role_str = match msg.role {
+            .System => "system"
+            .User => "user"
+            .Assistant => "assistant"
+            .Tool => "user"
+        }
+        let content_parts: Vec<CanonicalPart> = []
+        for part in msg.parts {
+            match part {
+                .ToolCall { id, name, arguments_json } => {
+                    if wrote { out.push_byte(',') }
+                    wrote = true
+                    out.push_str("{\"type\":\"function_call\",\"call_id\":")
+                    push_json_str(mut out, id)
+                    out.push_str(",\"name\":")
+                    push_json_str(mut out, name)
+                    out.push_str(",\"arguments\":")
+                    push_json_str(mut out, arguments_json)
+                    out.push_byte('}')
+                }
+                .ToolResult { tool_call_id, content, .. } => {
+                    if wrote { out.push_byte(',') }
+                    wrote = true
+                    out.push_str("{\"type\":\"function_call_output\",\"call_id\":")
+                    push_json_str(mut out, tool_call_id)
+                    out.push_str(",\"output\":")
+                    push_json_str(mut out, content)
+                    out.push_byte('}')
+                }
+                .Reasoning { text, .. } => {
+                    if wrote { out.push_byte(',') }
+                    wrote = true
+                    out.push_str("{\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":")
+                    push_json_str(mut out, text)
+                    out.push_str("}]}")
+                }
+                _ => {
+                    content_parts.push(part.clone())
+                }
+            }
+        }
+        if !content_parts.is_empty() {
+            if wrote { out.push_byte(',') }
+            wrote = true
+            out.push_str("{\"role\":")
+            push_json_str(mut out, role_str)
+            out.push_str(",\"content\":[")
+            let text_type = if msg.role is .Assistant { "output_text" } else { "input_text" }
+            for i in 0..content_parts.len() {
+                if i > 0 { out.push_byte(',') }
+                match content_parts[i] {
+                    .Text { text } => {
+                        out.push_str("{\"type\":")
+                        push_json_str(mut out, text_type)
+                        out.push_str(",\"text\":")
+                        push_json_str(mut out, text)
+                        out.push_byte('}')
+                    }
+                    .ImageUrl { url, detail } => {
+                        out.push_str("{\"type\":\"input_image\",\"image_url\":")
+                        push_json_str(mut out, url)
+                        if detail is .Some(d) {
+                            out.push_str(",\"detail\":")
+                            push_json_str(mut out, d)
+                        }
+                        out.push_byte('}')
+                    }
+                    .ImageBase64 { media_type, data } => {
+                        out.push_str("{\"type\":\"input_image\",\"image_url\":")
+                        push_json_str(mut out, "data:${media_type};base64,${data}")
+                        out.push_byte('}')
+                    }
+                    _ => ()
+                }
+            }
+            out.push_str("]}")
+        }
+    }
+    out.push_byte(']')
+
+    if !req.tools.is_empty() {
+        out.push_str(",\"tools\":[")
+        for i in 0..req.tools.len() {
+            if i > 0 { out.push_byte(',') }
+            let tool = req.tools[i]
+            out.push_str("{\"type\":\"function\",\"name\":")
+            push_json_str(mut out, tool.name)
+            if !tool.description.is_empty() {
+                out.push_str(",\"description\":")
+                push_json_str(mut out, tool.description)
+            }
+            out.push_str(",\"parameters\":")
+            push_raw_json_or_obj(mut out, tool.parameters_json)
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+
+    match req.tool_choice {
+        .Auto => ()
+        .None => out.push_str(",\"tool_choice\":\"none\"")
+        .Required => out.push_str(",\"tool_choice\":\"required\"")
+        .Named { name } => {
+            out.push_str(",\"tool_choice\":{\"type\":\"function\",\"name\":")
+            push_json_str(mut out, name)
+            out.push_byte('}')
+        }
+    }
+
+    match req.response_format {
+        .Text => ()
+        .JsonObject => out.push_str(",\"text\":{\"format\":{\"type\":\"json_object\"}}")
+        .JsonSchema { name, schema_json, strict } => {
+            out.push_str(",\"text\":{\"format\":{\"type\":\"json_schema\",\"name\":")
+            push_json_str(mut out, name)
+            out.push_str(",\"strict\":")
+            out.push_str(if strict { "true" } else { "false" })
+            out.push_str(",\"schema\":")
+            push_raw_json_or_obj(mut out, schema_json)
+            out.push_str("}}")
+        }
+    }
+
+    if req.reasoning_effort is .Some(eff) {
+        out.push_str(",\"reasoning\":{\"effort\":")
+        push_json_str(mut out, reasoning_effort_str(eff))
+        out.push_byte('}')
+    }
+    if req.max_tokens is .Some(mt) {
+        out.push_str(",\"max_output_tokens\":")
+        out.push_u64(mt)
+    }
+    if req.temperature is .Some(t) {
+        out.push_str(",\"temperature\":")
+        out.push_str(std.json.encode(t))
+    }
+    if req.top_p is .Some(p) {
+        out.push_str(",\"top_p\":")
+        out.push_str(std.json.encode(p))
+    }
+    if !req.stop_sequences.is_empty() {
+        out.push_str(",\"stop\":[")
+        for i in 0..req.stop_sequences.len() {
+            if i > 0 { out.push_byte(',') }
+            push_json_str(mut out, req.stop_sequences[i])
+        }
+        out.push_byte(']')
+    }
+    if req.stream {
+        out.push_str(",\"stream\":true")
+    }
+    out.push_byte('}')
+    TranslatedPayload {
+        body: std.bytes.Bytes.into_vec(move out),
+        warnings,
+    }
+}
+
+pub fn parse_openai_responses_response(body: [u8], fallback_model: str) -> CanonicalResponse fails { Error } {
+    let cur = std.json.Cursor.new(body)
+    let kind = try {
+        cur.kind()?
+    } catch {
+        err => fail bad_request("invalid_json", "malformed OpenAI Responses JSON: ${err.format_in(body)}")
+    }
+    if !(kind is .Object) {
+        fail bad_request("invalid_response", "OpenAI Responses body must be a JSON object")
+    }
+    let id = json_opt_str(cur, "id") ?? "resp_arahkan"
+    let model = json_opt_str(cur, "model") ?? fallback_model.clone()
+    let status = json_opt_str(cur, "status") ?? "completed"
+    let parts: Vec<CanonicalPart> = []
+    let saw_tool = false
+
+    if json_opt_field(cur, "output") is .Some(output) {
+        if cur_is_array(output) {
+            let output_it = output
+            loop {
+                let elem = cur_next_elem(mut output_it)
+                let .Some(item) = elem else { break }
+                let itype = json_opt_str(item, "type") ?? ""
+                if itype == "message" {
+                    if json_opt_field(item, "content") is .Some(content) {
+                        if cur_is_array(content) {
+                            let content_it = content
+                            loop {
+                                let ce = cur_next_elem(mut content_it)
+                                let .Some(cc) = ce else { break }
+                                if json_opt_str(cc, "text") is .Some(txt) {
+                                    parts.push(.Text { text: txt })
+                                }
+                            }
+                        }
+                    }
+                } else if itype == "function_call" {
+                    saw_tool = true
+                    parts.push(.ToolCall {
+                        id: json_opt_str(item, "call_id") ?? json_opt_str(item, "id") ?? "",
+                        name: json_opt_str(item, "name") ?? "",
+                        arguments_json: json_opt_str(item, "arguments") ?? "{}",
+                    })
+                } else if itype == "reasoning" {
+                    if json_opt_field(item, "summary") is .Some(sum) {
+                        if cur_is_array(sum) {
+                            let sum_it = sum
+                            loop {
+                                let se = cur_next_elem(mut sum_it)
+                                let .Some(sc) = se else { break }
+                                if json_opt_str(sc, "text") is .Some(txt) {
+                                    parts.push(.Reasoning { text: txt, signature: .None })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let stop_reason: CanonicalStopReason = if saw_tool {
+        .ToolUse
+    } else if status == "incomplete" {
+        .MaxTokens
+    } else if status == "failed" {
+        .ContentFilter
+    } else {
+        .Stop
+    }
+
+    CanonicalResponse {
+        id,
+        model,
+        parts,
+        stop_reason,
+        usage: extract_openai_responses_usage(body),
+        warnings: [],
+    }
+}
+
+pub fn encode_openai_responses_response(resp: CanonicalResponse) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256)
+    let status = match resp.stop_reason {
+        .MaxTokens => "incomplete"
+        .ContentFilter => "failed"
+        _ => "completed"
+    }
+    let text_buf = std.bytes.Bytes.new()
+    let reasoning_buf = std.bytes.Bytes.new()
+    let tool_calls: Vec<(str, str, str)> = []
+    for part in resp.parts {
+        match part {
+            .Text { text } => text_buf.push_str(text)
+            .Reasoning { text, .. } => reasoning_buf.push_str(text)
+            .ToolCall { id, name, arguments_json } => tool_calls.push((id.clone(), name.clone(), arguments_json.clone()))
+            _ => ()
+        }
+    }
+
+    out.push_str("{\"id\":")
+    push_json_str(mut out, resp.id)
+    out.push_str(",\"object\":\"response\",\"status\":")
+    push_json_str(mut out, status)
+    out.push_str(",\"model\":")
+    push_json_str(mut out, resp.model)
+    out.push_str(",\"output\":[")
+    let wrote = false
+    if reasoning_buf.len() > 0 {
+        out.push_str("{\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":")
+        push_json_str(mut out, reasoning_buf.to_str() ?? "")
+        out.push_str("}]}")
+        wrote = true
+    }
+    if text_buf.len() > 0 || tool_calls.is_empty() {
+        if wrote { out.push_byte(',') }
+        wrote = true
+        out.push_str("{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":")
+        push_json_str(mut out, text_buf.to_str() ?? "")
+        out.push_str("}]}")
+    }
+    for tc in tool_calls {
+        let (tid, tname, targs) = tc
+        if wrote { out.push_byte(',') }
+        wrote = true
+        out.push_str("{\"type\":\"function_call\",\"call_id\":")
+        push_json_str(mut out, tid)
+        out.push_str(",\"name\":")
+        push_json_str(mut out, tname)
+        out.push_str(",\"arguments\":")
+        push_json_str(mut out, targs)
+        out.push_byte('}')
+    }
+    out.push_str("],\"usage\":{\"input_tokens\":")
+    out.push_u64(resp.usage.prompt_tokens)
+    out.push_str(",\"output_tokens\":")
+    out.push_u64(resp.usage.completion_tokens)
+    out.push_str(",\"total_tokens\":")
+    out.push_u64(resp.usage.total_tokens)
+    out.push_str(",\"input_tokens_details\":{\"cached_tokens\":")
+    out.push_u64(resp.usage.cached_tokens)
+    out.push_str("}}}")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn parse_openai_responses_sse_event(
+    event_name: str,
+    data: str,
+    fallback_model: str,
+) -> Vec<CanonicalStreamEvent> {
+    let events: Vec<CanonicalStreamEvent> = []
+    let trimmed = data.trim_view()
+    if trimmed.is_empty() || trimmed == "[DONE]" {
+        return events
+    }
+    let cur = std.json.Cursor.new(trimmed)
+    let etype = if !event_name.is_empty() {
+        event_name.clone()
+    } else {
+        json_opt_str(cur, "type") ?? ""
+    }
+    if etype == "response.created" {
+        if json_opt_field(cur, "response") is .Some(r) {
+            events.push(.Start {
+                id: json_opt_str(r, "id") ?? "resp_arahkan",
+                model: json_opt_str(r, "model") ?? fallback_model.clone(),
+            })
+        }
+    } else if etype == "response.output_text.delta" {
+        if json_opt_str(cur, "delta") is .Some(delta) {
+            events.push(.TextDelta { text: delta })
+        }
+    } else if etype == "response.reasoning_summary_text.delta" {
+        if json_opt_str(cur, "delta") is .Some(delta) {
+            events.push(.ReasoningDelta { text: delta })
+        }
+    } else if etype == "response.output_item.added" {
+        let idx = json_opt_u64(cur, "output_index") ?? 0
+        if json_opt_field(cur, "item") is .Some(item) {
+            if (json_opt_str(item, "type") ?? "") == "function_call" {
+                events.push(.ToolCallStart {
+                    index: idx,
+                    id: json_opt_str(item, "call_id") ?? json_opt_str(item, "id") ?? "",
+                    name: json_opt_str(item, "name") ?? "",
+                })
+            }
+        }
+    } else if etype == "response.function_call_arguments.delta" {
+        let idx = json_opt_u64(cur, "output_index") ?? 0
+        if json_opt_str(cur, "delta") is .Some(delta) {
+            events.push(.ToolCallDelta { index: idx, arguments_delta: delta })
+        }
+    } else if etype == "response.output_item.done" {
+        let idx = json_opt_u64(cur, "output_index") ?? 0
+        events.push(.ToolCallEnd { index: idx })
+    } else if etype == "response.completed" || etype == "response.incomplete" {
+        let stop_reason: CanonicalStopReason = if etype == "response.incomplete" {
+            .MaxTokens
+        } else {
+            .Stop
+        }
+        let usage = match json_opt_field(cur, "response") {
+            .Some(r) => extract_openai_responses_usage(json_raw_str(r))
+            .None => extract_openai_responses_usage(trimmed)
+        }
+        events.push(.Finish { stop_reason, usage })
+    } else if etype == "error" {
+        let msg = match json_opt_field(cur, "error") {
+            .Some(ec) => json_opt_str(ec, "message") ?? trimmed.to_owned()
+            .None => json_opt_str(cur, "message") ?? trimmed.to_owned()
+        }
+        events.push(.Error { code: "upstream_stream_error", message: msg })
+    }
+    events
+}
+
+pub fn encode_openai_responses_sse_event(
+    event: CanonicalStreamEvent,
+    id: str,
+    model: str,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    match event {
+        .Start { id: sid, model: smodel } => {
+            out.push_str("{\"type\":\"response.created\",\"response\":{\"id\":")
+            push_json_str(mut out, sid)
+            out.push_str(",\"object\":\"response\",\"status\":\"in_progress\",\"model\":")
+            push_json_str(mut out, smodel)
+            out.push_str(",\"output\":[]}}")
+            format_sse_frame("response.created", out.to_str() ?? "")
+        }
+        .TextDelta { text } => {
+            out.push_str("{\"type\":\"response.output_text.delta\",\"delta\":")
+            push_json_str(mut out, text)
+            out.push_byte('}')
+            format_sse_frame("response.output_text.delta", out.to_str() ?? "")
+        }
+        .ReasoningDelta { text } => {
+            out.push_str("{\"type\":\"response.reasoning_summary_text.delta\",\"delta\":")
+            push_json_str(mut out, text)
+            out.push_byte('}')
+            format_sse_frame("response.reasoning_summary_text.delta", out.to_str() ?? "")
+        }
+        .ToolCallStart { index, id: tid, name } => {
+            out.push_str("{\"type\":\"response.output_item.added\",\"output_index\":")
+            out.push_u64(index)
+            out.push_str(",\"item\":{\"type\":\"function_call\",\"call_id\":")
+            push_json_str(mut out, tid)
+            out.push_str(",\"name\":")
+            push_json_str(mut out, name)
+            out.push_str(",\"arguments\":\"\"}}")
+            format_sse_frame("response.output_item.added", out.to_str() ?? "")
+        }
+        .ToolCallDelta { index, arguments_delta } => {
+            out.push_str("{\"type\":\"response.function_call_arguments.delta\",\"output_index\":")
+            out.push_u64(index)
+            out.push_str(",\"delta\":")
+            push_json_str(mut out, arguments_delta)
+            out.push_byte('}')
+            format_sse_frame("response.function_call_arguments.delta", out.to_str() ?? "")
+        }
+        .ToolCallEnd { index } => {
+            out.push_str("{\"type\":\"response.output_item.done\",\"output_index\":")
+            out.push_u64(index)
+            out.push_byte('}')
+            format_sse_frame("response.output_item.done", out.to_str() ?? "")
+        }
+        .UsageDelta { .. } => ""
+        .Finish { stop_reason, usage } => {
+            let status = match stop_reason {
+                .MaxTokens => "incomplete"
+                .ContentFilter => "failed"
+                _ => "completed"
+            }
+            out.push_str("{\"type\":\"response.completed\",\"response\":{\"id\":")
+            push_json_str(mut out, id)
+            out.push_str(",\"object\":\"response\",\"status\":")
+            push_json_str(mut out, status)
+            out.push_str(",\"model\":")
+            push_json_str(mut out, model)
+            out.push_str(",\"usage\":{\"input_tokens\":")
+            out.push_u64(usage.prompt_tokens)
+            out.push_str(",\"output_tokens\":")
+            out.push_u64(usage.completion_tokens)
+            out.push_str(",\"total_tokens\":")
+            out.push_u64(usage.total_tokens)
+            out.push_str(",\"input_tokens_details\":{\"cached_tokens\":")
+            out.push_u64(usage.cached_tokens)
+            out.push_str("}}}}")
+            format_sse_frame("response.completed", out.to_str() ?? "")
+        }
+        .Error { code, message } => {
+            let payload = encode_openai_error("server_error", code, message)
+            format_sse_frame("error", payload)
+        }
+    }
+}

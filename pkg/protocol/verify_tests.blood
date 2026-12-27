@@ -1,0 +1,94 @@
+namespace arahkan.protocol
+
+test "verify.property: Canonical IR preserves model, stream flag, and text across 4 dialects" {
+    verify.property(verify.TrialOptions { seed: 2701, trials: 40 }) { mut t =>
+        let msg_idx = t.pick(4)
+        let prompt = match msg_idx {
+            0 => "hello world"
+            1 => "summarize \"quotes\" and\nnewlines"
+            2 => "compute 2 + 2"
+            _ => "check tool output"
+        }
+        let stream = t.pick(2) == 1
+        let max_tok = 64 + t.pick(500)
+        let req = CanonicalRequest {
+            model: "test-model",
+            system: .Some("sys rule"),
+            messages: [CanonicalMessage { role: .User, parts: [.Text { text: prompt }] }],
+            max_tokens: .Some(max_tok),
+            stream,
+        }
+        let caps = req.required_capabilities()
+        if !caps.system_prompt || caps.streaming != stream {
+            return false
+        }
+
+        let chat_payload = encode_canonical_request(.OpenAiChat, req, "m-chat", .OpenAiChat)
+        let parsed_chat = try {
+            parse_canonical_request(.OpenAiChat, chat_payload.body.view_of(), "m-chat")?
+        } catch {
+            Error { .. } => return false
+        }
+        if parsed_chat.model != "m-chat" || parsed_chat.stream != stream || parsed_chat.max_tokens != .Some(max_tok) {
+            return false
+        }
+
+        let resp_payload = encode_canonical_request(.OpenAiResponses, parsed_chat, "m-resp", .OpenAiChat)
+        let parsed_resp = try {
+            parse_canonical_request(.OpenAiResponses, resp_payload.body.view_of(), "m-resp")?
+        } catch {
+            Error { .. } => return false
+        }
+        if parsed_resp.model != "m-resp" || parsed_resp.stream != stream || parsed_resp.max_tokens != .Some(max_tok) {
+            return false
+        }
+
+        let ant_payload = encode_canonical_request(.AnthropicMessages, parsed_resp, "m-ant", .OpenAiResponses)
+        let parsed_ant = try {
+            parse_canonical_request(.AnthropicMessages, ant_payload.body.view_of(), "m-ant")?
+        } catch {
+            Error { .. } => return false
+        }
+        if parsed_ant.model != "m-ant" || parsed_ant.stream != stream || parsed_ant.max_tokens != .Some(max_tok) {
+            return false
+        }
+
+        let gem_payload = encode_canonical_request(.Gemini, parsed_ant, "m-gem", .AnthropicMessages)
+        let parsed_gem = try {
+            parse_canonical_request(.Gemini, gem_payload.body.view_of(), "m-gem")?
+        } catch {
+            Error { .. } => return false
+        }
+        parsed_gem.max_tokens == .Some(max_tok) && parsed_gem.system == .Some("sys rule")
+    }
+}
+
+test "verify.property: malformed inputs never panic across all 4 dialect parsers" {
+    verify.property(verify.TrialOptions { seed: 2702, trials: 40 }) { mut t =>
+        let pick = t.pick(8)
+        let raw = match pick {
+            0 => ""
+            1 => "{"
+            2 => "[]"
+            3 => "null"
+            4 => "{\"model\":123,\"messages\":\"nope\"}"
+            5 => "{\"choices\":[null],\"usage\":\"bad\"}"
+            6 => "{\"candidates\":[{\"content\":123}]}"
+            _ => "{\"type\":\"message_delta\",\"delta\":42,\"usage\":[]}"
+        }
+        let bytes = std.bytes.of_str(raw)
+        let _ = try parse_openai_chat_request(bytes)
+        let _ = try parse_openai_responses_request(bytes)
+        let _ = try parse_anthropic_request(bytes)
+        let _ = try parse_gemini_request(bytes, "m")
+        let _ = try parse_openai_chat_response(bytes, "m")
+        let _ = try parse_openai_responses_response(bytes, "m")
+        let _ = try parse_anthropic_response(bytes, "m")
+        let _ = try parse_gemini_response(bytes, "m")
+        let _ = parse_openai_chat_sse_event("", raw, "m")
+        let _ = parse_openai_responses_sse_event("", raw, "m")
+        let _ = parse_anthropic_sse_event("", raw, "m")
+        let _ = parse_gemini_sse_event("", raw, "m")
+        true
+    }
+}

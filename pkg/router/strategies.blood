@@ -1,0 +1,253 @@
+namespace arahkan.router
+
+@derive(Copy, Eq, Show)
+pub struct TargetMetrics {
+    pub ewma_latency_ms: u64 = 0
+    pub latency_samples: u64 = 0
+    pub quota_remaining_permille: u32 = 1000
+}
+
+@derive(Eq, Show)
+pub struct RoutingContext {
+    pub required_capabilities: arahkan.domain.CapabilityMask = arahkan.domain.CapabilityMask {}
+    pub profile: arahkan.domain.RouteProfile = .Balanced
+    pub round_robin_cursor: u64 = 0
+    pub now_ms: u64 = 0
+    pub circuits: CircuitBreakerState = CircuitBreakerState.new(CircuitBreakerConfig {})
+    pub metrics: Map<str, TargetMetrics> = Map.new<str, TargetMetrics>()
+}
+
+pub fn RoutingContext.default() -> RoutingContext {
+    RoutingContext {}
+}
+
+pub fn metrics_key(account_id: str, model_id: str) -> str {
+    "${account_id}:${model_id}"
+}
+
+priv struct Candidate {
+    priv order_idx: u64
+    priv target: ResolvedTarget
+    priv ewma_latency_ms: u64
+    priv latency_samples: u64
+    priv quota_remaining_permille: u32
+}
+
+priv fn cmp_latency(a: Candidate, b: Candidate) -> std.Ordering {
+    let a_lat = if a.latency_samples > 0 { a.ewma_latency_ms } else { std.u64.MAX }
+    let b_lat = if b.latency_samples > 0 { b.ewma_latency_ms } else { std.u64.MAX }
+    a_lat.cmp(b_lat)
+}
+
+priv fn cmp_cost(a: Candidate, b: Candidate) -> std.Ordering {
+    let a_free: u8 = if a.target.is_free_tier { 0u8 } else { 1u8 }
+    let b_free: u8 = if b.target.is_free_tier { 0u8 } else { 1u8 }
+    match a_free.cmp(b_free) {
+        .Equal => a.target.cost_per_million_micro_usd.cmp(b.target.cost_per_million_micro_usd)
+        ord => ord
+    }
+}
+
+priv fn cmp_priority_then_idx(a: Candidate, b: Candidate) -> std.Ordering {
+    match a.target.priority.cmp(b.target.priority) {
+        .Equal => a.order_idx.cmp(b.order_idx)
+        ord => ord
+    }
+}
+
+priv fn cmp_strategy(
+    strategy: arahkan.domain.RouteStrategy,
+    a: Candidate,
+    b: Candidate,
+) -> std.Ordering {
+    match strategy {
+        .PriorityFallback | .RoundRobin | .Weighted => cmp_priority_then_idx(a, b)
+        .LowestLatency => match cmp_latency(a, b) {
+            .Equal => cmp_priority_then_idx(a, b)
+            ord => ord
+        }
+        .CostAware => match cmp_cost(a, b) {
+            .Equal => cmp_priority_then_idx(a, b)
+            ord => ord
+        }
+        .QuotaAware => match b.quota_remaining_permille.cmp(a.quota_remaining_permille) {
+            .Equal => cmp_priority_then_idx(a, b)
+            ord => ord
+        }
+    }
+}
+
+priv fn apply_weighted_rotation(candidates: [Candidate], cursor: u64) -> Vec<ResolvedTarget> {
+    let total_weight: u64 = 0
+    for c in candidates {
+        let w = if c.target.weight == 0 { 1u64 } else { c.target.weight.to_u64() }
+        total_weight += w
+    }
+    if total_weight == 0 || candidates.is_empty() {
+        return []
+    }
+    let slot = cursor % total_weight
+    let acc: u64 = 0
+    let start_idx: u64 = 0
+    for i in 0..candidates.len() {
+        let w = if candidates[i].target.weight == 0 { 1u64 } else { candidates[i].target.weight.to_u64() }
+        acc += w
+        if slot < acc {
+            start_idx = i
+            break
+        }
+    }
+    let out: Vec<ResolvedTarget> = []
+    for k in 0..candidates.len() {
+        let idx = (start_idx + k) % candidates.len()
+        out.push(candidates[idx].target.clone())
+    }
+    out
+}
+
+priv fn apply_round_robin_rotation(candidates: [Candidate], cursor: u64) -> Vec<ResolvedTarget> {
+    if candidates.is_empty() {
+        return []
+    }
+    let start = cursor % candidates.len()
+    let out: Vec<ResolvedTarget> = []
+    for k in 0..candidates.len() {
+        let idx = (start + k) % candidates.len()
+        out.push(candidates[idx].target.clone())
+    }
+    out
+}
+
+pub fn select_targets(
+    config: arahkan.domain.GatewayConfig,
+    route_name: str,
+    ctx: RoutingContext,
+) -> Vec<ResolvedTarget> fails { RouteError } {
+    let .Some(route) = config.find_route(route_name) else {
+        fail .UnknownRoute { route_name: route_name.clone() }
+    }
+
+    let enabled_count: u64 = 0
+    let compatible_count: u64 = 0
+    let candidates: Vec<Candidate> = []
+
+    for i in 0..route.targets.len() {
+        let rt = route.targets[i]
+        let .Some(acct) = config.find_account(rt.account_id) else {
+            continue
+        }
+        if !acct.enabled {
+            continue
+        }
+        let .Some(prov) = config.find_provider(acct.provider_id) else {
+            continue
+        }
+        enabled_count += 1
+
+        if route.strict_capabilities {
+            if !arahkan.domain.CapabilityMask.supports(rt.capabilities, ctx.required_capabilities) {
+                continue
+            }
+        }
+        compatible_count += 1
+
+        if !ctx.circuits.can_attempt(prov.id, acct.id, rt.model_id, ctx.now_ms) {
+            continue
+        }
+
+        let m = ctx.metrics.lookup(metrics_key(acct.id, rt.model_id)) ?? TargetMetrics {}
+        candidates.push(Candidate {
+            order_idx: i,
+            target: ResolvedTarget {
+                route_name: route.name.clone(),
+                provider_id: prov.id.clone(),
+                dialect: prov.dialect,
+                base_url: prov.base_url.clone(),
+                auth_kind: prov.auth_kind,
+                extra_headers: prov.extra_headers.clone(),
+                account_id: acct.id.clone(),
+                secret_ref: acct.secret_ref.clone(),
+                model_id: rt.model_id.clone(),
+                priority: rt.priority,
+                weight: rt.weight,
+                is_free_tier: rt.is_free_tier,
+                cost_per_million_micro_usd: rt.cost_per_million_micro_usd,
+                capabilities: rt.capabilities,
+            },
+            ewma_latency_ms: m.ewma_latency_ms,
+            latency_samples: m.latency_samples,
+            quota_remaining_permille: m.quota_remaining_permille,
+        })
+    }
+
+    if enabled_count == 0 {
+        fail .NoAvailableTargets { route_name: route_name.clone() }
+    }
+    if compatible_count == 0 {
+        fail .NoCompatibleTargets { route_name: route_name.clone() }
+    }
+    if candidates.is_empty() {
+        fail .AllCircuitsOpen { route_name: route_name.clone() }
+    }
+
+    let profile = ctx.profile
+    let strategy = route.strategy
+    candidates.sort_by { a, b =>
+        let prof_ord: std.Ordering = match profile {
+            .Balanced => .Equal
+            .FreeFirst => {
+                let af: u8 = if a.target.is_free_tier { 0u8 } else { 1u8 }
+                let bf: u8 = if b.target.is_free_tier { 0u8 } else { 1u8 }
+                af.cmp(bf)
+            }
+            .Fastest => cmp_latency(a, b)
+            .CostSaver => cmp_cost(a, b)
+        }
+        match prof_ord {
+            .Equal => cmp_strategy(strategy, a, b)
+            ord => ord
+        }
+    }
+
+    match strategy {
+        .RoundRobin => {
+            if profile is .FreeFirst {
+                let free: Vec<Candidate> = []
+                let paid: Vec<Candidate> = []
+                for c in candidates {
+                    if c.target.is_free_tier { free.push(c.clone()) } else { paid.push(c.clone()) }
+                }
+                let out = apply_round_robin_rotation(free, ctx.round_robin_cursor)
+                for t in apply_round_robin_rotation(paid, ctx.round_robin_cursor) {
+                    out.push(t.clone())
+                }
+                out
+            } else {
+                apply_round_robin_rotation(candidates, ctx.round_robin_cursor)
+            }
+        }
+        .Weighted => {
+            if profile is .FreeFirst {
+                let free: Vec<Candidate> = []
+                let paid: Vec<Candidate> = []
+                for c in candidates {
+                    if c.target.is_free_tier { free.push(c.clone()) } else { paid.push(c.clone()) }
+                }
+                let out = apply_weighted_rotation(free, ctx.round_robin_cursor)
+                for t in apply_weighted_rotation(paid, ctx.round_robin_cursor) {
+                    out.push(t.clone())
+                }
+                out
+            } else {
+                apply_weighted_rotation(candidates, ctx.round_robin_cursor)
+            }
+        }
+        _ => {
+            let out: Vec<ResolvedTarget> = []
+            for item in move candidates {
+                out.push(move item.target)
+            }
+            out
+        }
+    }
+}

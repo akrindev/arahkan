@@ -1,0 +1,358 @@
+namespace arahkan.router
+
+// Model 1: Single-scope CircuitBreaker safety & liveness (Open -> HalfOpen after cooldown,
+// at most 1 concurrent HalfOpen probe, Closed on probe success, bounded backoff <= max_cooldown).
+@derive(Copy, Eq, Hash, Show)
+priv struct CbModelState {
+    priv status: u8 // 0=Closed, 1=Open, 2=HalfOpen
+    priv failures: u8
+    priv probe_in_flight: bool
+    priv cooldown_ms: u64
+    priv elapsed_ms: u64
+}
+
+@derive(Copy, Eq, Show)
+priv enum CbAction {
+    Fail
+    AdvanceCooldown
+    BeginProbe
+    ProbeSuccess
+    ProbeFail
+}
+
+@derive(Copy)
+priv struct CbModel {}
+
+impl verify.Model<CbModelState, CbAction> for CbModel {
+    fn init(m: CbModel, mut out: Vec<CbModelState>) {
+        let _ = m
+        out.push(CbModelState {
+            status: 0u8,
+            failures: 0u8,
+            probe_in_flight: false,
+            cooldown_ms: 0,
+            elapsed_ms: 0,
+        })
+    }
+
+    fn actions(m: CbModel, s: CbModelState, mut out: Vec<CbAction>) {
+        let _ = m
+        if s.status == 0u8 {
+            out.push(.Fail)
+        } else if s.status == 1u8 {
+            out.push(.AdvanceCooldown)
+        } else if !s.probe_in_flight {
+            out.push(.BeginProbe)
+        } else {
+            out.push(.ProbeSuccess)
+            out.push(.ProbeFail)
+        }
+    }
+
+    fn step(m: CbModel, s: CbModelState, a: CbAction) -> Option<CbModelState> {
+        let _ = m
+        let cb_cfg = CircuitBreakerConfig {
+            failure_threshold: 2,
+            cooldown_ms: 1000,
+            max_cooldown_ms: 3000,
+        }
+        let cb = CircuitBreakerState.new(cb_cfg)
+        if s.status != 0u8 {
+            let st: CircuitStatus = if s.status == 1u8 { .Open } else { .HalfOpen }
+            cb.entries.insert(
+                account_scope_key("a"),
+                CircuitEntry {
+                    status: st,
+                    consecutive_failures: s.failures.to_u32(),
+                    opened_at_ms: 0,
+                    cooldown_ms: s.cooldown_ms,
+                    probe_in_flight: s.probe_in_flight,
+                },
+            )
+        } else if s.failures > 0u8 {
+            cb.entries.insert(
+                account_scope_key("a"),
+                CircuitEntry {
+                    status: .Closed,
+                    consecutive_failures: s.failures.to_u32(),
+                    opened_at_ms: 0,
+                    cooldown_ms: 0,
+                    probe_in_flight: false,
+                },
+            )
+        }
+
+        let now = s.elapsed_ms
+        match a {
+            .Fail => {
+                cb.record_failure("p", "a", "m", .AuthFailure, now)
+            }
+            .AdvanceCooldown => {
+                now = s.cooldown_ms
+                if !cb.begin_probe("p", "a", "m", now) {
+                    return .None
+                }
+                let e = cb.entry_of(account_scope_key("a"))
+                return .Some(CbModelState {
+                    status: 2u8,
+                    failures: e.consecutive_failures.to_u8(),
+                    probe_in_flight: e.probe_in_flight,
+                    cooldown_ms: e.cooldown_ms,
+                    elapsed_ms: now,
+                })
+            }
+            .BeginProbe => {
+                if !cb.begin_probe("p", "a", "m", now) {
+                    return .None
+                }
+            }
+            .ProbeSuccess => {
+                cb.record_success("p", "a", "m", now)
+            }
+            .ProbeFail => {
+                cb.record_failure("p", "a", "m", .AuthFailure, now)
+            }
+        }
+        let e = cb.entry_of(account_scope_key("a"))
+        let next_status: u8 = match e.status {
+            .Closed => 0u8
+            .Open => 1u8
+            .HalfOpen => 2u8
+        }
+        .Some(CbModelState {
+            status: next_status,
+            failures: if e.consecutive_failures > 2 { 2u8 } else { e.consecutive_failures.to_u8() },
+            probe_in_flight: e.probe_in_flight,
+            cooldown_ms: e.cooldown_ms,
+            elapsed_ms: 0,
+        })
+    }
+
+    fn check(m: CbModel, s: CbModelState, mut broken: Vec<verify.FailureId>) {
+        let _ = m
+        if s.cooldown_ms > 3000 {
+            broken.push(verify.FailureId.invariant("max_cooldown_ms", .Custom("backoff_exceeded")))
+        }
+        if s.probe_in_flight && s.status != 2u8 {
+            broken.push(verify.FailureId.invariant("probe_status", .Custom("probe_outside_half_open")))
+        }
+        if s.status == 2u8 && s.probe_in_flight {
+            let cb = CircuitBreakerState.new(CircuitBreakerConfig {
+                failure_threshold: 2,
+                cooldown_ms: 1000,
+                max_cooldown_ms: 3000,
+            })
+            cb.entries.insert(
+                account_scope_key("a"),
+                CircuitEntry {
+                    status: .HalfOpen,
+                    consecutive_failures: s.failures.to_u32(),
+                    opened_at_ms: 0,
+                    cooldown_ms: s.cooldown_ms,
+                    probe_in_flight: true,
+                },
+            )
+            if cb.begin_probe("p", "a", "m", 0) {
+                broken.push(verify.FailureId.invariant("single_probe", .Custom("double_probe")))
+            }
+        }
+    }
+}
+
+test "verify.spec: circuit breaker enforces single HalfOpen probe, recovery, and bounded backoff" {
+    let sp = verify.spec<CbModel, CbModelState, CbAction>(CbModel {})
+    let space = sp.explore(verify.ExploreOptions {
+        name: "circuit_breaker",
+        max_states: .Some(1000),
+        max_depth: .Some(20),
+    })
+    assert space.is_exhausted()
+    assert space.states_len() >= 4
+}
+
+// Model 2: Pre-first-byte failover state-machine invariant.
+@derive(Copy, Eq, Hash, Show)
+priv struct FailoverState {
+    priv targets_attempted: u8
+    priv first_byte_emitted: bool
+    priv terminal_error_count: u8
+    priv completed: bool
+}
+
+@derive(Copy, Eq, Show)
+priv enum FailoverAction {
+    AttemptPreFirstByteFail
+    EmitFirstByte
+    PostFirstByteFail
+    FinishStream
+}
+
+@derive(Copy)
+priv struct FailoverModel {}
+
+impl verify.Model<FailoverState, FailoverAction> for FailoverModel {
+    fn init(m: FailoverModel, mut out: Vec<FailoverState>) {
+        let _ = m
+        out.push(FailoverState {
+            targets_attempted: 0u8,
+            first_byte_emitted: false,
+            terminal_error_count: 0u8,
+            completed: false,
+        })
+    }
+
+    fn actions(m: FailoverModel, s: FailoverState, mut out: Vec<FailoverAction>) {
+        let _ = m
+        if s.completed {
+            return
+        }
+        if !s.first_byte_emitted {
+            if s.targets_attempted < 3u8 {
+                out.push(.AttemptPreFirstByteFail)
+                out.push(.EmitFirstByte)
+            }
+        } else {
+            out.push(.PostFirstByteFail)
+            out.push(.FinishStream)
+        }
+    }
+
+    fn step(m: FailoverModel, s: FailoverState, a: FailoverAction) -> Option<FailoverState> {
+        let _ = m
+        match a {
+            .AttemptPreFirstByteFail => {
+                if s.first_byte_emitted || s.targets_attempted >= 3u8 {
+                    return .None
+                }
+                .Some(FailoverState {
+                    targets_attempted: s.targets_attempted + 1u8,
+                    first_byte_emitted: false,
+                    terminal_error_count: 0u8,
+                    completed: false,
+                })
+            }
+            .EmitFirstByte => {
+                if s.first_byte_emitted {
+                    return .None
+                }
+                .Some(FailoverState {
+                    targets_attempted: s.targets_attempted + 1u8,
+                    first_byte_emitted: true,
+                    terminal_error_count: 0u8,
+                    completed: false,
+                })
+            }
+            .PostFirstByteFail => {
+                if !s.first_byte_emitted || s.completed {
+                    return .None
+                }
+                .Some(FailoverState {
+                    targets_attempted: s.targets_attempted,
+                    first_byte_emitted: true,
+                    terminal_error_count: s.terminal_error_count + 1u8,
+                    completed: true,
+                })
+            }
+            .FinishStream => {
+                if !s.first_byte_emitted || s.completed {
+                    return .None
+                }
+                .Some(FailoverState {
+                    targets_attempted: s.targets_attempted,
+                    first_byte_emitted: true,
+                    terminal_error_count: s.terminal_error_count,
+                    completed: true,
+                })
+            }
+        }
+    }
+
+    fn check(m: FailoverModel, s: FailoverState, mut broken: Vec<verify.FailureId>) {
+        let _ = m
+        if s.terminal_error_count > 1u8 {
+            broken.push(verify.FailureId.invariant("single_terminal_error", .Custom("duplicate_error")))
+        }
+        if s.targets_attempted > 3u8 {
+            broken.push(verify.FailureId.invariant("target_bound", .Custom("exceeded_targets")))
+        }
+    }
+}
+
+test "verify.spec: pre-first-byte failover stops switching targets after first byte and emits at most one terminal error" {
+    let sp = verify.spec<FailoverModel, FailoverState, FailoverAction>(FailoverModel {})
+    let space = sp.explore(verify.ExploreOptions {
+        name: "pre_first_byte_failover",
+        max_states: .Some(500),
+        max_depth: .Some(10),
+    })
+    assert space.is_exhausted()
+    assert space.states_len() >= 5
+}
+
+// Property 3: select_targets determinism, no duplicates, strict capability safety, FreeFirst ordering.
+test "verify.property: select_targets is deterministic, duplicate-free, capability-safe, and respects FreeFirst" {
+    let cfg = multi_strategy_config()?
+    verify.property(verify.TrialOptions { seed: 2703, trials: 60 }) { mut t =>
+        let route_name = match t.pick(4) {
+            0 => "r-rr"
+            1 => "r-weighted"
+            2 => "r-cost"
+            _ => "r-strict"
+        }
+        let profile: arahkan.domain.RouteProfile = match t.pick(4) {
+            0 => .Balanced
+            1 => .FreeFirst
+            2 => .Fastest
+            _ => .CostSaver
+        }
+        let cursor = t.pick(12)
+        let req_caps = arahkan.domain.CapabilityMask {
+            tools: t.pick(2) == 1 && route_name == "r-strict",
+            vision_images: t.pick(2) == 1 && route_name == "r-strict",
+            streaming: true,
+        }
+        let ctx = RoutingContext {
+            required_capabilities: req_caps,
+            profile,
+            round_robin_cursor: cursor,
+        }
+        let r1 = try {
+            select_targets(cfg, route_name, ctx)?
+        } catch {
+            RouteError.UnknownRoute { .. }
+                | RouteError.NoAvailableTargets { .. }
+                | RouteError.NoCompatibleTargets { .. }
+                | RouteError.AllCircuitsOpen { .. } => return false
+        }
+        let r2 = try {
+            select_targets(cfg, route_name, ctx)?
+        } catch {
+            RouteError.UnknownRoute { .. }
+                | RouteError.NoAvailableTargets { .. }
+                | RouteError.NoCompatibleTargets { .. }
+                | RouteError.AllCircuitsOpen { .. } => return false
+        }
+        if r1 != r2 || r1.is_empty() {
+            return false
+        }
+        let seen = Set.new()
+        let saw_paid = false
+        for target in r1 {
+            let key = "${target.account_id}:${target.model_id}"
+            if !seen.insert(key) {
+                return false
+            }
+            if route_name == "r-strict" && !arahkan.domain.CapabilityMask.supports(target.capabilities, req_caps) {
+                return false
+            }
+            if profile is .FreeFirst {
+                if !target.is_free_tier {
+                    saw_paid = true
+                } else if saw_paid {
+                    return false
+                }
+            }
+        }
+        true
+    }
+}

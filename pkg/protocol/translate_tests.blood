@@ -1,0 +1,196 @@
+namespace arahkan.protocol
+
+test "OpenAI Chat -> Anthropic Messages preserves system, tools, images, reasoning, stop, and emits warnings" {
+    let body = r#"{
+        "model":"claude-route",
+        "seed":42,
+        "logit_bias":{"123":1},
+        "n":2,
+        "temperature":0.4,
+        "top_p":0.9,
+        "stop":["DONE"],
+        "reasoning_effort":"medium",
+        "stream":true,
+        "response_format":{"type":"json_schema","json_schema":{"name":"answer","strict":true,"schema":{"type":"object","properties":{"ok":{"type":"boolean"}}}}},
+        "tools":[{"type":"function","function":{"name":"get_weather","description":"Weather lookup","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}],
+        "tool_choice":{"type":"function","function":{"name":"get_weather"}},
+        "messages":[
+            {"role":"system","content":"Be concise."},
+            {"role":"user","content":[{"type":"text","text":"Check NYC"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBOR"}}]},
+            {"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"NYC\"}"}}]},
+            {"role":"tool","tool_call_id":"call_1","content":"72F"}
+        ]
+    }"#
+
+    let parsed = parse_canonical_request(.OpenAiChat, std.bytes.of_str(body))?
+    let caps = parsed.required_capabilities()
+    assert caps.tools
+    assert caps.vision_images
+    assert caps.structured_json_schema
+    assert caps.reasoning
+    assert caps.streaming
+    assert caps.system_prompt
+
+    let translated = translate_request(.OpenAiChat, .AnthropicMessages, std.bytes.of_str(body), "claude-sonnet-4")?
+    let out_str = std.text.from_utf8(translated.body)?
+    let cur = std.json.Cursor.new(std.bytes.of_str(out_str))
+    assert cur.field("model")?.as_str()? == "claude-sonnet-4"
+    assert cur.field("max_tokens")?.as_u64()? == ANTHROPIC_DEFAULT_MAX_TOKENS
+    assert cur.field("system")?.as_str()?.contains("Be concise.")
+    assert cur.field("system")?.as_str()?.contains("JSON")
+    assert cur.field("stream")?.as_bool()?
+    assert cur.field("thinking")?.field("type")?.as_str()? == "enabled"
+    assert cur.field("tools")?.index(0)?.field("name")?.as_str()? == "get_weather"
+    assert cur.field("tools")?.index(0)?.field("input_schema")?.field("type")?.as_str()? == "object"
+    assert cur.field("tool_choice")?.field("type")?.as_str()? == "tool"
+    assert cur.field("tool_choice")?.field("name")?.as_str()? == "get_weather"
+    assert cur.field("stop_sequences")?.index(0)?.as_str()? == "DONE"
+    assert out_str.contains("\"type\":\"image\"")
+    assert out_str.contains("\"type\":\"tool_use\"")
+    assert out_str.contains("\"type\":\"tool_result\"")
+
+    assert translated.warnings.len() >= 4
+    let hdr = format_warnings_header(translated.warnings)
+    assert hdr.contains("seed")
+    assert hdr.contains("logit_bias")
+    assert hdr.contains("response_format")
+    assert arahkan.domain.is_valid_header_value(hdr)
+}
+
+test "4-dialect request matrix covers Chat, Responses, Anthropic, and Gemini with endpoint paths" {
+    let chat_req = r#"{"model":"r1","messages":[{"role":"system","content":"sys"},{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"ping","parameters":{"type":"object"}}}],"max_tokens":512,"reasoning_effort":"low","response_format":{"type":"json_schema","json_schema":{"name":"s","strict":true,"schema":{"type":"object"}}}}"#
+
+    // Chat -> Responses
+    let to_resp = translate_request(.OpenAiChat, .OpenAiResponses, std.bytes.of_str(chat_req), "gpt-5")?
+    let rc = std.json.Cursor.new(to_resp.body.view_of())
+    assert rc.field("model")?.as_str()? == "gpt-5"
+    assert rc.field("instructions")?.as_str()? == "sys"
+    assert rc.field("max_output_tokens")?.as_u64()? == 512
+    assert rc.field("reasoning")?.field("effort")?.as_str()? == "low"
+    assert rc.field("text")?.field("format")?.field("type")?.as_str()? == "json_schema"
+    assert rc.field("tools")?.index(0)?.field("name")?.as_str()? == "ping"
+
+    // Responses -> Chat
+    let back_chat = translate_request(.OpenAiResponses, .OpenAiChat, to_resp.body.view_of(), "gpt-4.1")?
+    let cc = std.json.Cursor.new(back_chat.body.view_of())
+    assert cc.field("model")?.as_str()? == "gpt-4.1"
+    assert cc.field("messages")?.index(0)?.field("role")?.as_str()? == "system"
+    assert cc.field("reasoning_effort")?.as_str()? == "low"
+    assert cc.field("response_format")?.field("type")?.as_str()? == "json_schema"
+
+    // Chat -> Gemini
+    let to_gem = translate_request(.OpenAiChat, .Gemini, std.bytes.of_str(chat_req), "gemini-2.5-pro")?
+    let gc = std.json.Cursor.new(to_gem.body.view_of())
+    assert gc.field("systemInstruction")?.field("parts")?.index(0)?.field("text")?.as_str()? == "sys"
+    assert gc.field("contents")?.index(0)?.field("role")?.as_str()? == "user"
+    assert gc.field("generationConfig")?.field("maxOutputTokens")?.as_u64()? == 512
+    assert gc.field("generationConfig")?.field("responseMimeType")?.as_str()? == "application/json"
+    assert gc.field("generationConfig")?.field("thinkingConfig")?.field("thinkingBudget")?.as_u64()? == 1024
+    assert gc.field("tools")?.index(0)?.field("functionDeclarations")?.index(0)?.field("name")?.as_str()? == "ping"
+
+    // Gemini -> Anthropic
+    let gem_to_ant = translate_request(.Gemini, .AnthropicMessages, to_gem.body.view_of(), "claude-sonnet-4")?
+    let ac = std.json.Cursor.new(gem_to_ant.body.view_of())
+    assert ac.field("model")?.as_str()? == "claude-sonnet-4"
+    assert ac.field("system")?.as_str()?.contains("sys")
+    assert ac.field("tools")?.index(0)?.field("name")?.as_str()? == "ping"
+
+    // Anthropic -> OpenAI Chat
+    let ant_req = r#"{"model":"claude","max_tokens":200,"system":"rules","thinking":{"type":"enabled","budget_tokens":10000},"messages":[{"role":"user","content":[{"type":"text","text":"hello"}]}],"tool_choice":{"type":"any"},"tools":[{"name":"search","input_schema":{"type":"object"}}]}"#
+    let ant_to_chat = translate_request(.AnthropicMessages, .OpenAiChat, std.bytes.of_str(ant_req), "gpt-4.1")?
+    let acc = std.json.Cursor.new(ant_to_chat.body.view_of())
+    assert acc.field("max_tokens")?.as_u64()? == 200
+    assert acc.field("reasoning_effort")?.as_str()? == "high"
+    assert acc.field("tool_choice")?.as_str()? == "required"
+
+    // Endpoint path mapping
+    assert upstream_endpoint_path(.OpenAiChat, "gpt-4.1", false, "/v1/chat/completions") == "/v1/chat/completions"
+    assert upstream_endpoint_path(.OpenAiChat, "text-embed", false, "/v1/embeddings") == "/v1/embeddings"
+    assert upstream_endpoint_path(.OpenAiResponses, "gpt-5", true, "/v1/chat/completions") == "/v1/responses"
+    assert upstream_endpoint_path(.AnthropicMessages, "claude-sonnet-4", true, "/v1/chat/completions") == "/v1/messages"
+    assert upstream_endpoint_path(.Gemini, "gemini-2.5-pro", false, "/v1/chat/completions") == "/v1beta/models/gemini-2.5-pro:generateContent"
+    assert upstream_endpoint_path(.Gemini, "gemini-2.5-pro", true, "/v1/chat/completions") == "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+}
+
+test "same-dialect meta & lossless model span rewrite work for Responses and Anthropic" {
+    let resp_body = r#"{"instructions":"keep","model":"resp-route","metadata":{"raw":1.50},"input":"hi","stream":true}"#
+    let rmeta = parse_openai_responses_meta(std.bytes.of_str(resp_body))?
+    assert rmeta.model == "resp-route"
+    assert rmeta.stream
+    let r_out = std.text.from_utf8(rewrite_openai_responses_model_with_meta(std.bytes.of_str(resp_body), rmeta, "gpt-5-mini")?)?
+    assert r_out == r#"{"instructions":"keep","model":"gpt-5-mini","metadata":{"raw":1.50},"input":"hi","stream":true}"#
+
+    let ant_body = r#"{"max_tokens":1024,"model":"ant-route","anthropic_ext":{"flag":true},"messages":[{"role":"user","content":"hi"}]}"#
+    let ameta = parse_anthropic_request_meta(std.bytes.of_str(ant_body))?
+    assert ameta.model == "ant-route"
+    assert !ameta.stream
+    let a_out = std.text.from_utf8(rewrite_anthropic_model_with_meta(std.bytes.of_str(ant_body), ameta, "claude-sonnet-4")?)?
+    assert a_out == r#"{"max_tokens":1024,"model":"claude-sonnet-4","anthropic_ext":{"flag":true},"messages":[{"role":"user","content":"hi"}]}"#
+}
+
+test "non-streaming response translation preserves text, tool calls, reasoning, and cached token usage across all 4 dialects" {
+    let ant_resp = r#"{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4","content":[{"type":"thinking","thinking":"plan"},{"type":"text","text":"done"},{"type":"tool_use","id":"tu_1","name":"lookup","input":{"k":"v"}}],"stop_reason":"tool_use","usage":{"input_tokens":100,"output_tokens":40,"cache_read_input_tokens":20,"cache_creation_input_tokens":5}}"#
+    let to_chat = translate_response(.AnthropicMessages, .OpenAiChat, std.bytes.of_str(ant_resp), "claude-sonnet-4")?
+    let c = std.json.Cursor.new(to_chat.body.view_of())
+    assert c.field("choices")?.index(0)?.field("finish_reason")?.as_str()? == "tool_calls"
+    assert c.field("choices")?.index(0)?.field("message")?.field("content")?.as_str()? == "done"
+    assert c.field("choices")?.index(0)?.field("message")?.field("reasoning_content")?.as_str()? == "plan"
+    assert c.field("choices")?.index(0)?.field("message")?.field("tool_calls")?.index(0)?.field("id")?.as_str()? == "tu_1"
+    assert c.field("usage")?.field("prompt_tokens")?.as_u64()? == 100
+    assert c.field("usage")?.field("completion_tokens")?.as_u64()? == 40
+    assert c.field("usage")?.field("prompt_tokens_details")?.field("cached_tokens")?.as_u64()? == 25
+
+    let gem_resp = r#"{"responseId":"g_1","modelVersion":"gemini-2.5-pro","candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"think"},{"text":"answer"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":12,"totalTokenCount":62,"cachedContentTokenCount":10}}"#
+    let gem_to_resp = translate_response(.Gemini, .OpenAiResponses, std.bytes.of_str(gem_resp), "gemini-2.5-pro")?
+    let rc = std.json.Cursor.new(gem_to_resp.body.view_of())
+    assert rc.field("object")?.as_str()? == "response"
+    assert rc.field("status")?.as_str()? == "completed"
+    assert rc.field("usage")?.field("input_tokens")?.as_u64()? == 50
+    assert rc.field("usage")?.field("output_tokens")?.as_u64()? == 12
+    assert rc.field("usage")?.field("input_tokens_details")?.field("cached_tokens")?.as_u64()? == 10
+
+    let chat_to_ant = translate_response(.OpenAiChat, .AnthropicMessages, to_chat.body.view_of(), "claude-sonnet-4")?
+    let ac = std.json.Cursor.new(chat_to_ant.body.view_of())
+    assert ac.field("stop_reason")?.as_str()? == "tool_use"
+    assert ac.field("usage")?.field("cache_read_input_tokens")?.as_u64()? == 25
+
+    let resp_to_gem = translate_response(.OpenAiResponses, .Gemini, gem_to_resp.body.view_of(), "gemini-2.5-pro")?
+    let gc = std.json.Cursor.new(resp_to_gem.body.view_of())
+    assert gc.field("usageMetadata")?.field("cachedContentTokenCount")?.as_u64()? == 10
+}
+
+test "StreamTranslator translates Anthropic and Gemini SSE into OpenAI Chat and Responses SSE and encodes terminal errors" {
+    let tr = StreamTranslator.new(.AnthropicMessages, .OpenAiChat, "claude-sonnet-4")
+    let out1 = std.text.from_utf8(tr.feed_event("message_start", r#"{"type":"message_start","message":{"id":"msg_s1","model":"claude-sonnet-4","usage":{"input_tokens":30,"output_tokens":0,"cache_read_input_tokens":8}}}"#))?
+    let out2 = std.text.from_utf8(tr.feed_event("content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}"#))?
+    let out3 = std.text.from_utf8(tr.feed_event("message_delta", r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":12}}"#))?
+    let out4 = std.text.from_utf8(tr.finish())?
+    let _ = out1
+    assert out2.contains("\"content\":\"Hello\"")
+    assert out3.contains("\"finish_reason\":\"stop\"")
+    assert out3.contains("[DONE]")
+    assert out4.is_empty()
+    assert tr.usage.observed
+    assert tr.usage.prompt_tokens == 30
+    assert tr.usage.completion_tokens == 12
+    assert tr.usage.cached_tokens == 8
+
+    let gtr = StreamTranslator.new(.Gemini, .AnthropicMessages, "gemini-2.5-pro")
+    let gout = std.text.from_utf8(gtr.feed_event("", r#"{"responseId":"gr1","modelVersion":"gemini-2.5-pro","candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":4,"totalTokenCount":14,"cachedContentTokenCount":2}}"#))?
+    assert gout.contains("event: message_start")
+    assert gout.contains("event: content_block_delta")
+    assert gout.contains("event: message_delta")
+    assert gout.contains("event: message_stop")
+
+    let err_ant = std.text.from_utf8(gtr.encode_terminal_error("idle_timeout", "stream timed out"))?
+    assert err_ant.contains("event: error")
+    assert err_ant.contains("\"type\":\"api_error\"")
+    assert err_ant.contains("stream timed out")
+
+    let rtr = StreamTranslator.new(.OpenAiChat, .OpenAiResponses, "gpt-5")
+    let r1 = std.text.from_utf8(rtr.feed_event("", r#"{"id":"c1","model":"gpt-5","choices":[{"delta":{"content":"yo"}}]}"#))?
+    let r2 = std.text.from_utf8(rtr.finish())?
+    assert r1.contains("event: response.created")
+    assert r1.contains("event: response.output_text.delta")
+    assert r2.contains("event: response.completed")
+}

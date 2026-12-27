@@ -4,6 +4,8 @@ namespace arahkan.router
 pub enum RouteError {
     UnknownRoute { route_name: str }
     NoAvailableTargets { route_name: str }
+    NoCompatibleTargets { route_name: str }
+    AllCircuitsOpen { route_name: str }
 }
 
 @derive(Eq, Show)
@@ -18,6 +20,10 @@ pub struct ResolvedTarget {
     pub secret_ref: str
     pub model_id: str
     pub priority: u32
+    pub weight: u32 = 1
+    pub is_free_tier: bool = false
+    pub cost_per_million_micro_usd: u64 = 0
+    pub capabilities: arahkan.domain.CapabilityMask = arahkan.domain.CapabilityMask.all()
 }
 
 priv struct RankedTarget {
@@ -38,7 +44,8 @@ pub fn resolve_route_targets(
     }
     let ranked: Vec<RankedTarget> = []
     for i in 0..route.targets.len() {
-        let .Some(acct) = config.find_account(route.targets[i].account_id) else {
+        let rt = route.targets[i]
+        let .Some(acct) = config.find_account(rt.account_id) else {
             continue
         }
         if !acct.enabled {
@@ -58,8 +65,12 @@ pub fn resolve_route_targets(
                 extra_headers: prov.extra_headers.clone(),
                 account_id: acct.id.clone(),
                 secret_ref: acct.secret_ref.clone(),
-                model_id: route.targets[i].model_id.clone(),
-                priority: route.targets[i].priority,
+                model_id: rt.model_id.clone(),
+                priority: rt.priority,
+                weight: rt.weight,
+                is_free_tier: rt.is_free_tier,
+                cost_per_million_micro_usd: rt.cost_per_million_micro_usd,
+                capabilities: rt.capabilities,
             },
         })
     }

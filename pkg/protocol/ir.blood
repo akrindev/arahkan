@@ -1,0 +1,560 @@
+namespace arahkan.protocol
+
+@derive(Copy, Eq, Show)
+pub enum CanonicalRole {
+    System
+    User
+    Assistant
+    Tool
+}
+
+@derive(Eq, Show)
+pub enum CanonicalPart {
+    Text { text: str }
+    ImageUrl { url: str, detail: Option<str> = .None }
+    ImageBase64 { media_type: str, data: str }
+    ToolCall { id: str, name: str, arguments_json: str }
+    ToolResult { tool_call_id: str, name: Option<str> = .None, content: str, is_error: bool = false }
+    Reasoning { text: str, signature: Option<str> = .None }
+}
+
+@derive(Eq, Show)
+pub struct CanonicalMessage {
+    pub role: CanonicalRole
+    pub parts: Vec<CanonicalPart>
+}
+
+@derive(Eq, Show)
+pub struct CanonicalToolDef {
+    pub name: str
+    pub description: str = ""
+    pub parameters_json: str = "{}"
+}
+
+@derive(Eq, Show)
+pub enum CanonicalToolChoice {
+    Auto
+    None
+    Required
+    Named { name: str }
+}
+
+@derive(Eq, Show)
+pub enum CanonicalResponseFormat {
+    Text
+    JsonObject
+    JsonSchema { name: str, schema_json: str, strict: bool = false }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReasoningEffort {
+    Low
+    Medium
+    High
+}
+
+@derive(Eq, Show)
+pub struct CanonicalRequest {
+    pub model: str
+    pub system: Option<str> = .None
+    pub messages: Vec<CanonicalMessage> = []
+    pub tools: Vec<CanonicalToolDef> = []
+    pub tool_choice: CanonicalToolChoice = .Auto
+    pub response_format: CanonicalResponseFormat = .Text
+    pub max_tokens: Option<u64> = .None
+    pub temperature: Option<f64> = .None
+    pub top_p: Option<f64> = .None
+    pub stop_sequences: Vec<str> = []
+    pub stream: bool = false
+    pub reasoning_effort: Option<ReasoningEffort> = .None
+    pub warnings: Vec<arahkan.domain.DiagnosticWarning> = []
+}
+
+@derive(Eq, Show)
+pub enum CanonicalStopReason {
+    Stop
+    MaxTokens
+    ToolUse
+    ContentFilter
+    Other { raw: str }
+}
+
+@derive(Eq, Show)
+pub struct CanonicalResponse {
+    pub id: str
+    pub model: str
+    pub parts: Vec<CanonicalPart>
+    pub stop_reason: CanonicalStopReason
+    pub usage: arahkan.domain.TokenUsage
+    pub warnings: Vec<arahkan.domain.DiagnosticWarning> = []
+}
+
+@derive(Eq, Show)
+pub enum CanonicalStreamEvent {
+    Start { id: str, model: str }
+    TextDelta { text: str }
+    ReasoningDelta { text: str }
+    ToolCallStart { index: u64, id: str, name: str }
+    ToolCallDelta { index: u64, arguments_delta: str }
+    ToolCallEnd { index: u64 }
+    UsageDelta { usage: arahkan.domain.TokenUsage }
+    Finish { stop_reason: CanonicalStopReason, usage: arahkan.domain.TokenUsage }
+    Error { code: str, message: str }
+}
+
+@derive(Eq, Show)
+pub struct TranslatedPayload {
+    pub body: Vec<u8>
+    pub warnings: Vec<arahkan.domain.DiagnosticWarning>
+}
+
+pub fn CanonicalRequest.required_capabilities(req: CanonicalRequest) -> arahkan.domain.CapabilityMask {
+    let tools = !req.tools.is_empty()
+        || (req.tool_choice is .Required)
+        || (req.tool_choice is .Named { .. })
+    let vision_images = false
+    let structured_json_schema = req.response_format is .JsonSchema { .. }
+    let reasoning = req.reasoning_effort.is_some()
+    let streaming = req.stream
+    let system_prompt = req.system.is_some()
+
+    for msg in req.messages {
+        if msg.role is .System {
+            system_prompt = true
+        }
+        if msg.role is .Tool {
+            tools = true
+        }
+        for part in msg.parts {
+            match part {
+                .ImageUrl { .. } | .ImageBase64 { .. } => {
+                    vision_images = true
+                }
+                .ToolCall { .. } | .ToolResult { .. } => {
+                    tools = true
+                }
+                .Reasoning { .. } => {
+                    reasoning = true
+                }
+                .Text { .. } => ()
+            }
+        }
+    }
+
+    arahkan.domain.CapabilityMask {
+        tools,
+        vision_images,
+        structured_json_schema,
+        reasoning,
+        streaming,
+        system_prompt,
+    }
+}
+
+priv fn sanitize_header_token(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == '\r' || b == '\n' || b == ';' || b < 32 || b == 127 {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn format_warnings_header(warnings: [arahkan.domain.DiagnosticWarning]) -> str {
+    let parts: Vec<str> = []
+    for w in warnings {
+        let field = sanitize_header_token(w.field)
+        let reason = sanitize_header_token(w.reason)
+        parts.push("${field}: ${reason}")
+    }
+    std.text.join(parts, "; ")
+}
+
+@derive(Eq, Show, std.Json)
+priv struct AnthropicErrorBody {
+    pub r#type: str
+    pub message: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct AnthropicErrorEnvelope {
+    pub r#type: str
+    pub error: AnthropicErrorBody
+}
+
+pub fn encode_anthropic_error(err_type: str, message: str) -> str {
+    std.json.encode(AnthropicErrorEnvelope {
+        r#type: "error",
+        error: AnthropicErrorBody {
+            r#type: err_type.clone(),
+            message: message.clone(),
+        },
+    })
+}
+
+@derive(Eq, Show, std.Json)
+priv struct GeminiErrorBody {
+    pub code: u16
+    pub message: str
+    pub status: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct GeminiErrorEnvelope {
+    pub error: GeminiErrorBody
+}
+
+pub fn encode_client_error(
+    dialect: arahkan.domain.Dialect,
+    err_type: str,
+    code: str,
+    message: str,
+) -> str {
+    match dialect {
+        .OpenAiChat | .OpenAiResponses => encode_openai_error(err_type, code, message)
+        .AnthropicMessages => encode_anthropic_error(err_type, message)
+        .Gemini => std.json.encode(GeminiErrorEnvelope {
+            error: GeminiErrorBody {
+                code: 500,
+                message: message.clone(),
+                status: code.clone(),
+            },
+        })
+    }
+}
+
+pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(std.json.encode(s))
+}
+
+pub fn push_raw_json_or_obj(mut out: std.bytes.Bytes, raw: str) {
+    let trimmed = raw.trim_view()
+    if trimmed.is_empty() {
+        out.push_str("{}")
+        return
+    }
+    let cur = std.json.Cursor.new(trimmed)
+    let valid = try {
+        let _ = cur.kind()?
+        cur.skip_value()?
+        cur.at_end()
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if valid {
+        out.push_str(trimmed)
+    } else {
+        out.push_str("{}")
+    }
+}
+
+pub fn format_sse_frame(event_name: str, data: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(event_name.len() + data.len() + 24)
+    if !event_name.is_empty() {
+        out.push_str("event: ")
+        out.push_str(event_name)
+        out.push_byte('\n')
+    }
+    for line in data.split("\n") {
+        out.push_str("data: ")
+        out.push_str(line)
+        out.push_byte('\n')
+    }
+    out.push_byte('\n')
+    out.to_str() ?? ""
+}
+
+pub fn push_warning(
+    mut warnings: Vec<arahkan.domain.DiagnosticWarning>,
+    field: str,
+    source_dialect: arahkan.domain.Dialect,
+    target_dialect: arahkan.domain.Dialect,
+    reason: str,
+) {
+    warnings.push(arahkan.domain.DiagnosticWarning {
+        field: field.clone(),
+        source_dialect,
+        target_dialect,
+        reason: reason.clone(),
+    })
+}
+
+pub fn rewrite_warning_target(
+    warnings: [arahkan.domain.DiagnosticWarning],
+    target_dialect: arahkan.domain.Dialect,
+) -> Vec<arahkan.domain.DiagnosticWarning> {
+    let out: Vec<arahkan.domain.DiagnosticWarning> = []
+    for w in warnings {
+        out.push(arahkan.domain.DiagnosticWarning {
+            field: w.field.clone(),
+            source_dialect: w.source_dialect,
+            target_dialect,
+            reason: w.reason.clone(),
+        })
+    }
+    out
+}
+
+pub fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if std.u64.MAX - a >= b { a + b } else { std.u64.MAX }
+}
+
+pub fn json_raw_str(cur: std.json.Cursor) -> str {
+    let raw = try {
+        cur.raw()?
+    } catch {
+        std.json.Bad { .. } => return ""
+    }
+    std.text.from_utf8_slice(raw) ?? ""
+}
+
+pub fn json_opt_str(cur: std.json.Cursor, key: str) -> Option<str> {
+    let f = try {
+        cur.get_field(key)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    let .Some(v) = f else {
+        return .None
+    }
+    try {
+        if v.kind()? is .Str {
+            .Some(v.as_str()?)
+        } else {
+            .None
+        }
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+pub fn json_opt_u64(cur: std.json.Cursor, key: str) -> Option<u64> {
+    let f = try {
+        cur.get_field(key)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    let .Some(v) = f else {
+        return .None
+    }
+    try {
+        if v.kind()? is .Number {
+            .Some(v.as_u64()?)
+        } else {
+            .None
+        }
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+pub fn json_opt_f64(cur: std.json.Cursor, key: str) -> Option<f64> {
+    let f = try {
+        cur.get_field(key)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    let .Some(v) = f else {
+        return .None
+    }
+    try {
+        if v.kind()? is .Number {
+            .Some(v.as_f64()?)
+        } else {
+            .None
+        }
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+pub fn json_opt_bool(cur: std.json.Cursor, key: str) -> Option<bool> {
+    let f = try {
+        cur.get_field(key)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    let .Some(v) = f else {
+        return .None
+    }
+    try {
+        if v.kind()? is .Bool {
+            .Some(v.as_bool()?)
+        } else {
+            .None
+        }
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+pub fn json_opt_field(cur: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try {
+        cur.get_field(key)?
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+pub fn json_str_array(cur: std.json.Cursor) -> Vec<str> {
+    let it = cur
+    let out: Vec<str> = []
+    let kind = try {
+        it.kind()?
+    } catch {
+        std.json.Bad { .. } => return out
+    }
+    if kind is .Str {
+        if (try it.as_str()) is .Ok(s) {
+            out.push(s)
+        }
+        return out
+    }
+    if !(kind is .Array) {
+        return out
+    }
+    loop {
+        let elem = try {
+            it.next_elem()?
+        } catch {
+            std.json.Bad { .. } => break
+        }
+        let .Some(ec) = elem else {
+            break
+        }
+        if (try ec.as_str()) is .Ok(s) {
+            out.push(s)
+        }
+    }
+    out
+}
+
+pub fn cur_kind(cur: std.json.Cursor) -> std.json.Kind {
+    try {
+        cur.kind()?
+    } catch {
+        std.json.Bad { .. } => .Null
+    }
+}
+
+pub fn cur_is_object(cur: std.json.Cursor) -> bool {
+    cur_kind(cur) is .Object
+}
+
+pub fn cur_is_array(cur: std.json.Cursor) -> bool {
+    cur_kind(cur) is .Array
+}
+
+pub fn cur_as_str(cur: std.json.Cursor) -> str {
+    let opt: Option<str> = try {
+        .Some(cur.as_str()?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    opt ?? ""
+}
+
+pub fn cur_as_bool(cur: std.json.Cursor) -> bool {
+    let opt: Option<bool> = try {
+        .Some(cur.as_bool()?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    opt ?? false
+}
+
+pub fn cur_next_elem(mut cur: std.json.Cursor) -> Option<std.json.Cursor> {
+    try {
+        cur.next_elem()?
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+pub fn field_key_str(field: std.json.Field) -> str {
+    let opt: Option<str> = try {
+        .Some(field.key_str()?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    opt ?? ""
+}
+
+pub fn parse_data_url(url: str) -> Option<(str, str)> {
+    if !url.starts_with("data:") {
+        return .None
+    }
+    let rest = url[5..]
+    let comma = try {
+        rest.find(",")?
+    } catch {
+        NotFound {} => return .None
+    }
+    let header = rest[0..comma]
+    let data = rest[comma + 1..].clone()
+    let semi = try {
+        header.find(";base64")?
+    } catch {
+        NotFound {} => return .None
+    }
+    let media_type = if semi > 0 {
+        header[0..semi].clone()
+    } else {
+        "application/octet-stream"
+    }
+    .Some((media_type, data))
+}
+
+pub fn parse_reasoning_effort_str(raw: str) -> Option<ReasoningEffort> {
+    match raw {
+        "low" | "minimal" => .Some(.Low)
+        "medium" => .Some(.Medium)
+        "high" | "xhigh" => .Some(.High)
+        _ => .None
+    }
+}
+
+pub fn reasoning_effort_str(effort: ReasoningEffort) -> str {
+    match effort {
+        .Low => "low"
+        .Medium => "medium"
+        .High => "high"
+    }
+}
+
+pub fn reasoning_budget_tokens(effort: ReasoningEffort) -> u64 {
+    match effort {
+        .Low => 1024
+        .Medium => 4096
+        .High => 16384
+    }
+}
+
+pub fn reasoning_effort_from_budget(budget: u64) -> ReasoningEffort {
+    if budget <= 2048 {
+        .Low
+    } else if budget <= 8192 {
+        .Medium
+    } else {
+        .High
+    }
+}
+
+pub fn append_system_text(mut existing: Option<str>, extra: str) {
+    if extra.is_empty() {
+        return
+    }
+    match existing {
+        .None => {
+            existing = .Some(extra.clone())
+        }
+        .Some(prev) => {
+            let merged = "${prev}\n\n${extra}"
+            existing = .Some(move merged)
+        }
+    }
+}
