@@ -195,6 +195,12 @@ priv fn control_edit_response(
         QuotaRuntime.switch_profile(profile)
         return control_config_response(path, QuotaRuntime.control_view(view.config))
     }
+    if config_path.is_none() {
+        return control_error(
+            503, "config_not_persistent",
+            "The Gateway was started without a config file, so configuration edits cannot be persisted; restart with --config <path> to enable editing",
+        )
+    }
     let next = view.config.clone()
     let expected: Option<u64> = if method is .Patch || body.len() == 0 {
         .None
@@ -308,6 +314,10 @@ priv fn control_edit_response(
         .Conflict(latest) => control_seq_conflict(expected ?? view.seq, latest)
         .SecretUnavailable => control_error(503, "secret_unavailable", "Credential storage is unavailable")
         .ConfigUnavailable => control_error(503, "config_unavailable", "Configuration could not be saved")
+        .NotPersistent => control_error(
+            503, "config_not_persistent",
+            "The Gateway was started without a config file, so configuration edits cannot be persisted; restart with --config <path> to enable editing",
+        )
     }
 }
 

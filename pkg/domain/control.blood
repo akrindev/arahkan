@@ -82,6 +82,10 @@ pub struct ProfileResponse {
     pub seq: u64
     pub active_profile: str
     pub available_profiles: Vec<str>
+    // The active Route Profile is runtime-only state: switching it never
+    // rewrites the Gateway config file, so a restart returns to
+    // gateway.default_profile. Declared explicitly instead of implied.
+    pub persistent: bool = false
 }
 
 @derive(Eq, Show, std.Json)

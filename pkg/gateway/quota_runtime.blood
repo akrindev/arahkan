@@ -90,6 +90,7 @@ pub enum ControlConfigResult {
     Conflict(u64)
     SecretUnavailable
     ConfigUnavailable
+    NotPersistent
 }
 
 pub struct ControlStateView {
@@ -1113,6 +1114,9 @@ pub layer QuotaRuntime.Live(
         next: arahkan.domain.GatewayConfig, event: EventKind, expected: Option<u64>, path: Option<str>,
         toml: str, secret_ref: str, secret_text: str,
     ) -> ControlConfigResult {
+        // Fail closed: an edit that cannot be persisted must not apply
+        // live and silently vanish on restart.
+        if path.is_none() { return .NotPersistent }
         let now = wall_ms()
         let result: Result<ObsCommit, ControlConfigResult> = std.sync.Mutex.with(state, { mut st =>
             let latest = st.ring.latest_seq()

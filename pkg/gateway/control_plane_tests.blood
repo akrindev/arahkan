@@ -141,3 +141,37 @@ test "Control Plane reports stale writes and publishes the committed sequence wi
         }
     }
 }
+
+@tag("native")
+test "Control Plane refuses config edits without a config file and declares profile switches runtime-only" {
+    let cfg = quota_test_config()?
+    let rt = RouterRuntime.from_config(cfg)
+    let quota_rt = RouterRuntime.share(rt)
+    provide {
+        std.sys.Clock.Test, std.sys.MemFs, SecretStore.Memory(), UpstreamTransport.Memory(),
+        OAuthRuntime.Off, OAuthLogin.Off, arahkan.ledger.QuotaStore.Memory(),
+        WidgetSnapshotSink.Memory(), http.SseHub.None,
+        QuotaRuntime.Live(cfg, move quota_rt, arahkan.quota.compiled_in_limit_feed()),
+        ControlCrypto.Memory("test"), ControlPlane.Live(cfg, "admin", "http://127.0.0.1:8787", .None, true),
+        GatewayExchangeWithRuntime(cfg, move rt, false),
+    } {
+        let refused = http.call_exchange(http.TestReq.put("/api/v1/config").bearer("admin")
+            .json(arahkan.domain.ConfigPatchRequest { privacy_mode: .Some(true) }))
+        assert refused.status == 503
+        assert refused.json<arahkan.domain.ControlErrorResponse>()?.error == "config_not_persistent"
+        let refused_budget = http.call_exchange(http.TestReq.put("/api/v1/budgets").bearer("admin")
+            .json(arahkan.domain.BudgetsWriteRequest { global_monthly_usd: .Some("10.00") }))
+        assert refused_budget.status == 503
+        let current = http.call_exchange(http.TestReq.get("/api/v1/config").bearer("admin"))
+            .json<arahkan.domain.MaskedConfigResponse>()?
+        assert !current.gateway.privacy_mode
+        assert current.budgets.global_monthly_usd.is_none()
+        let profile_response = http.call_exchange(http.TestReq.put("/api/v1/profile").bearer("admin")
+            .body_json(r#"{"profile":"fastest"}"#))
+        assert profile_response.status == 200
+        assert profile_response.body_text()?.contains(r#""persistent":false"#)
+        let profile = profile_response.json<arahkan.domain.ProfileResponse>()?
+        assert profile.active_profile == "fastest"
+        assert !profile.persistent
+    }
+}
