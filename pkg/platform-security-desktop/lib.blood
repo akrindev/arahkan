@@ -76,31 +76,39 @@ priv fn select_primary_backend(
     dpapi_dir: Option<str>,
     has_dbus_session: bool,
 ) -> PrimaryBackend needs { LinuxLibSecretFfi } {
+    // Select backend deterministically per OS and explicit vault configuration so transient
+    // environment toggles across restarts cannot switch authoritative stores mid-lifecycle.
     if std.os.target() is .MacOs {
         zeroize_opt_key(move vault_key)
         return .MacOsKeychain
     }
     if std.os.target() is .Windows {
-        if dpapi_dir is .Some(dir) {
-            zeroize_opt_key(move vault_key)
-            return .WindowsDpapi { dir: dir.clone() }
-        }
-    } else if std.os.target() is .Linux {
-        if has_dbus_session && probe_libsecret_available() {
-            zeroize_opt_key(move vault_key)
-            return .LinuxLibSecret
+        zeroize_opt_key(move vault_key)
+        return match dpapi_dir {
+            .Some(dir) => .WindowsDpapi { dir: dir.clone() }
+            .None => .Unavailable
         }
     }
-    match move vault_key {
-        .Some(k) => match vault_path {
-            .Some(p) => .AeadVault { path: p.clone(), key: move k }
-            .None => {
-                arahkan.domain.zeroize_bytes(mut k)
-                .Unavailable
+    if std.os.target() is .Linux {
+        if vault_path.is_some() || vault_key.is_some() {
+            return match move vault_key {
+                .Some(k) => match vault_path {
+                    .Some(p) => .AeadVault { path: p.clone(), key: move k }
+                    .None => {
+                        arahkan.domain.zeroize_bytes(mut k)
+                        .Unavailable
+                    }
+                }
+                .None => .Unavailable
             }
         }
-        .None => .Unavailable
+        if has_dbus_session && probe_libsecret_available() {
+            return .LinuxLibSecret
+        }
+        return .Unavailable
     }
+    zeroize_opt_key(move vault_key)
+    .Unavailable
 }
 
 priv fn make_platform_state(

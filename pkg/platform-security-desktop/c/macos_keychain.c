@@ -11,6 +11,7 @@
 #define ARAHKAN_KC_UNAVAILABLE 3
 #define ARAHKAN_KC_BUFFER_TOO_SMALL 4
 #define ARAHKAN_KC_INVALID_ARG -1
+#define ARAHKAN_KC_MAX_SECRET_BYTES (1024u * 1024u)
 
 static const char *kServiceName = "dev.akrin.arahkan";
 
@@ -140,7 +141,7 @@ int32_t arahkan_macos_keychain_get(
     size_t out_cap,
     size_t *out_len
 ) {
-    if (!ref_ptr || ref_len == 0) {
+    if (!ref_ptr || ref_len == 0 || memchr(ref_ptr, 0, ref_len) != NULL) {
         return ARAHKAN_KC_INVALID_ARG;
     }
     OSStatus st = errSecSuccess;
@@ -207,13 +208,20 @@ static int32_t kc_put_impl(
         return ARAHKAN_KC_UNAVAILABLE;
     }
     CFDictionarySetValue(attrs, kSecValueData, data);
+    CFDictionarySetValue(attrs, kSecAttrAccessible, kSecAttrAccessibleAfterFirstUnlock);
     OSStatus st = SecItemUpdate(query, attrs);
-    CFRelease(attrs);
 
     if (st == errSecItemNotFound) {
         CFDictionarySetValue(query, kSecValueData, data);
+        CFDictionarySetValue(query, kSecAttrAccessible, kSecAttrAccessibleAfterFirstUnlock);
         st = SecItemAdd(query, NULL);
+        if (st == errSecDuplicateItem) {
+            CFDictionaryRemoveValue(query, kSecValueData);
+            CFDictionaryRemoveValue(query, kSecAttrAccessible);
+            st = SecItemUpdate(query, attrs);
+        }
     }
+    CFRelease(attrs);
     CFRelease(data);
     CFRelease(query);
     if (copy) {
@@ -230,7 +238,7 @@ int32_t arahkan_macos_keychain_put(
     const uint8_t *val_ptr,
     size_t val_len
 ) {
-    if (!ref_ptr || ref_len == 0 || (val_len > 0 && !val_ptr)) {
+    if (!ref_ptr || ref_len == 0 || memchr(ref_ptr, 0, ref_len) != NULL || val_len > ARAHKAN_KC_MAX_SECRET_BYTES || (val_len > 0 && !val_ptr)) {
         return ARAHKAN_KC_INVALID_ARG;
     }
     OSStatus st = errSecSuccess;
@@ -259,7 +267,7 @@ static int32_t kc_delete_impl(
 }
 
 int32_t arahkan_macos_keychain_delete(const uint8_t *ref_ptr, size_t ref_len) {
-    if (!ref_ptr || ref_len == 0) {
+    if (!ref_ptr || ref_len == 0 || memchr(ref_ptr, 0, ref_len) != NULL) {
         return ARAHKAN_KC_INVALID_ARG;
     }
     OSStatus st = errSecSuccess;

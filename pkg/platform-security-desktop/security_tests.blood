@@ -203,6 +203,30 @@ test "Linux SecretStore.Platform probes libsecret via dlopen and falls back head
     provide { std.sys.Env.Snapshot, std.sys.SystemFs, arahkan.tls_ffi.TlsFfi, MacosKeychainFfi, WinDpapiFfi, LinuxLibSecretFfi } {
         let _ = probe_libsecret_available()
 
+        // Invalid refs fail closed at the C/dlopen boundary without touching a keyring daemon.
+        let nul_ref: [u8; 3] = ['a', 0u8, 'b']
+        let scratch: Vec<u8> = Vec.filled(16, 0u8)
+        let out_slice = scratch.items.slice_mut(0, 16)
+        let out_len = SecSizeOut { value: 0 }
+        assert LinuxLibSecretFfi.get("", mut out_slice, mut out_len) < 0
+        assert LinuxLibSecretFfi.get(nul_ref, mut out_slice, mut out_len) < 0
+        assert LinuxLibSecretFfi.put("", b"val") < 0
+        assert LinuxLibSecretFfi.put(nul_ref, b"val") < 0
+        assert LinuxLibSecretFfi.delete("") < 0
+        assert LinuxLibSecretFfi.delete(nul_ref) < 0
+
+        // Headless calls (no DBus session) fail closed with Unavailable.
+        match (try linux_libsecret_get(false, "acct:1")) {
+            .Err(.Unavailable) => ()
+            .Err(_) => assert false
+            .Ok(s) => {
+                arahkan.domain.SecretBytes.zeroize(move s)
+                assert false
+            }
+        }
+        assert (try linux_libsecret_put(false, "acct:1", arahkan.domain.SecretBytes.from_str("v"))) is .Err(.Unavailable)
+        assert (try linux_libsecret_delete(false, "acct:1")) is .Err(.Unavailable)
+
         // Without DBus or vault -> fail closed Unavailable.
         let bare = PlatformSecretConfig { has_dbus_session: false }
         provide { SecretStore.Platform(move bare) } {
@@ -216,20 +240,65 @@ test "Linux SecretStore.Platform probes libsecret via dlopen and falls back head
             }
         }
 
-        // With vault configured -> falls back cleanly to AEAD file vault.
+        // Partial vault config fails closed instead of switching backends.
+        let partial = PlatformSecretConfig {
+            vault_path: .Some("/tmp/unused-partial.vault"),
+            vault_key: .None,
+            has_dbus_session: true,
+        }
+        provide { SecretStore.Platform(move partial) } {
+            match (try arahkan.gateway.SecretStore.get("openai:partial")) {
+                .Err(.Unavailable) => ()
+                .Err(_) => assert false
+                .Ok(s) => {
+                    arahkan.domain.SecretBytes.zeroize(move s)
+                    assert false
+                }
+            }
+        }
+
+        // Explicit vault stays authoritative across restarts even if DBus availability toggles.
         let tmp = std.r#test.TempDir.with_prefix("arahkan-headless-")?
         defer { tmp.close() ?? () }
         let vault_path = std.path.join(tmp.path(), "headless.vault")
-        let with_vault = PlatformSecretConfig {
-            vault_path: .Some(vault_path),
-            vault_key: .Some(std.bytes.of_str("headless-vault-key-0123456789abc")),
+        let master = std.bytes.of_str("headless-vault-key-0123456789abc")
+
+        let inst1 = PlatformSecretConfig {
+            vault_path: .Some(vault_path.clone()),
+            vault_key: .Some(master.clone()),
             has_dbus_session: false,
         }
-        provide { SecretStore.Platform(move with_vault) } {
-            arahkan.gateway.SecretStore.put("openai:headless", arahkan.domain.SecretBytes.from_str("sk-headless-ok"))?
+        provide { SecretStore.Platform(move inst1) } {
+            arahkan.gateway.SecretStore.put("openai:headless", arahkan.domain.SecretBytes.from_str("v1"))?
+            arahkan.gateway.SecretStore.put("openai:headless", arahkan.domain.SecretBytes.from_str("v2"))?
+        }
+
+        let inst2 = PlatformSecretConfig {
+            vault_path: .Some(vault_path.clone()),
+            vault_key: .Some(master.clone()),
+            has_dbus_session: true,
+        }
+        provide { SecretStore.Platform(move inst2) } {
             let got = arahkan.gateway.SecretStore.get("openai:headless")?
             defer arahkan.domain.SecretBytes.zeroize(move got)
-            assert got.to_str()? == "sk-headless-ok"
+            assert got.to_str()? == "v2"
+            arahkan.gateway.SecretStore.delete("openai:headless")?
+        }
+
+        let inst3 = PlatformSecretConfig {
+            vault_path: .Some(vault_path),
+            vault_key: .Some(master),
+            has_dbus_session: false,
+        }
+        provide { SecretStore.Platform(move inst3) } {
+            match (try arahkan.gateway.SecretStore.get("openai:headless")) {
+                .Err(.NotFound) => ()
+                .Err(_) => assert false
+                .Ok(s) => {
+                    arahkan.domain.SecretBytes.zeroize(move s)
+                    assert false
+                }
+            }
         }
     }
 }
@@ -260,24 +329,44 @@ test "Windows DPAPI stores and restores 4096-byte secret across CredWriteW ceili
 
 @target(os: "macos") @tag("native")
 test "macOS Keychain put/get/delete round-trips with entitlement fallback" {
-    provide { MacosKeychainFfi } {
+    provide { std.sys.Env.Snapshot, MacosKeychainFfi } {
+        // Deterministic FFI input validation executes unconditionally before Security.framework.
+        let nul_ref: [u8; 3] = ['a', 0u8, 'b']
+        let scratch: Vec<u8> = Vec.filled(16, 0u8)
+        let out_slice = scratch.items.slice_mut(0, 16)
+        let out_len = SecSizeOut { value: 0 }
+        assert MacosKeychainFfi.get("", mut out_slice, mut out_len) < 0
+        assert MacosKeychainFfi.get(nul_ref, mut out_slice, mut out_len) < 0
+        assert MacosKeychainFfi.put("", b"val") < 0
+        assert MacosKeychainFfi.put(nul_ref, b"val") < 0
+        assert MacosKeychainFfi.delete("") < 0
+        assert MacosKeychainFfi.delete(nul_ref) < 0
+
         let ref_name = "arahkan-test-kc-${std.perf.now_ns()}"
-        let _ = try macos_keychain_delete(ref_name)
-        macos_keychain_put(ref_name, arahkan.domain.SecretBytes.from_str("sk-macos-test"))?
-        defer { let _ = try macos_keychain_delete(ref_name) }
-        {
-            let got = macos_keychain_get(ref_name)?
-            defer arahkan.domain.SecretBytes.zeroize(move got)
-            assert got.to_str()? == "sk-macos-test"
-        }
-        macos_keychain_delete(ref_name)?
-        match (try macos_keychain_get(ref_name)) {
-            .Err(.NotFound) => ()
-            .Err(_) => assert false
-            .Ok(s) => {
-                arahkan.domain.SecretBytes.zeroize(move s)
-                assert false
+        let put_res = try macos_keychain_put(ref_name, arahkan.domain.SecretBytes.from_str("sk-macos-test"))
+        match put_res {
+            .Ok(()) => {
+                defer { let _ = try macos_keychain_delete(ref_name) }
+                {
+                    let got = macos_keychain_get(ref_name)?
+                    defer arahkan.domain.SecretBytes.zeroize(move got)
+                    assert got.to_str()? == "sk-macos-test"
+                }
+                macos_keychain_delete(ref_name)?
+                match (try macos_keychain_get(ref_name)) {
+                    .Err(.NotFound) => ()
+                    .Err(_) => assert false
+                    .Ok(s) => {
+                        arahkan.domain.SecretBytes.zeroize(move s)
+                        assert false
+                    }
+                }
             }
+            .Err(.AccessDenied) => {
+                // Headless CI runners without an Aqua session deny ad-hoc binary Keychain writes.
+                assert std.sys.Env.var("CI").is_some()
+            }
+            .Err(_) => assert false
         }
     }
 }

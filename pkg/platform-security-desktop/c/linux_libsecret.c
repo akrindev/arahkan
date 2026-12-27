@@ -29,6 +29,7 @@ typedef GHashTable *(*FnHashTableNew)(GHashFunc hash_func, GEqualFunc key_equal_
 typedef int (*FnHashTableInsert)(GHashTable *hash_table, void *key, void *value);
 typedef void (*FnHashTableUnref)(GHashTable *hash_table);
 typedef void (*FnErrorFree)(GError *error);
+typedef const char *(*FnQuarkToString)(uint32_t quark);
 typedef SecretSchema *(*FnSchemaNewv)(const char *name, int32_t flags, GHashTable *attrs);
 typedef void (*FnSchemaUnref)(SecretSchema *schema);
 typedef int (*FnPasswordStorevSync)(
@@ -62,6 +63,7 @@ typedef struct LibSecretSyms {
     GHashFunc str_hash;
     GEqualFunc str_equal;
     FnErrorFree error_free;
+    FnQuarkToString quark_to_string;
     FnSchemaNewv schema_newv;
     FnSchemaUnref schema_unref;
     FnPasswordStorevSync password_storev_sync;
@@ -80,6 +82,60 @@ static void zero_bytes(void *ptr, size_t len) {
     }
 }
 
+static int contains_ascii_ci(const char *haystack, const char *needle) {
+    if (!haystack || !needle) {
+        return 0;
+    }
+    size_t nlen = strlen(needle);
+    if (nlen == 0) {
+        return 1;
+    }
+    for (const char *p = haystack; *p != '\0'; p++) {
+        size_t i = 0;
+        while (i < nlen && p[i] != '\0') {
+            unsigned char a = (unsigned char)p[i];
+            unsigned char b = (unsigned char)needle[i];
+            if (a >= 'A' && a <= 'Z') {
+                a = (unsigned char)(a + 32);
+            }
+            if (b >= 'A' && b <= 'Z') {
+                b = (unsigned char)(b + 32);
+            }
+            if (a != b) {
+                break;
+            }
+            i++;
+        }
+        if (i == nlen) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int32_t map_gerror(const LibSecretSyms *syms, const GError *gerr) {
+    if (!gerr) {
+        return ARAHKAN_LS_UNAVAILABLE;
+    }
+    if (syms && syms->quark_to_string) {
+        const char *domain = syms->quark_to_string(gerr->domain);
+        if (domain) {
+            if (strcmp(domain, "secret-error") == 0 && gerr->code == 2) {
+                return ARAHKAN_LS_ACCESS_DENIED;
+            }
+            if (strcmp(domain, "g-io-error-quark") == 0 && gerr->code == 14) {
+                return ARAHKAN_LS_ACCESS_DENIED;
+            }
+        }
+    }
+    if (contains_ascii_ci(gerr->message, "locked")
+        || contains_ascii_ci(gerr->message, "denied")
+        || contains_ascii_ci(gerr->message, "permission")) {
+        return ARAHKAN_LS_ACCESS_DENIED;
+    }
+    return ARAHKAN_LS_UNAVAILABLE;
+}
+
 static int load_libsecret(LibSecretSyms *out) {
     memset(out, 0, sizeof(*out));
     void *h = dlopen("libsecret-1.so.0", RTLD_LAZY | RTLD_LOCAL);
@@ -93,6 +149,7 @@ static int load_libsecret(LibSecretSyms *out) {
     out->str_hash = (GHashFunc)dlsym(h, "g_str_hash");
     out->str_equal = (GEqualFunc)dlsym(h, "g_str_equal");
     out->error_free = (FnErrorFree)dlsym(h, "g_error_free");
+    out->quark_to_string = (FnQuarkToString)dlsym(h, "g_quark_to_string");
     out->schema_newv = (FnSchemaNewv)dlsym(h, "secret_schema_newv");
     out->schema_unref = (FnSchemaUnref)dlsym(h, "secret_schema_unref");
     out->password_storev_sync = (FnPasswordStorevSync)dlsym(h, "secret_password_storev_sync");
@@ -205,13 +262,14 @@ int32_t arahkan_linux_libsecret_get(
     free(ref_c);
 
     if (gerr) {
+        int32_t err_rc = map_gerror(&syms, gerr);
         syms.error_free(gerr);
         if (pw) {
             zero_bytes(pw, strlen(pw));
             syms.password_free(pw);
         }
         dlclose(syms.handle);
-        return ARAHKAN_LS_UNAVAILABLE;
+        return err_rc;
     }
     if (!pw) {
         dlclose(syms.handle);
@@ -306,9 +364,10 @@ int32_t arahkan_linux_libsecret_put(
     free(ref_c);
 
     if (gerr) {
+        int32_t err_rc = map_gerror(&syms, gerr);
         syms.error_free(gerr);
         dlclose(syms.handle);
-        return ARAHKAN_LS_UNAVAILABLE;
+        return err_rc;
     }
     dlclose(syms.handle);
     return ok ? ARAHKAN_LS_OK : ARAHKAN_LS_UNAVAILABLE;
@@ -345,9 +404,10 @@ int32_t arahkan_linux_libsecret_delete(
     free(ref_c);
 
     if (gerr) {
+        int32_t err_rc = map_gerror(&syms, gerr);
         syms.error_free(gerr);
         dlclose(syms.handle);
-        return ARAHKAN_LS_UNAVAILABLE;
+        return err_rc;
     }
     dlclose(syms.handle);
     return cleared ? ARAHKAN_LS_OK : ARAHKAN_LS_NOT_FOUND;
