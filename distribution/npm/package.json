@@ -1,0 +1,19 @@
+{
+  "name": "arahkan",
+  "version": "0.0.0",
+  "description": "A native AI Gateway that routes requests across accounts and tracks live quota",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/akrindev/arahkan.git"
+  },
+  "homepage": "https://github.com/akrindev/arahkan",
+  "bin": {
+    "arahkan": "cli.cjs"
+  },
+  "files": [
+    "cli.cjs",
+    "native/",
+    "arahkan.toml.example"
+  ]
+}

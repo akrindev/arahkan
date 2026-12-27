@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/arahkan-mark.svg" width="112" height="112" alt="Arahkan logo">
+  <img src="docs/assets/arahkan-mark.png" width="112" height="112" alt="Arahkan's crimson arrow with blood drops">
 </p>
 
 <h1 align="center">Arahkan</h1>
@@ -15,11 +15,24 @@
 
 <p align="center">
   <a href="https://github.com/akrindev/arahkan/releases"><strong>Download Arahkan</strong></a> ·
+  <a href="#install-with-bun">Install with Bun</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#connect-a-client">Connect a client</a>
 </p>
 
-## Download
+## Install with Bun
+
+Install the Gateway CLI from npm using [Bun](https://bun.sh/). The package supports the same platforms listed below.
+
+```sh
+bun add -g arahkan
+arahkan --version
+arahkan --init
+```
+
+`arahkan --init` creates `arahkan.toml` in the current directory. Set `OPENAI_API_KEY` in your terminal as shown in the quick start, then run `arahkan --config arahkan.toml`.
+
+## Download a standalone executable
 
 Open [GitHub Releases](https://github.com/akrindev/arahkan/releases), select the newest Gateway preview, and extract the archive for your platform.
 
@@ -33,7 +46,7 @@ Each archive contains the executable and an `arahkan.toml.example` starter confi
 
 ## Quick start
 
-The starter configuration uses OpenAI and defines a Route called `chat` for `gpt-4.1-mini`. Open a terminal in the extracted folder, supply your API key, and launch the Gateway. The default address is `127.0.0.1:8787`.
+The starter configuration uses OpenAI and defines a Route called `chat` for `gpt-4.1-mini`. The default address is `127.0.0.1:8787`. For a standalone download, open a terminal in the extracted folder and run the commands below. For a Bun install, use the API key assignment and invoke `arahkan --config arahkan.toml` in the directory where you ran `arahkan --init`.
 
 **Linux or macOS**
 

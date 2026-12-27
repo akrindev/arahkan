@@ -3,9 +3,11 @@
 import argparse
 import gzip
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
+import shutil
 import tarfile
 import zipfile
 
@@ -77,7 +79,7 @@ def package(platform: str, binary: Path, output: Path) -> None:
                 bundle.writestr(entry, path.read_bytes(), zipfile.ZIP_DEFLATED, compresslevel=3)
     else:
         with archive.open("wb") as raw:
-            with gzip.GzipFile(filename="", fileobj=raw, mtime=0, compresslevel=3) as compressed:
+            with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=3) as compressed:
                 with tarfile.open(fileobj=compressed, mode="w") as bundle:
                     for name, path, mode in files:
                         entry = tarfile.TarInfo(name)
@@ -103,6 +105,40 @@ def verify(directory: Path) -> None:
     write_text(directory / "SHA256SUMS.txt", "\n".join(checksums) + "\n")
 
 
+def stage_npm(version: str, directory: Path, output: Path) -> None:
+    if not re.fullmatch(r"\d+\.\d+\.\d+-preview\.[1-9][0-9]*", version):
+        raise ValueError("expected a numbered Gateway preview version")
+    verify(directory)
+    output.mkdir(parents=True)
+    source = ROOT / "distribution/npm"
+    manifest = json.loads((source / "package.json").read_text(encoding="utf-8"))
+    manifest["version"] = version
+    write_text(output / "package.json", json.dumps(manifest, indent=2) + "\n")
+    shutil.copyfile(source / "cli.cjs", output / "cli.cjs")
+    shutil.copyfile(ROOT / "docs/examples/arahkan.toml", output / "arahkan.toml.example")
+    shutil.copyfile(ROOT / "LICENSE", output / "LICENSE")
+    shutil.copyfile(ROOT / "README.md", output / "README.md")
+
+    for platform, archive in ARCHIVES.items():
+        name = "arahkan-daemon.exe" if platform == "windows-x64" else "arahkan-daemon"
+        binary = output / "native" / platform / name
+        binary.parent.mkdir(parents=True)
+        if platform == "windows-x64":
+            with zipfile.ZipFile(directory / archive) as bundle:
+                with bundle.open(name) as content, binary.open("wb") as target:
+                    shutil.copyfileobj(content, target)
+        else:
+            with tarfile.open(directory / archive, "r:gz") as bundle:
+                entry = bundle.getmember(name)
+                if not entry.isfile():
+                    raise ValueError(f"expected a regular executable in {archive}")
+                with bundle.extractfile(entry) as content, binary.open("wb") as target:
+                    shutil.copyfileobj(content, target)
+        if binary.stat().st_size == 0:
+            raise ValueError(f"expected a nonempty executable in {archive}")
+        binary.chmod(0o755)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Package tested Gateway preview builds.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -113,13 +149,19 @@ def main() -> None:
     package_parser.add_argument("output", type=Path)
     verify_parser = commands.add_parser("verify")
     verify_parser.add_argument("directory", type=Path)
+    npm_parser = commands.add_parser("stage-npm")
+    npm_parser.add_argument("version")
+    npm_parser.add_argument("directory", type=Path)
+    npm_parser.add_argument("output", type=Path)
     args = parser.parse_args()
     if args.command == "stamp":
         stamp()
     elif args.command == "package":
         package(args.platform, args.binary, args.output)
-    else:
+    elif args.command == "verify":
         verify(args.directory)
+    else:
+        stage_npm(args.version, args.directory, args.output)
 
 
 if __name__ == "__main__":
