@@ -1,0 +1,625 @@
+namespace arahkan.domain
+
+pub const CONTROL_DISCOVERY_SCHEMA_VERSION: u32 = 1
+pub const DEFAULT_PAIR_TTL_SEC: u64 = 300
+pub const MAX_PAIR_TTL_SEC: u64 = 3600
+pub const DEFAULT_SESSION_TTL_SEC: u64 = 3600
+pub const CONTROL_MAX_BODY_BYTES: u64 = 256 * 1024
+
+@derive(Eq, Show)
+pub struct ControlPlaneConfig {
+    pub cors_allow_origins: Vec<str> = []
+    pub allow_private_network: bool = false
+}
+
+// Intentionally omits Show so admin_token cannot leak through formatting.
+@derive(Eq, std.Json)
+pub struct RuntimeDiscoveryV1 {
+    pub schema_version: u32 = CONTROL_DISCOVERY_SCHEMA_VERSION
+    pub host: str
+    pub port: u16
+    pub control_url: str
+    pub admin_token: str
+    pub pid: u64 = 0
+    pub started_at_ms: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SeqConflictResponse {
+    pub error: str = "seq_conflict"
+    pub expected_seq: u64
+    pub latest_seq: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ControlErrorResponse {
+    pub error: str
+    pub message: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ControlHealthResponse {
+    pub status: str = "ok"
+    pub version: str
+    pub seq: u64
+    pub active_profile: str
+    pub host: str
+    pub port: u16
+    pub privacy_mode: bool = false
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct AuthPairRequest {
+    pub ttl_sec: Option<u64> = .None
+}
+
+// Intentionally omits Show so pairing code cannot leak through formatting.
+@derive(Eq, std.Json)
+pub struct AuthPairResponse {
+    pub code: str
+    pub expires_at_ms: u64
+    pub ttl_sec: u64
+    pub ui_url: str
+}
+
+// Intentionally omits Show so pairing code cannot leak through formatting.
+@derive(Eq, std.Json)
+pub struct AuthExchangeRequest {
+    pub code: str
+}
+
+// Intentionally omits Show so access_token cannot leak through formatting.
+@derive(Eq, std.Json)
+pub struct AuthExchangeResponse {
+    pub access_token: str
+    pub token_type: str = "Bearer"
+    pub expires_at_ms: u64
+    pub seq: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProfileResponse {
+    pub seq: u64
+    pub active_profile: str
+    pub available_profiles: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProfileSwitchRequest {
+    pub profile: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MaskedProviderView {
+    pub id: str
+    pub dialect: str
+    pub base_url: str
+    pub auth_kind: str
+    pub default_tier: str
+    pub models: Vec<str> = []
+    pub usage_path: Option<str> = .None
+    pub quota_headers: Option<str> = .None
+    pub has_oauth: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProvidersResponse {
+    pub seq: u64
+    pub providers: Vec<MaskedProviderView> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProviderWriteRequest {
+    pub expected_seq: Option<u64> = .None
+    pub id: str
+    pub dialect: str
+    pub base_url: str
+    pub auth_kind: Option<str> = .None
+    pub default_tier: Option<str> = .None
+    pub usage_path: Option<str> = .None
+    pub models: Option<Vec<str>> = .None
+    pub quota_headers: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MaskedAccountView {
+    pub id: str
+    pub provider_id: str
+    pub label: str
+    pub enabled: bool
+    pub poll_usage: bool
+    pub tier: str
+    pub tags: Vec<str> = []
+    pub monthly_budget_usd: Option<str> = .None
+    pub budget_soft_warning_pct: u8 = DEFAULT_BUDGET_SOFT_WARNING_PCT
+    pub budget_hard_cap: bool = true
+    pub has_oauth: bool = false
+    pub secret_configured: bool = false
+    pub secret_backend: str = "none"
+    pub secret_masked: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AccountsResponse {
+    pub seq: u64
+    pub accounts: Vec<MaskedAccountView> = []
+}
+
+// Intentionally omits Show so write-only secret_value cannot leak through logs or formatting.
+@derive(Eq, std.Json)
+pub struct AccountWriteRequest {
+    pub expected_seq: Option<u64> = .None
+    pub id: str
+    pub provider_id: str
+    pub secret_ref: Option<str> = .None
+    pub secret_value: Option<str> = .None
+    pub label: Option<str> = .None
+    pub enabled: Option<bool> = .None
+    pub poll_usage: Option<bool> = .None
+    pub tier: Option<str> = .None
+    pub tags: Option<Vec<str>> = .None
+    pub monthly_budget_usd: Option<str> = .None
+    pub budget_soft_warning_pct: Option<u8> = .None
+    pub budget_hard_cap: Option<bool> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct AccountToggleRequest {
+    pub enabled: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RouteTargetView {
+    pub account_id: str
+    pub model_id: str
+    pub priority: u32 = std.u32.MAX
+    pub weight: u32 = 1
+    pub is_free_tier: bool = false
+    pub cost_per_million_micro_usd: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RouteView {
+    pub name: str
+    pub strategy: str
+    pub strict_capabilities: bool = false
+    pub connect_timeout_ms: u64 = DEFAULT_CONNECT_TIMEOUT_MS
+    pub idle_timeout_ms: u64 = DEFAULT_IDLE_TIMEOUT_MS
+    pub targets: Vec<RouteTargetView> = []
+    pub tier_pools: Vec<str> = []
+    pub allow_paid_spillover: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RoutesResponse {
+    pub seq: u64
+    pub routes: Vec<RouteView> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RouteTargetInput {
+    pub account_id: str
+    pub model_id: str
+    pub priority: Option<u32> = .None
+    pub weight: Option<u32> = .None
+    pub is_free_tier: Option<bool> = .None
+    pub cost_per_million_micro_usd: Option<u64> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RouteWriteRequest {
+    pub expected_seq: Option<u64> = .None
+    pub name: str
+    pub strategy: Option<str> = .None
+    pub strict_capabilities: Option<bool> = .None
+    pub connect_timeout_ms: Option<u64> = .None
+    pub idle_timeout_ms: Option<u64> = .None
+    pub targets: Option<Vec<RouteTargetInput>> = .None
+    pub tier_pools: Option<Vec<str>> = .None
+    pub allow_paid_spillover: Option<bool> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BudgetsView {
+    pub global_monthly_usd: Option<str> = .None
+    pub soft_warning_pct: u8 = DEFAULT_BUDGET_SOFT_WARNING_PCT
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BudgetsResponse {
+    pub seq: u64
+    pub privacy_redacted: bool = false
+    pub budgets: BudgetsView
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BudgetsWriteRequest {
+    pub expected_seq: Option<u64> = .None
+    pub global_monthly_usd: Option<str> = .None
+    pub clear_global_monthly: bool = false
+    pub soft_warning_pct: Option<u8> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct DeleteRequest {
+    pub expected_seq: Option<u64> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MaskedGatewaySettingsView {
+    pub host: str
+    pub port: u16
+    pub default_profile: str
+    pub privacy_mode: bool
+    pub raw_retention_days: u32
+    pub cors_allow_origins: Vec<str> = []
+    pub allow_private_network: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MaskedConfigResponse {
+    pub seq: u64
+    pub gateway: MaskedGatewaySettingsView
+    pub budgets: BudgetsView
+    pub providers: Vec<MaskedProviderView> = []
+    pub accounts: Vec<MaskedAccountView> = []
+    pub routes: Vec<RouteView> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ConfigPatchRequest {
+    pub expected_seq: Option<u64> = .None
+    pub privacy_mode: Option<bool> = .None
+    pub default_profile: Option<str> = .None
+    pub raw_retention_days: Option<u32> = .None
+    pub cors_allow_origins: Option<Vec<str>> = .None
+    pub allow_private_network: Option<bool> = .None
+}
+
+pub fn secret_backend_kind(secret_ref: str) -> str {
+    let trimmed = secret_ref.trim_view()
+    if trimmed.is_empty() {
+        return "none"
+    }
+    if trimmed.starts_with("env:") {
+        return "env"
+    }
+    if trimmed.starts_with("file:") {
+        return "file"
+    }
+    "store"
+}
+
+pub fn mask_secret_metadata(secret_ref: str) -> str {
+    if secret_ref.trim_view().is_empty() {
+        return ""
+    }
+    "••••••••"
+}
+
+pub fn has_query_credential(query: str) -> bool {
+    if query.is_empty() {
+        return false
+    }
+    let parts = query.split("&")
+    for part in parts {
+        if part.is_empty() {
+            continue
+        }
+        let key_end = match (try part.find("=")).ok() {
+            .Some(pos) => pos
+            .None => part.len()
+        }
+        let key = part[0..key_end].trim()
+        if key.eq_ignore_ascii_case("token")
+            || key.eq_ignore_ascii_case("code")
+            || key.eq_ignore_ascii_case("pair")
+            || key.eq_ignore_ascii_case("bearer")
+            || key.eq_ignore_ascii_case("api_key")
+            || key.eq_ignore_ascii_case("apikey")
+            || key.eq_ignore_ascii_case("access_token")
+            || key.eq_ignore_ascii_case("secret")
+            || key.eq_ignore_ascii_case("auth")
+            || key.eq_ignore_ascii_case("authorization") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_valid_port_digits(port: str) -> bool {
+    if port.is_empty() || port.len() > 5 {
+        return false
+    }
+    for i in 0..port.len() {
+        let b = port.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    let n = (try std.num.parse_u64(port)).ok() ?? 0
+    n >= 1 && n <= 65535
+}
+
+pub fn is_loopback_authority(authority: str) -> bool {
+    if authority == "127.0.0.1" || authority.eq_ignore_ascii_case("localhost") || authority == "[::1]" {
+        return true
+    }
+    if authority.starts_with("127.0.0.1:") {
+        return is_valid_port_digits(authority[10..])
+    }
+    if (try authority.find(":")) is .Ok(separator) && separator == 9
+        && authority[0..separator].eq_ignore_ascii_case("localhost") {
+        return is_valid_port_digits(authority[(separator + 1)..])
+    }
+    if authority.starts_with("[::1]:") {
+        return is_valid_port_digits(authority[6..])
+    }
+    false
+}
+
+pub fn is_loopback_origin(origin: str) -> bool {
+    if !origin.starts_with("http://") {
+        return false
+    }
+    is_loopback_authority(origin[7..])
+}
+
+pub fn is_https_origin(origin: str) -> bool {
+    if !origin.starts_with("https://") || origin.len() <= 8 {
+        return false
+    }
+    let authority = origin[8..]
+    for i in 0..authority.len() {
+        let b = authority.byte(i)
+        if b <= 32 || b >= 127 || b == '/' || b == '?' || b == '#' || b == '@' || b == '\\' {
+            return false
+        }
+    }
+    authority.byte(0) != ':' && authority.byte(0) != '.'
+}
+
+pub fn is_allowed_secret_origin(
+    origin: Option<str>,
+    host: Option<str>,
+    forwarded_proto: Option<str>,
+) -> bool {
+    if origin is .Some(raw_origin) {
+        let trimmed = raw_origin.trim()
+        return is_https_origin(trimmed) || is_loopback_origin(trimmed)
+    }
+    if forwarded_proto is .Some(proto) {
+        if proto.trim().eq_ignore_ascii_case("http") {
+            let h = host ?? ""
+            return is_loopback_authority(h.trim())
+        }
+    }
+    true
+}
+
+pub fn parse_ttl_duration_sec(raw: str) -> Option<u64> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let mult: u64 = 1
+    let num_str = trimmed.clone()
+    if trimmed.ends_with("s") {
+        num_str = trimmed[0..(trimmed.len() - 1)].clone()
+    } else if trimmed.ends_with("m") {
+        mult = 60
+        num_str = trimmed[0..(trimmed.len() - 1)].clone()
+    } else if trimmed.ends_with("h") {
+        mult = 3600
+        num_str = trimmed[0..(trimmed.len() - 1)].clone()
+    }
+    if num_str.is_empty() {
+        return .None
+    }
+    for i in 0..num_str.len() {
+        let b = num_str.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+    }
+    let value = (try std.num.parse_u64(num_str)).ok() ?? return .None
+    if value == 0 || value > MAX_PAIR_TTL_SEC / mult {
+        return .None
+    }
+    let secs = value * mult
+    if secs < 1 || secs > MAX_PAIR_TTL_SEC {
+        return .None
+    }
+    .Some(secs)
+}
+
+pub fn dialect_wire_name(dialect: Dialect) -> str {
+    match dialect {
+        .OpenAiChat => "openai_chat"
+        .OpenAiResponses => "openai_responses"
+        .AnthropicMessages => "anthropic_messages"
+        .Gemini => "gemini"
+    }
+}
+
+pub fn auth_kind_wire_name(kind: AuthKind) -> str {
+    match kind {
+        .Bearer => "bearer"
+        .Basic => "basic"
+        .XApiKey => "x_api_key"
+        .XGoogApiKey => "x_goog_api_key"
+        .None => "none"
+    }
+}
+
+pub fn strategy_wire_name(strategy: RouteStrategy) -> str {
+    match strategy {
+        .PriorityFallback => "priority-fallback"
+        .RoundRobin => "round-robin"
+        .Weighted => "weighted"
+        .LowestLatency => "lowest-latency"
+        .CostAware => "cost-aware"
+        .QuotaAware => "quota-aware"
+    }
+}
+
+pub fn profile_wire_name(profile: RouteProfile) -> str {
+    match profile {
+        .Balanced => "balanced"
+        .FreeFirst => "free-first"
+        .Fastest => "fastest"
+        .CostSaver => "cost-saver"
+    }
+}
+
+pub fn billing_tier_wire_name(tier: BillingTier) -> str {
+    match tier {
+        .Free => "free"
+        .Subscription => "subscription"
+        .PayAsYouGo => "pay-as-you-go"
+        .Local => "local"
+    }
+}
+
+pub fn quota_header_wire_name(parser: QuotaHeaderParser) -> str {
+    match parser {
+        .OpenAi => "openai"
+        .Anthropic => "anthropic"
+        .Disabled => "none"
+    }
+}
+
+pub fn parse_dialect_name(raw: str) -> Option<Dialect> {
+    match raw {
+        "openai_chat" => .Some(.OpenAiChat)
+        "openai_responses" => .Some(.OpenAiResponses)
+        "anthropic_messages" => .Some(.AnthropicMessages)
+        "gemini" => .Some(.Gemini)
+        _ => .None
+    }
+}
+
+pub fn parse_auth_kind_name(raw: str) -> Option<AuthKind> {
+    match raw {
+        "bearer" => .Some(.Bearer)
+        "x_api_key" => .Some(.XApiKey)
+        "x_goog_api_key" => .Some(.XGoogApiKey)
+        "none" => .Some(.None)
+        _ => .None
+    }
+}
+
+pub fn parse_strategy_name(raw: str) -> Option<RouteStrategy> {
+    match raw {
+        "priority-fallback" => .Some(.PriorityFallback)
+        "round-robin" => .Some(.RoundRobin)
+        "weighted" => .Some(.Weighted)
+        "lowest-latency" => .Some(.LowestLatency)
+        "cost-aware" => .Some(.CostAware)
+        "quota-aware" => .Some(.QuotaAware)
+        _ => .None
+    }
+}
+
+pub fn parse_profile_name(raw: str) -> Option<RouteProfile> {
+    match raw {
+        "balanced" => .Some(.Balanced)
+        "free-first" => .Some(.FreeFirst)
+        "fastest" => .Some(.Fastest)
+        "cost-saver" => .Some(.CostSaver)
+        _ => .None
+    }
+}
+
+pub fn parse_billing_tier_name(raw: str) -> Option<BillingTier> {
+    match raw {
+        "free" | "Free" => .Some(.Free)
+        "subscription" | "Subscription" => .Some(.Subscription)
+        "pay-as-you-go" | "PayAsYouGo" => .Some(.PayAsYouGo)
+        "local" | "Local" => .Some(.Local)
+        _ => .None
+    }
+}
+
+pub fn parse_quota_header_name(raw: str) -> Option<QuotaHeaderParser> {
+    match raw {
+        "openai" => .Some(.OpenAi)
+        "anthropic" => .Some(.Anthropic)
+        "none" => .Some(.Disabled)
+        _ => .None
+    }
+}
+
+pub fn all_profile_names() -> Vec<str> {
+    ["balanced", "free-first", "fastest", "cost-saver"]
+}
+
+pub fn mask_provider_view(provider: ProviderConfig) -> MaskedProviderView {
+    MaskedProviderView {
+        id: provider.id.clone(),
+        dialect: dialect_wire_name(provider.dialect),
+        base_url: provider.base_url.clone(),
+        auth_kind: auth_kind_wire_name(provider.auth_kind),
+        default_tier: billing_tier_wire_name(provider.default_tier),
+        models: provider.models.clone(),
+        usage_path: provider.usage_path.clone(),
+        quota_headers: provider.quota_headers.map { move q => quota_header_wire_name(q) },
+        has_oauth: provider.oauth.is_some(),
+    }
+}
+
+pub fn mask_account_view(account: UpstreamAccountConfig, privacy_mode: bool) -> MaskedAccountView {
+    MaskedAccountView {
+        id: account.id.clone(),
+        provider_id: account.provider_id.clone(),
+        label: account.display_label(privacy_mode),
+        enabled: account.enabled,
+        poll_usage: account.poll_usage,
+        tier: billing_tier_wire_name(account.tier),
+        tags: account.tags.clone(),
+        monthly_budget_usd: if privacy_mode { .None } else { account.monthly_budget_usd.clone() },
+        budget_soft_warning_pct: account.budget_soft_warning_pct,
+        budget_hard_cap: account.budget_hard_cap,
+        has_oauth: account.oauth.is_some(),
+        secret_configured: !account.secret_ref.trim_view().is_empty(),
+        secret_backend: secret_backend_kind(account.secret_ref),
+        secret_masked: mask_secret_metadata(account.secret_ref),
+    }
+}
+
+pub fn route_view(route: RouteConfig) -> RouteView {
+    let targets: Vec<RouteTargetView> = []
+    for t in route.targets {
+        targets.push(RouteTargetView {
+            account_id: t.account_id.clone(),
+            model_id: t.model_id.clone(),
+            priority: t.priority,
+            weight: t.weight,
+            is_free_tier: t.is_free_tier,
+            cost_per_million_micro_usd: t.cost_per_million_micro_usd,
+        })
+    }
+    RouteView {
+        name: route.name.clone(),
+        strategy: strategy_wire_name(route.strategy),
+        strict_capabilities: route.strict_capabilities,
+        connect_timeout_ms: route.connect_timeout_ms,
+        idle_timeout_ms: route.idle_timeout_ms,
+        targets,
+        tier_pools: route.tier_policy.pools.clone(),
+        allow_paid_spillover: route.tier_policy.allow_paid_spillover,
+    }
+}
+
+pub fn budgets_view(config: GatewayConfig) -> BudgetsView {
+    if config.privacy_mode {
+        return BudgetsView {
+            global_monthly_usd: .None,
+            soft_warning_pct: config.budgets.soft_warning_pct,
+        }
+    }
+    BudgetsView {
+        global_monthly_usd: config.budgets.global_monthly_usd.clone(),
+        soft_warning_pct: config.budgets.soft_warning_pct,
+    }
+}

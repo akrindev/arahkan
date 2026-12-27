@@ -6,6 +6,9 @@ priv const CODE_LIFETIME_MS: u64 = 300_000
 
 pub shareable service OAuthLogin default OAuthLogin.Off {
     fn control(req: http.Request) -> http.Response
+    fn control_authenticated(_req: http.Request) -> http.Response {
+        http.Response.status_json(404)
+    }
     fn callback(req: http.Request) -> http.Response
     fn poll_due(account_id: str) {}
 }
@@ -366,6 +369,79 @@ priv fn new_login_attempts() -> std.sync.Mutex<Map<str, LoginAttempt>> {
     std.sync.Mutex.new(Map.new<str, LoginAttempt>())
 }
 
+priv fn run_oauth_control(
+    req: http.Request, config: arahkan.domain.GatewayConfig,
+    attempts: std.sync.Mutex<Map<str, LoginAttempt>>, callback_port: u16, redirect_uri: str,
+) -> http.Response needs { OAuthCrypto, OAuthRuntime, QuotaRuntime, UpstreamTransport, SecretStore, std.sys.Clock } {
+    if !allowed_login_origin(config, req) { return login_error(403) }
+    if req.body_bytes().len() > LOGIN_REQUEST_LIMIT { return login_error(413) }
+    let .Ok(input) = try std.json.decode_bytes<LoginCommand>(req.body_bytes()) else { return login_error(400) }
+    let LoginCommand { action, account_id, code, state } = move input
+    defer {
+        zeroize_oauth_text(move code)
+        zeroize_oauth_text(move state)
+    }
+    let .Ok(client) = try oauth_client(config, account_id) else { return login_error(404) }
+    let .Some(account) = config.find_account(account_id) else { return login_error(404) }
+    let label = account.display_label(config.privacy_mode)
+    let now_ns = std.sys.Clock.now()
+
+    match action {
+        "status" => {
+            let view: LoginResponse = std.sync.Mutex.with(attempts, { mut pending =>
+                expire_attempt(mut pending, account_id, now_ns)
+                let .Some(attempt) = pending.get_view(account_id) else {
+                    return LoginResponse { status: "idle" }
+                }
+                attempt_view(attempt)
+            })
+            if view.status != "pending" && view.status != "authorization_required" {
+                if OAuthRuntime.needs_reauth(account_id) {
+                    view.status = "needs_reauth"
+                } else if view.status == "idle" && OAuthRuntime.has_login(account_id) {
+                    view.status = "authenticated"
+                }
+            }
+            login_json(200, move view, label)
+        }
+        "start_code" | "start_device" => {
+            if action == "start_code" && (callback_port == 0 || client.authorize_url.is_none()) {
+                return login_error(409)
+            }
+            if action == "start_device" && client.device_url.is_none() { return login_error(409) }
+            let claimed = std.sync.Mutex.with(attempts, { mut pending =>
+                if pending.get_view(account_id) is .Some(attempt) {
+                    if attempt.phase == .Starting || attempt.phase == .Exchanging { return false }
+                }
+                put_attempt(mut pending, account_id, LoginAttempt { phase: .Starting })
+                true
+            })
+            if !claimed { return login_error(409) }
+            let .Ok(attempt) = try create_login_attempt(client, action, redirect_uri) else {
+                std.sync.Mutex.with(attempts, { mut pending =>
+                    put_attempt(mut pending, account_id, LoginAttempt { phase: .Failed })
+                })
+                return login_error(502)
+            }
+            let view = attempt_view(attempt)
+            std.sync.Mutex.with(attempts, { mut pending => put_attempt(mut pending, account_id, move attempt) })
+            login_json(202, move view, label)
+        }
+        "submit_code" => {
+            if code.is_empty() { return login_error(400) }
+            let claimed = std.sync.Mutex.with(attempts, { mut pending =>
+                claim_code(mut pending, account_id, state, now_ns)
+            })
+            let .Some(attempt) = move claimed else { return login_error(409) }
+            if !exchange_login_code(attempts, config, account_id, redirect_uri, code, move attempt) {
+                return login_error(502)
+            }
+            login_json(200, LoginResponse { status: "authenticated" }, label)
+        }
+        _ => login_error(400)
+    }
+}
+
 pub layer OAuthLogin.Live(
     config: arahkan.domain.GatewayConfig,
     callback_port: u16,
@@ -379,73 +455,13 @@ pub layer OAuthLogin.Live(
         if !control_authorized(config, req) {
             return login_error(401).with_header("WWW-Authenticate", "Bearer")
         }
-        if !allowed_login_origin(config, req) { return login_error(403) }
-        if req.body_bytes().len() > LOGIN_REQUEST_LIMIT { return login_error(413) }
-        let .Ok(input) = try std.json.decode_bytes<LoginCommand>(req.body_bytes()) else { return login_error(400) }
-        let LoginCommand { action, account_id, code, state } = move input
-        defer {
-            zeroize_oauth_text(move code)
-            zeroize_oauth_text(move state)
-        }
-        let .Ok(client) = try oauth_client(config, account_id) else { return login_error(404) }
-        let .Some(account) = config.find_account(account_id) else { return login_error(404) }
-        let label = account.display_label(config.privacy_mode)
-        let now_ns = std.sys.Clock.now()
+        let current = QuotaRuntime.control_view(config)
+        run_oauth_control(req, current.config, attempts, callback_port, redirect_uri)
+    }
 
-        match action {
-            "status" => {
-                let view: LoginResponse = std.sync.Mutex.with(attempts, { mut pending =>
-                    expire_attempt(mut pending, account_id, now_ns)
-                    let .Some(attempt) = pending.get_view(account_id) else {
-                        return LoginResponse { status: "idle" }
-                    }
-                    attempt_view(attempt)
-                })
-                if view.status != "pending" && view.status != "authorization_required" {
-                    if OAuthRuntime.needs_reauth(account_id) {
-                        view.status = "needs_reauth"
-                    } else if view.status == "idle" && OAuthRuntime.has_login(account_id) {
-                        view.status = "authenticated"
-                    }
-                }
-                login_json(200, move view, label)
-            }
-            "start_code" | "start_device" => {
-                if action == "start_code" && (callback_port == 0 || client.authorize_url.is_none()) {
-                    return login_error(409)
-                }
-                if action == "start_device" && client.device_url.is_none() { return login_error(409) }
-                let claimed = std.sync.Mutex.with(attempts, { mut pending =>
-                    if pending.get_view(account_id) is .Some(attempt) {
-                        if attempt.phase == .Starting || attempt.phase == .Exchanging { return false }
-                    }
-                    put_attempt(mut pending, account_id, LoginAttempt { phase: .Starting })
-                    true
-                })
-                if !claimed { return login_error(409) }
-                let .Ok(attempt) = try create_login_attempt(client, action, redirect_uri) else {
-                    std.sync.Mutex.with(attempts, { mut pending =>
-                        put_attempt(mut pending, account_id, LoginAttempt { phase: .Failed })
-                    })
-                    return login_error(502)
-                }
-                let view = attempt_view(attempt)
-                std.sync.Mutex.with(attempts, { mut pending => put_attempt(mut pending, account_id, move attempt) })
-                login_json(202, move view, label)
-            }
-            "submit_code" => {
-                if code.is_empty() { return login_error(400) }
-                let claimed = std.sync.Mutex.with(attempts, { mut pending =>
-                    claim_code(mut pending, account_id, state, now_ns)
-                })
-                let .Some(attempt) = move claimed else { return login_error(409) }
-                if !exchange_login_code(attempts, config, account_id, redirect_uri, code, move attempt) {
-                    return login_error(502)
-                }
-                login_json(200, LoginResponse { status: "authenticated" }, label)
-            }
-            _ => login_error(400)
-        }
+    fn control_authenticated(req: http.Request) -> http.Response {
+        let current = QuotaRuntime.control_view(config)
+        run_oauth_control(req, current.config, attempts, callback_port, redirect_uri)
     }
 
     fn callback(req: http.Request) -> http.Response {

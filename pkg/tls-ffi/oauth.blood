@@ -27,3 +27,11 @@ pub layer OAuthCrypto.AwsLc: arahkan.gateway.OAuthCrypto needs { TlsFfi } {
         }
     }
 }
+
+pub layer ControlCrypto.AwsLc: arahkan.gateway.ControlCrypto needs { TlsFfi } {
+    fn random_token() -> str fails { arahkan.gateway.ControlCryptoError } {
+        let entropy = random_bytes(32) catch { _ => fail .Unavailable }
+        defer arahkan.domain.zeroize_bytes(mut entropy)
+        std.enc.base64_str(entropy.view_of(), .UrlNoPad)
+    }
+}

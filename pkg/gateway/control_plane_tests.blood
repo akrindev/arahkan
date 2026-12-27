@@ -1,0 +1,82 @@
+namespace arahkan.gateway
+
+@tag("native")
+test "Control Plane exchanges a pairing code once and revokes the session on logout" {
+    let cfg = arahkan.domain.GatewayConfig.default()
+    provide {
+        std.sys.Clock.Test, std.sys.MemFs, http.SseHub.None, SecretStore.Memory(), UpstreamTransport.Memory(), QuotaRuntime.Off, OAuthLogin.Off, OAuthRuntime.Off,
+        ControlCrypto.Memory("control"), ControlPlane.Live(cfg, "admin-token", "http://127.0.0.1:8787", .None),
+        GatewayExchange(cfg),
+    } {
+        let pair_path = "/api/v1/auth/pair"
+        let exchange_path = "/api/v1/auth/exchange"
+        let health_path = "/api/v1/health"
+        assert http.call_exchange(http.TestReq.get(health_path)).status == 401
+        assert http.call_exchange(http.TestReq.post(pair_path)).status == 401
+        let pair_response = http.call_exchange(http.TestReq.post(pair_path).bearer("admin-token"))
+        assert pair_response.status == 200
+        let pair = pair_response.json<arahkan.domain.AuthPairResponse>()?
+        assert pair.ui_url == "http://127.0.0.1:8787/#pair=${pair.code}"
+        let request = arahkan.domain.AuthExchangeRequest { code: pair.code.clone() }
+        let exchanged = http.call_exchange(http.TestReq.post(exchange_path).body_json(std.json.encode(request)))
+        assert exchanged.status == 200
+        let session = exchanged.json<arahkan.domain.AuthExchangeResponse>()?
+        assert http.call_exchange(http.TestReq.post(exchange_path).body_json(std.json.encode(request))).status == 401
+        assert http.call_exchange(http.TestReq.get(health_path).bearer(session.access_token)).status == 200
+        assert http.call_exchange(http.TestReq.post(pair_path).bearer(session.access_token)).status == 401
+        assert http.call_exchange(http.TestReq.get("/api/v1/health?token=secret").bearer(session.access_token)).status == 400
+        let logout = http.call_exchange(http.TestReq.post("/api/v1/auth/logout").bearer(session.access_token))
+        assert logout.status == 204
+        assert http.call_exchange(http.TestReq.get(health_path).bearer(session.access_token)).status == 401
+    }
+}
+
+@tag("native")
+test "Control Plane reports stale writes and publishes the committed sequence with privacy redaction" {
+    let cfg = quota_test_config()?
+    let rt = RouterRuntime.from_config(cfg)
+    let quota_rt = RouterRuntime.share(rt)
+    provide {
+        std.sys.Clock.Test, std.sys.MemFs, SecretStore.Memory(), UpstreamTransport.Memory(),
+        OAuthRuntime.Off, OAuthLogin.Off, arahkan.ledger.QuotaStore.Memory(),
+        WidgetSnapshotSink.Memory(), http.SseHub.None,
+        QuotaRuntime.Live(cfg, move quota_rt, arahkan.quota.compiled_in_limit_feed()),
+        ControlCrypto.Memory("test"), ControlPlane.Live(cfg, "admin", "http://127.0.0.1:8787", .Some("arahkan.toml")),
+        GatewayExchangeWithRuntime(cfg, move rt),
+    } {
+        let current_response = http.call_exchange(http.TestReq.get("/api/v1/config").bearer("admin"))
+        assert current_response.status == 200
+        let current = current_response.json<arahkan.domain.MaskedConfigResponse>()?
+        let profile_response = http.call_exchange(http.TestReq.put("/api/v1/profile").bearer("admin")
+            .body_json(r#"{"profile":"fastest"}"#))
+        assert profile_response.status == 200
+        let profile = profile_response.json<arahkan.domain.ProfileResponse>()?
+        assert profile.active_profile == "fastest"
+        assert profile.seq > current.seq
+        let stale = http.call_exchange(http.TestReq.put("/api/v1/config").bearer("admin")
+            .json(arahkan.domain.ConfigPatchRequest { expected_seq: .Some(current.seq), privacy_mode: .Some(true) }))
+        assert stale.status == 409
+        assert stale.json<arahkan.domain.SeqConflictResponse>()?.latest_seq == profile.seq
+        let deleted = http.call_exchange(http.TestReq.delete("/api/v1/providers/missing").bearer("admin")
+            .json(arahkan.domain.DeleteRequest { expected_seq: .Some(current.seq) }))
+        assert deleted.status == 409
+        let saved = http.call_exchange(http.TestReq.put("/api/v1/config").bearer("admin")
+            .json(arahkan.domain.ConfigPatchRequest { expected_seq: .Some(profile.seq), privacy_mode: .Some(true) }))
+        assert saved.status == 200
+        let next = saved.json<arahkan.domain.MaskedConfigResponse>()?
+        assert next.seq > profile.seq
+        assert next.gateway.privacy_mode
+        assert arahkan.domain.parse_config(std.sys.Fs.read_text("arahkan.toml")?)?.privacy_mode
+        let snapshot = http.call_exchange(http.TestReq.get("/api/v1/snapshot").bearer("admin"))
+        let redacted = snapshot.json<arahkan.quota.SnapshotV1>()?
+        assert redacted.seq == next.seq
+        assert redacted.privacy_redacted
+        let events = http.call_exchange(http.TestReq.get("/api/v1/events").bearer("admin"))
+        assert events.body_text()?.contains(r#""privacy_redacted":true"#)
+        let denied = http.call_exchange(http.TestReq.put("/api/v1/accounts").bearer("admin")
+            .header("Origin", "http://dashboard.example")
+            .body_json(r#"{"id":"first","provider_id":"openai","secret_value":"private"}"#))
+        assert denied.status == 403
+        assert !denied.body_text()?.contains("private")
+    }
+}

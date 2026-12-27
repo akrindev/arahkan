@@ -52,9 +52,10 @@ priv const PRUNE_INTERVAL_MS: u64 = 3_600_000
 
 priv fn run_maintenance_loop(
     move stop_rx: std.sync.Receiver<()>,
-    raw_retention_days: u32,
+    startup_config: arahkan.domain.GatewayConfig,
 ) needs {
     arahkan.gateway.QuotaRuntime,
+    arahkan.gateway.ControlPlane,
     arahkan.ledger.QuotaStore,
     std.sys.Clock,
 } {
@@ -64,11 +65,13 @@ priv fn run_maintenance_loop(
         match stop_rx.recv_timeout(MAINTENANCE_TICK_NS) {
             .Err(.Timeout) => {
                 arahkan.gateway.QuotaRuntime.flush_due()
+                arahkan.gateway.ControlPlane.expire()
                 let now_ms = arahkan.gateway.wall_ms()
                 if now_ms >= last_prune_ms && (now_ms - last_prune_ms) >= PRUNE_INTERVAL_MS {
                     last_prune_ms = now_ms
                     let ts_i = if now_ms > std.i64.MAX.to_u64() { std.i64.MAX } else { now_ms.to_i64() }
-                    let _ = arahkan.ledger.QuotaStore.prune_expired(ts_i, raw_retention_days) catch {
+                    let current = arahkan.gateway.QuotaRuntime.control_view(startup_config)
+                    let _ = arahkan.ledger.QuotaStore.prune_expired(ts_i, current.config.raw_retention_days) catch {
                         arahkan.ledger.QuotaStoreError.Database(_)
                             | arahkan.ledger.QuotaStoreError.InvalidInput
                             | arahkan.ledger.QuotaStoreError.Closed
@@ -168,14 +171,20 @@ priv fn run_callback_listener(
 priv fn serve_daemon_inner(
     config: arahkan.domain.GatewayConfig,
     feed: arahkan.quota.LimitFeedV1,
+    config_path: Option<str>,
 ) -> u8 needs {
     arahkan.gateway.UpstreamTransport,
     arahkan.gateway.SecretStore,
     arahkan.gateway.OAuthCrypto,
+    arahkan.gateway.ControlCrypto,
+    arahkan.gateway.RuntimeFileAcl,
+    std.sys.Env,
+    std.sys.Process,
     arahkan.ledger.QuotaStore,
     arahkan.gateway.WidgetSnapshotSink,
     http.SseHub,
     std.sys.Net,
+    std.sys.Fs,
     std.sys.Poll,
     std.sys.Clock,
     std.sys.Signals,
@@ -184,6 +193,26 @@ priv fn serve_daemon_inner(
 } {
     let host = config.host.clone()
     let port = config.port
+    let runtime_path: Option<str> = if host == "127.0.0.1" {
+        let path = if config.runtime_path.is_some() { config.runtime_path.clone() } else { arahkan.gateway.default_runtime_path() }
+        if path.is_none() {
+            std.sys.Stdio.eprintln("arahkan-daemon: no runtime discovery path is available")
+            return 1u8
+        }
+        path
+    } else {
+        .None
+    }
+    let admin_token = if runtime_path.is_some() {
+        let .Ok(token) = try arahkan.gateway.ControlCrypto.random_token() else {
+            std.sys.Stdio.eprintln("arahkan-daemon: failed to generate a Control Plane admin token")
+            return 1u8
+        }
+        token
+    } else {
+        ""
+    }
+    defer arahkan.gateway.zeroize_oauth_text(move admin_token)
     let callback_binding: (Option<std.os.Fd>, u16) = if needs_oauth_callback(config) {
         match try arahkan.gateway.open_oauth_callback() {
             .Ok((listener, actual_port)) => (.Some(move listener), actual_port)
@@ -206,17 +235,17 @@ priv fn serve_daemon_inner(
             arahkan.gateway.OAuthRuntime.Live(config),
             arahkan.gateway.QuotaRuntime.Live(config, move rt_q, feed),
             arahkan.gateway.OAuthLogin.Live(config, callback_port),
+            arahkan.gateway.ControlPlane.Live(config, admin_token, "http://127.0.0.1:$port", config_path),
             arahkan.gateway.GatewayExchangeWithRuntime(config, move rt),
         } {
             let stop_ch: std.sync.Channel<()> = std.sync.Channel.new(1)
             let stop_sink = stop_ch.sink()
-            let retention_days = config.raw_retention_days
             let cfg_err: Option<arahkan.domain.ConfigError> = .None
             let io_err: Option<std.sys.IoError> = .None
             let conflict_msg: Option<str> = .None
             stop_ch.with_receiver { rx =>
                 scope {
-                    let maint = fork { run_maintenance_loop(rx.share(), retention_days) }
+                    let maint = fork { run_maintenance_loop(rx.share(), config) }
                     let poller = fork { run_poll_loop(rx.share()) }
                     let callback = fork { run_callback_listener(callback_socket.share(), rx) }
                     let oauth_tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
@@ -228,9 +257,7 @@ priv fn serve_daemon_inner(
                         }
                     }
                     try {
-                        let listener = arahkan.gateway.bind_address(host, port)?
-                        std.sys.Stdio.eprintln("arahkan-daemon: listening on http://${host}:${port}")
-                        arahkan.gateway.serve_listener(move listener)?
+                        run_control_listener(host, port, runtime_path, admin_token)?
                     } catch {
                         arahkan.domain.ConfigError { path, message, line, col } => {
                             cfg_err = .Some(arahkan.domain.ConfigError { path, message, line, col })
@@ -238,8 +265,9 @@ priv fn serve_daemon_inner(
                         std.sys.IoError { kind, path } => {
                             io_err = .Some(std.sys.IoError { kind, path })
                         }
-                        err => {
-                            conflict_msg = .Some("$err")
+                        _ => {
+                            std.sys.Stdio.eprintln("arahkan-daemon: could not start or serve the Control Plane")
+                            result_code = 1u8
                         }
                     }
                     std.sync.Sink.close(stop_sink)
@@ -260,7 +288,7 @@ priv fn serve_daemon_inner(
                 fail err
             }
             if conflict_msg is .Some(msg) {
-                std.sys.Stdio.eprintln("arahkan-daemon: route conflict: $msg")
+                std.sys.Stdio.eprintln("arahkan-daemon: $msg")
                 result_code = 1u8
             }
         }
@@ -280,10 +308,15 @@ priv fn serve_daemon_inner(
 priv fn run_with_widget_sink(
     config: arahkan.domain.GatewayConfig,
     feed: arahkan.quota.LimitFeedV1,
+    config_path: Option<str>,
 ) -> u8 needs {
     arahkan.gateway.UpstreamTransport,
     arahkan.gateway.SecretStore,
     arahkan.gateway.OAuthCrypto,
+    arahkan.gateway.ControlCrypto,
+    arahkan.gateway.RuntimeFileAcl,
+    std.sys.Env,
+    std.sys.Process,
     arahkan.ledger.QuotaStore,
     http.SseHub,
     std.sys.Fs,
@@ -298,7 +331,7 @@ priv fn run_with_widget_sink(
         .Some(wp) if !wp.is_empty() => {
             try {
                 provide { arahkan.gateway.WidgetSnapshotSink.File(wp) } {
-                    return serve_daemon_inner(config, feed)
+                    return serve_daemon_inner(config, feed, config_path)
                 }
             } catch {
                 err => {
@@ -309,7 +342,7 @@ priv fn run_with_widget_sink(
         }
         _ => {
             provide { arahkan.gateway.WidgetSnapshotSink.Noop } {
-                serve_daemon_inner(config, feed)
+                serve_daemon_inner(config, feed, config_path)
             }
         }
     }
@@ -318,12 +351,17 @@ priv fn run_with_widget_sink(
 priv fn run_daemon_in_current_sqlite(
     config: arahkan.domain.GatewayConfig,
     feed: arahkan.quota.LimitFeedV1,
+    config_path: Option<str>,
 ) -> u8 needs {
     sql.Db,
     sql.sqlite.Sqlite,
     arahkan.gateway.UpstreamTransport,
     arahkan.gateway.SecretStore,
     arahkan.gateway.OAuthCrypto,
+    arahkan.gateway.ControlCrypto,
+    arahkan.gateway.RuntimeFileAcl,
+    std.sys.Env,
+    std.sys.Process,
     http.SseHub,
     std.sys.Fs,
     std.sys.Net,
@@ -344,7 +382,7 @@ priv fn run_daemon_in_current_sqlite(
         scope {
             let writer = fork { try arahkan.ledger.run_sqlite_writer(rx.share()) }
             provide { arahkan.ledger.QuotaStore.Sqlite(move body_sink) } {
-                exit_code = run_with_widget_sink(config, feed)
+                exit_code = run_with_widget_sink(config, feed, config_path)
             }
             shut_res = try arahkan.ledger.shutdown_writer_sink(shutdown_sink)
             std.sync.Sink.release(move shutdown_sink)
@@ -364,10 +402,15 @@ priv fn run_daemon_in_current_sqlite(
 priv fn run_daemon_server(
     config: arahkan.domain.GatewayConfig,
     feed: arahkan.quota.LimitFeedV1,
+    config_path: Option<str>,
 ) -> u8 needs {
     arahkan.gateway.UpstreamTransport,
     arahkan.gateway.SecretStore,
     arahkan.gateway.OAuthCrypto,
+    arahkan.gateway.ControlCrypto,
+    arahkan.gateway.RuntimeFileAcl,
+    std.sys.Env,
+    std.sys.Process,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Poll,
@@ -383,12 +426,12 @@ priv fn run_daemon_server(
             match config.ledger_path {
                 .Some(lp) if !lp.is_empty() => {
                     provide { sql.sqlite.Open(lp, .{}) } {
-                        exit_code = run_daemon_in_current_sqlite(config, feed)?
+                        exit_code = run_daemon_in_current_sqlite(config, feed, config_path)?
                     }
                 }
                 _ => {
                     provide { sql.sqlite.Memory } {
-                        exit_code = run_daemon_in_current_sqlite(config, feed)?
+                        exit_code = run_daemon_in_current_sqlite(config, feed, config_path)?
                     }
                 }
             }
@@ -482,12 +525,18 @@ pub fn main() -> u8 {
             arahkan.tls_ffi.TlsFfi,
             arahkan.platform_security_desktop.MacosKeychainFfi,
             arahkan.platform_security_desktop.WinDpapiFfi,
+            arahkan.platform_security_desktop.WinAclFfi,
+            arahkan.platform_security_desktop.RuntimeFileAcl.Platform,
             arahkan.platform_security_desktop.LinuxLibSecretFfi,
             arahkan.platform_security_desktop.SecretStore.Platform(move secret_cfg),
             arahkan.tls_ffi.TlsTransport.Rustls(tls_cfg.clone()),
             arahkan.tls_ffi.OAuthCrypto.AwsLc,
+            arahkan.tls_ffi.ControlCrypto.AwsLc,
             arahkan.gateway.UpstreamTransport.Live(tls_cfg),
         } {
+            if args.len() > 0 && (args[0] == "pair" || args[0] == "ui") {
+                return run_pair_command(args, config)
+            }
             let feed = try {
                 arahkan.gateway.load_limit_feed(config)?
             } catch {
@@ -496,7 +545,7 @@ pub fn main() -> u8 {
                     return 1u8
                 }
             }
-            run_daemon_server(config, feed)
+            run_daemon_server(config, feed, config_path)
         }
     }
 }

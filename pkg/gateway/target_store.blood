@@ -1,0 +1,292 @@
+namespace arahkan.gateway
+
+@derive(Copy, Eq, Show)
+pub enum TargetStoreError {
+    NotFound
+    AlreadyExists
+    InvalidTarget
+    StateIsolationViolation
+    IoFailed
+}
+
+pub shareable service GatewayTargetStore {
+    fn list() -> Vec<arahkan.domain.GatewayTarget>
+    fn get(id: str) -> Option<arahkan.domain.GatewayTarget>
+    fn active_id() -> Option<str>
+    fn set_active(id: str) fails { TargetStoreError }
+    fn upsert(target: arahkan.domain.GatewayTarget) fails { TargetStoreError }
+    fn remove(id: str) fails { TargetStoreError }
+}
+
+@derive(Eq, Show, std.Json)
+priv struct TargetStoreFileV1 {
+    priv schema_version: u32 = 1
+    priv active_id: Option<str> = .None
+    priv targets: Vec<arahkan.domain.GatewayTarget> = []
+}
+
+priv fn same_nonempty(a: str, b: str) -> bool {
+    let ta = a.trim_view()
+    let tb = b.trim_view()
+    !ta.is_empty() && ta == tb
+}
+
+priv fn target_paths(target: arahkan.domain.GatewayTarget) -> Vec<str> {
+    let paths: Vec<str> = []
+    let configured = [target.ledger_path.clone(), target.widget_snapshot_path.clone(), target.config_path.clone()]
+    for raw in move configured {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            let normalized = std.path.normalize(trimmed)
+            paths.push(move normalized)
+        }
+    }
+    paths
+}
+
+pub fn check_target_isolation(
+    existing: [arahkan.domain.GatewayTarget],
+    candidate: arahkan.domain.GatewayTarget,
+) fails { TargetStoreError } {
+    let candidate_paths = target_paths(candidate)
+    for other in existing {
+        if other.id == candidate.id {
+            continue
+        }
+        if same_nonempty(other.credential_secret_ref, candidate.credential_secret_ref) {
+            fail .StateIsolationViolation
+        }
+        for path in target_paths(other) {
+            for existing_path in candidate_paths {
+                if existing_path == path || (std.os.target() is .Windows && existing_path.eq_ignore_ascii_case(path)) {
+                    fail .StateIsolationViolation
+                }
+            }
+        }
+    }
+}
+
+priv fn find_target_index(targets: [arahkan.domain.GatewayTarget], id: str) -> Option<u64> {
+    for i in 0..targets.len() {
+        if targets[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn validate_and_upsert(
+    mut state: TargetStoreFileV1,
+    target: arahkan.domain.GatewayTarget,
+) fails { TargetStoreError } {
+    let _ = try {
+        arahkan.domain.GatewayTarget.validate(target)?
+    } catch {
+        arahkan.domain.ConfigError { .. } => fail .InvalidTarget
+    }
+    check_target_isolation(state.targets.view_of(), target)?
+    if find_target_index(state.targets.view_of(), target.id) is .Some(idx) {
+        state.targets[idx] = target.clone()
+    } else {
+        state.targets.push(target.clone())
+    }
+    if state.active_id.is_none() {
+        state.active_id = .Some(target.id.clone())
+    }
+}
+
+priv fn remove_target_entry(mut state: TargetStoreFileV1, id: str) fails { TargetStoreError } {
+    let .Some(idx) = find_target_index(state.targets.view_of(), id) else {
+        fail .NotFound
+    }
+    let next: Vec<arahkan.domain.GatewayTarget> = []
+    for i in 0..state.targets.len() {
+        if i != idx {
+            next.push(state.targets[i].clone())
+        }
+    }
+    state.targets = move next
+    if state.active_id == .Some(id.clone()) {
+        state.active_id = if state.targets.is_empty() {
+            .None
+        } else {
+            .Some(state.targets[0].id.clone())
+        }
+    }
+}
+
+priv fn release_target_store(move store: std.sync.Shared<std.sync.Mutex<TargetStoreFileV1>>) {
+    std.sync.Shared.release_mutex<TargetStoreFileV1>(move store)
+}
+
+pub layer GatewayTargetStore.Memory(): GatewayTargetStore {
+    let store: std.sync.Shared<std.sync.Mutex<TargetStoreFileV1>> = std.sync.Shared.new_mutex(TargetStoreFileV1 {})
+    defer release_target_store(move store)
+
+    fn list() -> Vec<arahkan.domain.GatewayTarget> {
+        std.sync.Shared.with_mutex<TargetStoreFileV1, Vec<arahkan.domain.GatewayTarget>>(store, { st =>
+            st.targets.clone()
+        })
+    }
+
+    fn get(id: str) -> Option<arahkan.domain.GatewayTarget> {
+        std.sync.Shared.with_mutex<TargetStoreFileV1, Option<arahkan.domain.GatewayTarget>>(store, { st =>
+            match find_target_index(st.targets.view_of(), id) {
+                .Some(idx) => .Some(st.targets[idx].clone())
+                .None => .None
+            }
+        })
+    }
+
+    fn active_id() -> Option<str> {
+        std.sync.Shared.with_mutex<TargetStoreFileV1, Option<str>>(store, { st =>
+            st.active_id.clone()
+        })
+    }
+
+    fn set_active(id: str) fails { TargetStoreError } {
+        std.sync.Shared.with_mutex<TargetStoreFileV1, Result<(), TargetStoreError>>(store, { mut st =>
+            if find_target_index(st.targets.view_of(), id).is_none() {
+                return .Err(.NotFound)
+            }
+            st.active_id = .Some(id.clone())
+            .Ok(())
+        })?
+    }
+
+    fn upsert(target: arahkan.domain.GatewayTarget) fails { TargetStoreError } {
+        std.sync.Shared.with_mutex<TargetStoreFileV1, Result<(), TargetStoreError>>(store, { mut st =>
+            try validate_and_upsert(mut st, target)
+        })?
+    }
+
+    fn remove(id: str) fails { TargetStoreError } {
+        std.sync.Shared.with_mutex<TargetStoreFileV1, Result<(), TargetStoreError>>(store, { mut st =>
+            try remove_target_entry(mut st, id)
+        })?
+    }
+}
+
+priv fn load_target_store_file(path: str) -> TargetStoreFileV1 needs { std.sys.Fs } fails { TargetStoreError } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => fail .IoFailed
+    }
+    if !exists {
+        return TargetStoreFileV1 {}
+    }
+    let raw = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, 1024 * 1024)?
+    } catch {
+        std.sys.IoError { .. } => fail .IoFailed
+    }
+    let decoded = std.json.decode_bytes<TargetStoreFileV1>(raw.view_of()) catch {
+        std.json.Bad { .. } => fail .IoFailed
+    }
+    if decoded.schema_version != 1 {
+        fail .IoFailed
+    }
+    let checked = TargetStoreFileV1 {}
+    for target in decoded.targets {
+        if find_target_index(checked.targets.view_of(), target.id).is_some() {
+            fail .AlreadyExists
+        }
+        validate_and_upsert(mut checked, target)?
+    }
+    if decoded.active_id is .Some(active) {
+        if find_target_index(checked.targets.view_of(), active).is_none() { fail .InvalidTarget }
+        checked.active_id = .Some(active.clone())
+    }
+    checked
+}
+
+priv fn save_target_store_file(path: str, state: TargetStoreFileV1) needs { std.sys.Fs } fails { TargetStoreError } {
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch {
+            std.sys.IoError { .. } => fail .IoFailed
+        }
+    }
+    let encoded = std.bytes.of_str(std.json.encode(state))
+    if encoded.len() > 1024 * 1024 {
+        fail .IoFailed
+    }
+    std.sys.Fs.write(path, encoded) catch {
+        std.sys.IoError { .. } => fail .IoFailed
+    }
+}
+
+priv fn open_target_store_state(path: str) -> std.sync.Shared<std.sync.Mutex<TargetStoreFileV1>> needs { std.sys.Fs } fails { TargetStoreError } {
+    let initial = load_target_store_file(path)?
+    std.sync.Shared.new_mutex(move initial)
+}
+
+pub layer GatewayTargetStore.File(path: str): GatewayTargetStore needs { std.sys.Fs } fails { TargetStoreError } {
+    let store: std.sync.Shared<std.sync.Mutex<TargetStoreFileV1>> = open_target_store_state(path)?
+    defer release_target_store(move store)
+
+    fn list() -> Vec<arahkan.domain.GatewayTarget> {
+        std.sync.Shared.with_mutex<TargetStoreFileV1, Vec<arahkan.domain.GatewayTarget>>(store, { st =>
+            st.targets.clone()
+        })
+    }
+
+    fn get(id: str) -> Option<arahkan.domain.GatewayTarget> {
+        std.sync.Shared.with_mutex<TargetStoreFileV1, Option<arahkan.domain.GatewayTarget>>(store, { st =>
+            match find_target_index(st.targets.view_of(), id) {
+                .Some(idx) => .Some(st.targets[idx].clone())
+                .None => .None
+            }
+        })
+    }
+
+    fn active_id() -> Option<str> {
+        std.sync.Shared.with_mutex<TargetStoreFileV1, Option<str>>(store, { st =>
+            st.active_id.clone()
+        })
+    }
+
+    fn set_active(id: str) fails { TargetStoreError } {
+        std.sync.Shared.with_mutex<TargetStoreFileV1, Result<(), TargetStoreError>>(store, { mut st =>
+            if find_target_index(st.targets.view_of(), id).is_none() {
+                return .Err(.NotFound)
+            }
+            let next = st.clone()
+            next.active_id = .Some(id.clone())
+            if (try save_target_store_file(path, next)) is .Err(e) {
+                return .Err(e)
+            }
+            st = move next
+            .Ok(())
+        })?
+    }
+
+    fn upsert(target: arahkan.domain.GatewayTarget) fails { TargetStoreError } {
+        std.sync.Shared.with_mutex<TargetStoreFileV1, Result<(), TargetStoreError>>(store, { mut st =>
+            let next = st.clone()
+            if (try validate_and_upsert(mut next, target)) is .Err(e) {
+                return .Err(e)
+            }
+            if (try save_target_store_file(path, next)) is .Err(e) {
+                return .Err(e)
+            }
+            st = move next
+            .Ok(())
+        })?
+    }
+
+    fn remove(id: str) fails { TargetStoreError } {
+        std.sync.Shared.with_mutex<TargetStoreFileV1, Result<(), TargetStoreError>>(store, { mut st =>
+            let next = st.clone()
+            if (try remove_target_entry(mut next, id)) is .Err(e) {
+                return .Err(e)
+            }
+            if (try save_target_store_file(path, next)) is .Err(e) {
+                return .Err(e)
+            }
+            st = move next
+            .Ok(())
+        })?
+    }
+}

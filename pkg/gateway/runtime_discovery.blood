@@ -1,0 +1,232 @@
+namespace arahkan.gateway
+
+pub const RUNTIME_DISCOVERY_MAX_BYTES: u64 = 64 * 1024
+
+@derive(Copy, Eq, Show)
+pub enum ControlCryptoError {
+    Unavailable
+}
+
+pub shareable service ControlCrypto default ControlCrypto.Off {
+    fn random_token() -> str fails { ControlCryptoError }
+}
+
+pub layer ControlCrypto.Off: ControlCrypto {
+    fn random_token() -> str fails { ControlCryptoError } {
+        fail .Unavailable
+    }
+}
+
+priv struct MemoryCryptoState {
+    priv seed: str
+    priv counter: u64
+}
+
+priv fn release_memory_crypto(move state: std.sync.Shared<std.sync.Mutex<MemoryCryptoState>>) {
+    std.sync.Shared.release_mutex<MemoryCryptoState>(move state)
+}
+
+priv fn new_memory_crypto_state(seed: str) -> std.sync.Shared<std.sync.Mutex<MemoryCryptoState>> {
+    std.sync.Shared.new_mutex(MemoryCryptoState { seed: seed.clone(), counter: 0 })
+}
+
+pub layer ControlCrypto.Memory(seed: str): ControlCrypto {
+    let state: std.sync.Shared<std.sync.Mutex<MemoryCryptoState>> = new_memory_crypto_state(seed)
+    defer release_memory_crypto(move state)
+
+    fn random_token() -> str fails { ControlCryptoError } {
+        std.sync.Shared.with_mutex<MemoryCryptoState, str>(state, { mut st =>
+            st.counter += 1
+            "tok-${st.seed}-${st.counter}"
+        })
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum RuntimeFileError {
+    InvalidPath
+    InsecurePermissions
+    InvalidFormat
+    IoFailed
+}
+
+pub shareable service RuntimeFileAcl default RuntimeFileAcl.Noop {
+    fn write_owner_only(path: str, content: [u8]) fails { RuntimeFileError }
+}
+
+pub layer RuntimeFileAcl.Noop: RuntimeFileAcl {
+    fn write_owner_only(_path: str, _content: [u8]) fails { RuntimeFileError } { fail .InsecurePermissions }
+}
+
+pub fn default_runtime_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("ARAHKAN_RUNTIME_PATH") is .Some(explicit) {
+        let trimmed = explicit.trim()
+        if !trimmed.is_empty() {
+            return .Some(trimmed)
+        }
+    }
+    if std.os.target() is .MacOs {
+        if std.sys.Env.var("HOME") is .Some(home) {
+            let h = home.trim()
+            if !h.is_empty() {
+                return .Some(std.path.join(h, "Library/Application Support/Arahkan/runtime.json"))
+            }
+        }
+        return .None
+    }
+    if std.os.target() is .Windows {
+        if std.sys.Env.var("LOCALAPPDATA") is .Some(local) {
+            let dir = local.trim()
+            if !dir.is_empty() {
+                return .Some(std.path.join(dir, "Arahkan/runtime.json"))
+            }
+        }
+        return .None
+    }
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(run_dir) {
+        let r = run_dir.trim()
+        if !r.is_empty() {
+            return .Some(std.path.join(r, "arahkan/runtime.json"))
+        }
+    }
+    if std.sys.Env.var("XDG_STATE_HOME") is .Some(state_dir) {
+        let s = state_dir.trim()
+        if !s.is_empty() {
+            return .Some(std.path.join(s, "arahkan/runtime.json"))
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let h = home.trim()
+        if !h.is_empty() {
+            return .Some(std.path.join(h, ".local/state/arahkan/runtime.json"))
+        }
+    }
+    .None
+}
+
+priv fn ensure_runtime_parent_dir(path: str) needs { std.sys.Fs } fails { RuntimeFileError } {
+    let flavor = std.path.host_flavor()
+    let parent_opt = std.path.parent_view_in(flavor, path)
+    let .Some(parent) = parent_opt else { return }
+    if parent.is_empty() || parent == "." || parent == "/" {
+        return
+    }
+    let exists = try {
+        std.sys.Fs.exists(parent)?
+    } catch {
+        std.sys.IoError { .. } => fail .IoFailed
+    }
+    if !exists {
+        try {
+            std.sys.Fs.create_dir_mode(parent, 0o700u32)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .Exists {
+                    return
+                }
+                std.sys.Fs.make_dir_all(parent) catch {
+                    std.sys.IoError { .. } => fail .IoFailed
+                }
+            }
+        }
+    }
+}
+
+priv fn remove_stale_or_permissive_posix(path: str) needs { std.sys.Fs } fails { RuntimeFileError } {
+    if std.os.target() is .Windows {
+        return
+    }
+    let st = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                return
+            }
+            fail .IoFailed
+        }
+    }
+    let is_symlink = st.kind is .Symlink
+    if !is_symlink && !(st.kind is .File) { fail .InsecurePermissions }
+    let too_open = st.mode != 0u16 && (st.mode & 0o077u16) != 0u16
+    if is_symlink || too_open {
+        std.sys.Fs.remove(path) catch {
+            std.sys.IoError { .. } => fail .IoFailed
+        }
+    }
+}
+
+priv fn verify_runtime_mode_if_posix(path: str) needs { std.sys.Fs } fails { RuntimeFileError } {
+    if std.os.target() is .Windows {
+        return
+    }
+    let st = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { .. } => fail .IoFailed
+    }
+    if st.kind is .Symlink {
+        fail .InsecurePermissions
+    }
+    if st.mode != 0u16 && (st.mode & 0o077u16) != 0u16 {
+        fail .InsecurePermissions
+    }
+}
+
+pub fn write_runtime_discovery(
+    path: str,
+    discovery: arahkan.domain.RuntimeDiscoveryV1,
+) needs { std.sys.Fs, RuntimeFileAcl } fails { RuntimeFileError } {
+    if path.trim_view().is_empty() {
+        fail .InvalidPath
+    }
+    ensure_runtime_parent_dir(path)?
+    remove_stale_or_permissive_posix(path)?
+    let text = std.json.encode(discovery)
+    defer zeroize_oauth_text(move text)
+    let encoded = std.bytes.of_str(text)
+    defer arahkan.domain.zeroize_bytes(mut encoded)
+    if encoded.len() > RUNTIME_DISCOVERY_MAX_BYTES {
+        fail .InvalidFormat
+    }
+    if std.os.target() is .Windows {
+        RuntimeFileAcl.write_owner_only(path, encoded.view_of())?
+        return
+    }
+    std.sys.Fs.write(path, encoded) catch {
+        std.sys.IoError { .. } => fail .IoFailed
+    }
+    verify_runtime_mode_if_posix(path)?
+}
+
+pub fn load_runtime_discovery(
+    path: str,
+) -> arahkan.domain.RuntimeDiscoveryV1 needs { std.sys.Fs } fails { RuntimeFileError } {
+    if path.trim_view().is_empty() {
+        fail .InvalidPath
+    }
+    verify_runtime_mode_if_posix(path)?
+    let raw = try {
+        std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded_nofollow(path, RUNTIME_DISCOVERY_MAX_BYTES)?)
+    } catch {
+        std.sys.IoError { .. } => fail .IoFailed
+    }
+    defer arahkan.domain.zeroize_bytes(mut raw)
+    let bytes = raw.view_of()
+    let parsed = std.json.decode_bytes<arahkan.domain.RuntimeDiscoveryV1>(bytes) catch {
+        std.json.Bad { .. } => fail .InvalidFormat
+    }
+    if parsed.schema_version != arahkan.domain.CONTROL_DISCOVERY_SCHEMA_VERSION
+        || parsed.port == 0
+        || parsed.admin_token.trim_view().is_empty() {
+        fail .InvalidFormat
+    }
+    parsed
+}
+
+pub fn remove_runtime_discovery(path: str) needs { std.sys.Fs } {
+    if path.trim_view().is_empty() {
+        return
+    }
+    std.sys.Fs.remove(path) ?? ()
+}

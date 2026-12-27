@@ -15,6 +15,7 @@ blood build arahkan.daemon.main -o "$BIN"
 SMOKE_DIR=$(mktemp -d "${RUNNER_TEMP:-/tmp}/arahkan-smoke.XXXXXX")
 CONFIG="${SMOKE_DIR}/arahkan.toml"
 HEALTH_OUT="${SMOKE_DIR}/health.json"
+export ARAHKAN_RUNTIME_PATH="${SMOKE_DIR}/runtime.json"
 pid=""
 
 stop_daemon() {
@@ -36,7 +37,7 @@ stop_daemon() {
 
 cleanup() {
   if [ -n "$pid" ]; then stop_daemon || true; fi
-  rm -f "$CONFIG" "$HEALTH_OUT"
+  rm -f "$CONFIG" "$HEALTH_OUT" "$ARAHKAN_RUNTIME_PATH"
   rmdir "$SMOKE_DIR"
 }
 trap cleanup EXIT
@@ -78,3 +79,4 @@ if [ "$head_code" != "200" ]; then
 fi
 
 stop_daemon
+[[ ! -e "$ARAHKAN_RUNTIME_PATH" ]]

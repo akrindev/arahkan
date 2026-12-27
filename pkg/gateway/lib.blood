@@ -104,26 +104,77 @@ pub layer GatewayApp(config: arahkan.domain.GatewayConfig): http.App needs { Ups
     }
 }
 
+priv fn register_gateway_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/health", 0)?
+    b.add(.Get, "/v1/models", 1)?
+    b.add(.Post, "/v1/chat/completions", 2)?
+    b.add(.Post, "/v1/embeddings", 3)?
+    b.add(.Post, "/v1/responses", 4)?
+    b.add(.Post, "/v1/messages", 5)?
+    b.add(.Get, "/api/v1/snapshot", 6)?
+    b.add(.Get, "/api/v1/events", 7)?
+    b.add(.Post, "/api/v1/oauth", 8)?
+    b.add(.Post, "/api/v1/auth/pair", 9)?
+    b.add(.Post, "/api/v1/auth/exchange", 10)?
+    b.add(.Post, "/api/v1/auth/logout", 11)?
+    b.add(.Get, "/api/v1/health", 12)?
+
+    b.add(.Get, "/api/v1/profile", 13)?
+    b.add(.Put, "/api/v1/profile", 14)?
+    b.add(.Post, "/api/v1/profile", 15)?
+    b.add(.Get, "/api/v1/providers", 16)?
+    b.add(.Put, "/api/v1/providers", 17)?
+    b.add(.Post, "/api/v1/providers", 18)?
+    b.add(.Delete, "/api/v1/providers/{id}", 19)?
+    b.add(.Get, "/api/v1/accounts", 20)?
+    b.add(.Put, "/api/v1/accounts", 21)?
+    b.add(.Post, "/api/v1/accounts", 22)?
+    b.add(.Patch, "/api/v1/accounts/{id}", 23)?
+    b.add(.Delete, "/api/v1/accounts/{id}", 24)?
+    b.add(.Get, "/api/v1/routes", 25)?
+    b.add(.Put, "/api/v1/routes", 26)?
+    b.add(.Post, "/api/v1/routes", 27)?
+    b.add(.Delete, "/api/v1/routes/{name}", 28)?
+    b.add(.Get, "/api/v1/budgets", 29)?
+    b.add(.Put, "/api/v1/budgets", 30)?
+    b.add(.Get, "/api/v1/config", 31)?
+    b.add(.Put, "/api/v1/config", 32)?
+    let option_id: u32 = 100
+    for path in [
+        "/api/v1/snapshot",
+        "/api/v1/events",
+        "/api/v1/oauth",
+        "/api/v1/auth/pair",
+        "/api/v1/auth/exchange",
+        "/api/v1/auth/logout",
+        "/api/v1/health",
+        "/api/v1/profile",
+        "/api/v1/providers",
+        "/api/v1/providers/{id}",
+        "/api/v1/accounts",
+        "/api/v1/accounts/{id}",
+        "/api/v1/routes",
+        "/api/v1/routes/{name}",
+        "/api/v1/budgets",
+        "/api/v1/config",
+    ] {
+        b.add(.Options, path, option_id)?
+        option_id += 1
+    }
+}
+
 // Incremental HTTP/1.1 Gateway server exchange with explicit RouterRuntime for profile switching
 // and circuit-breaker inspection.
 pub layer GatewayExchangeWithRuntime(
     config: arahkan.domain.GatewayConfig,
     move runtime: RouterRuntime,
-): http.Exchange needs { UpstreamTransport, SecretStore, std.sys.Clock, QuotaRuntime, OAuthRuntime, OAuthLogin } {
+): http.Exchange needs { UpstreamTransport, SecretStore, std.sys.Clock, QuotaRuntime, OAuthRuntime, OAuthLogin, ControlPlane } {
     let flights: std.sync.Mutex<Vec<FlightEntry>> = std.sync.Mutex.new(Vec.new_linear<FlightEntry>())
     defer release_flights(move flights)
     defer RouterRuntime.release(move runtime)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(.Get, "/health", 0)?
-        b.add(.Get, "/v1/models", 1)?
-        b.add(.Post, "/v1/chat/completions", 2)?
-        b.add(.Post, "/v1/embeddings", 3)?
-        b.add(.Post, "/v1/responses", 4)?
-        b.add(.Post, "/v1/messages", 5)?
-        b.add(.Get, "/api/v1/snapshot", 6)?
-        b.add(.Get, "/api/v1/events", 7)?
-        b.add(.Post, "/api/v1/oauth", 8)?
+        register_gateway_routes(mut b)?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -131,6 +182,9 @@ pub layer GatewayExchangeWithRuntime(
             return .Reply(answer.into_json_error())
         }
         let path = std.text.from_utf8_slice(req.path()) ?? ""
+        if path.starts_with("/api/v1/") && ControlPlane.enabled() {
+            return ControlPlane.handle(meta, req)
+        }
         if path == "/api/v1/snapshot" || path == "/api/v1/events" {
             return QuotaRuntime.control(meta, req)
         }
@@ -138,7 +192,8 @@ pub layer GatewayExchangeWithRuntime(
             return .Reply(OAuthLogin.control(req))
         }
         let now_ms = wall_ms()
-        match begin_request_with_runtime(config, .Some(RouterRuntime.share(runtime)), now_ms, req.method(), path, req.body_bytes()) {
+        let live_config = if ControlPlane.enabled() { QuotaRuntime.control_view(config).config } else { config.clone() }
+        match begin_request_with_runtime(live_config, .Some(RouterRuntime.share(runtime)), now_ms, req.method(), path, req.body_bytes()) {
             .Buffered(result) => .Reply(result.response)
             .Streaming(active) => {
                 let head = build_streaming_response_head(active)
@@ -194,6 +249,7 @@ pub layer GatewayExchangeWithRuntime(
     }
 
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        ControlPlane.on_close(meta.conn_id)
         QuotaRuntime.on_close(meta.conn_id)
         let active_opt = std.sync.Mutex.with(flights, { mut list =>
             take_flight(mut list, meta.request_id)
@@ -207,22 +263,14 @@ pub layer GatewayExchangeWithRuntime(
 
 // Incremental HTTP/1.1 Gateway server exchange: replies synchronously for buffered JSON endpoints
 // and streams SSE responses chunk-by-chunk via `http.Outcome.Pull` without whole-stream buffering.
-pub layer GatewayExchange(config: arahkan.domain.GatewayConfig): http.Exchange needs { UpstreamTransport, SecretStore, std.sys.Clock, QuotaRuntime, OAuthRuntime, OAuthLogin } {
+pub layer GatewayExchange(config: arahkan.domain.GatewayConfig): http.Exchange needs { UpstreamTransport, SecretStore, std.sys.Clock, QuotaRuntime, OAuthRuntime, OAuthLogin, ControlPlane } {
     let runtime: RouterRuntime = RouterRuntime.from_config(config)
     let flights: std.sync.Mutex<Vec<FlightEntry>> = std.sync.Mutex.new(Vec.new_linear<FlightEntry>())
     defer release_flights(move flights)
     defer RouterRuntime.release(move runtime)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(.Get, "/health", 0)?
-        b.add(.Get, "/v1/models", 1)?
-        b.add(.Post, "/v1/chat/completions", 2)?
-        b.add(.Post, "/v1/embeddings", 3)?
-        b.add(.Post, "/v1/responses", 4)?
-        b.add(.Post, "/v1/messages", 5)?
-        b.add(.Get, "/api/v1/snapshot", 6)?
-        b.add(.Get, "/api/v1/events", 7)?
-        b.add(.Post, "/api/v1/oauth", 8)?
+        register_gateway_routes(mut b)?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -230,6 +278,9 @@ pub layer GatewayExchange(config: arahkan.domain.GatewayConfig): http.Exchange n
             return .Reply(answer.into_json_error())
         }
         let path = std.text.from_utf8_slice(req.path()) ?? ""
+        if path.starts_with("/api/v1/") && ControlPlane.enabled() {
+            return ControlPlane.handle(meta, req)
+        }
         if path == "/api/v1/snapshot" || path == "/api/v1/events" {
             return QuotaRuntime.control(meta, req)
         }
@@ -237,7 +288,8 @@ pub layer GatewayExchange(config: arahkan.domain.GatewayConfig): http.Exchange n
             return .Reply(OAuthLogin.control(req))
         }
         let now_ms = wall_ms()
-        match begin_request_with_runtime(config, .Some(RouterRuntime.share(runtime)), now_ms, req.method(), path, req.body_bytes()) {
+        let live_config = if ControlPlane.enabled() { QuotaRuntime.control_view(config).config } else { config.clone() }
+        match begin_request_with_runtime(live_config, .Some(RouterRuntime.share(runtime)), now_ms, req.method(), path, req.body_bytes()) {
             .Buffered(result) => .Reply(result.response)
             .Streaming(active) => {
                 let head = build_streaming_response_head(active)
@@ -293,6 +345,7 @@ pub layer GatewayExchange(config: arahkan.domain.GatewayConfig): http.Exchange n
     }
 
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        ControlPlane.on_close(meta.conn_id)
         QuotaRuntime.on_close(meta.conn_id)
         let active_opt = std.sync.Mutex.with(flights, { mut list =>
             take_flight(mut list, meta.request_id)
@@ -337,5 +390,27 @@ pub fn serve_listener(move listener: std.os.Fd) needs {
     defer { std.sys.Signals.close(move signals) ?? () }
     provide { http.WorkerLane.None, http.PipeLane.None, SignalTicker(signals) } {
         http.serve_exchange_on(listener, http.ServeOptions { tick_ms: .Some(10) })?
+    }
+}
+
+pub fn bind_control_server(host: str, port: u16) -> http.BoundServer needs { std.sys.Net } fails { std.sys.IoError, arahkan.domain.ConfigError } {
+    let addr = arahkan.domain.parse_bind_ipv4(host)?
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr, port, tick_ms: .Some(10) })?
+    http.ServerHandle.release(move handle)
+    move server
+}
+
+pub fn serve_bound_server(move server: http.BoundServer) needs {
+    http.Exchange, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
+} fails { std.sys.IoError, http.RouteConflict } {
+    let signals = std.sys.Signals.open([.Int, .Term]) catch {
+        err => {
+            http.BoundServer.close(move server)
+            fail err
+        }
+    }
+    defer { std.sys.Signals.close(move signals) ?? () }
+    provide { http.WorkerLane.None, http.PipeLane.None, SignalTicker(signals) } {
+        http.BoundServer.run(move server)?
     }
 }

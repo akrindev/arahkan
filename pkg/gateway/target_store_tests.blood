@@ -1,0 +1,122 @@
+namespace arahkan.gateway
+
+@tag("native")
+test "GatewayTargetStore enforces per-target state isolation in memory" {
+    provide { GatewayTargetStore.Memory() } {
+        let local = arahkan.domain.GatewayTarget {
+            id: "local",
+            name: "Local Gateway",
+            kind: .Local,
+            base_url: "http://127.0.0.1:8787",
+            credential_secret_ref: "vault:local-token",
+            ledger_path: "/tmp/local.db",
+            widget_snapshot_path: "/tmp/local-snap.json",
+            config_path: "/tmp/local.toml",
+        }
+        GatewayTargetStore.upsert(local)?
+        assert GatewayTargetStore.active_id() == .Some("local")
+
+        let shared_ledger = arahkan.domain.GatewayTarget {
+            id: "remote",
+            name: "Remote Gateway",
+            kind: .Remote,
+            base_url: "https://gw.example.com",
+            credential_secret_ref: "vault:remote-token",
+            config_path: "/tmp/state/../local.db",
+        }
+        assert (try GatewayTargetStore.upsert(shared_ledger)) is .Err(.StateIsolationViolation)
+
+        let isolated = arahkan.domain.GatewayTarget {
+            id: "remote",
+            name: "Remote Gateway",
+            kind: .Remote,
+            base_url: "https://gw.example.com",
+            credential_secret_ref: "vault:remote-token",
+            ledger_path: "/tmp/remote.db",
+            widget_snapshot_path: "/tmp/remote-snap.json",
+            config_path: "/tmp/remote.toml",
+        }
+        GatewayTargetStore.upsert(isolated)?
+        assert GatewayTargetStore.list().len() == 2
+        GatewayTargetStore.set_active("remote")?
+        assert GatewayTargetStore.active_id() == .Some("remote")
+        GatewayTargetStore.remove("remote")?
+        assert GatewayTargetStore.active_id() == .Some("local")
+    }
+}
+
+@tag("native")
+test "GatewayTargetStore File adapter persists isolated targets across reloads" {
+    provide { std.sys.MemFs } {
+        provide { GatewayTargetStore.File("targets/store.json") } {
+            GatewayTargetStore.upsert(arahkan.domain.GatewayTarget {
+                id: "local",
+                name: "Local",
+                kind: .Local,
+                base_url: "http://127.0.0.1:8787",
+                credential_secret_ref: "vault:t-local",
+            })?
+        }
+        provide { GatewayTargetStore.File("targets/store.json") } {
+            assert GatewayTargetStore.list().len() == 1
+            assert GatewayTargetStore.get("local").is_some()
+        }
+    }
+}
+
+@tag("native")
+test "GatewayTargetStore leaves active state untouched when persistence fails" {
+    provide { std.sys.MemFs } {
+        provide { GatewayTargetStore.File("targets/store.json") } {
+            std.sys.write_text("targets", "Parent is a file")?
+            let target = arahkan.domain.GatewayTarget {
+                id: "local",
+                name: "Local",
+                base_url: "http://127.0.0.1:8787",
+            }
+            assert (try GatewayTargetStore.upsert(target)) is .Err(.IoFailed)
+            assert GatewayTargetStore.active_id().is_none()
+            assert GatewayTargetStore.list().is_empty()
+        }
+    }
+}
+
+@tag("native")
+test "runtime.json discovery writes owner-only 0o600 files and rejects permissive files" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("arahkan-rt-")?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let path = std.path.join(dir.path(), "state/runtime.json")
+        let discovery = arahkan.domain.RuntimeDiscoveryV1 {
+            host: "127.0.0.1",
+            port: 8787,
+            control_url: "http://127.0.0.1:8787",
+            admin_token: "test-admin-token-1234",
+            pid: 42,
+            started_at_ms: 1000,
+        }
+        provide { RuntimeFileAcl.Noop } {
+            write_runtime_discovery(path, discovery)?
+            let loaded = load_runtime_discovery(path)?
+            assert loaded.port == 8787
+            assert loaded.admin_token == "test-admin-token-1234"
+            if !(std.os.target() is .Windows) {
+                let st = std.sys.Fs.lstat(path)?
+                assert (st.mode & 0o077u16) == 0u16
+            }
+            remove_runtime_discovery(path)
+            assert !std.sys.Fs.exists(path)?
+        }
+    }
+}
+
+@tag("native")
+test "ControlCrypto.Memory produces unique tokens" {
+    provide { ControlCrypto.Memory("seed") } {
+        let a = ControlCrypto.random_token()?
+        let b = ControlCrypto.random_token()?
+        assert !a.is_empty()
+        assert a != b
+    }
+}

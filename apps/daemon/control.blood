@@ -1,0 +1,104 @@
+namespace arahkan.daemon
+
+priv fn run_control_listener(host: str, port: u16, path: Option<str>, token: str) needs {
+    http.Exchange, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
+    std.sys.Fs, std.sys.Stdio, std.sys.Process, arahkan.gateway.RuntimeFileAcl,
+} fails { std.sys.IoError, http.RouteConflict, arahkan.domain.ConfigError, arahkan.gateway.RuntimeFileError } {
+    let server = arahkan.gateway.bind_control_server(host, port)?
+    let bound_port = server.port()
+    if path is .Some(file) {
+        let discovery = arahkan.domain.RuntimeDiscoveryV1 {
+            host: host.clone(),
+            port: bound_port,
+            control_url: "http://127.0.0.1:$bound_port",
+            admin_token: token.clone(),
+            pid: std.sys.Process.pid().to_u64(),
+            started_at_ms: arahkan.gateway.wall_ms(),
+        }
+        let write_result = try arahkan.gateway.write_runtime_discovery(file, discovery)
+        arahkan.gateway.zeroize_oauth_text(move discovery.admin_token)
+        if write_result is .Err(err) {
+            http.BoundServer.close(move server)
+            fail err
+        }
+    }
+    defer {
+        if path is .Some(file) {
+            if (try arahkan.gateway.load_runtime_discovery(file)) is .Ok(current) {
+                if current.admin_token == token { arahkan.gateway.remove_runtime_discovery(file) }
+                arahkan.gateway.zeroize_oauth_text(move current.admin_token)
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("arahkan-daemon: listening on http://$host:$bound_port")
+    arahkan.gateway.serve_bound_server(move server)?
+}
+
+priv fn run_pair_command(
+    args: Vec<str>, config: arahkan.domain.GatewayConfig,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, arahkan.gateway.UpstreamTransport } {
+    let ui = args[0] == "ui"
+    let ttl: u64 = if ui { 120 } else { arahkan.domain.DEFAULT_PAIR_TTL_SEC }
+    let path = config.runtime_path.clone()
+    let open_browser = ui
+    let idx: u64 = 1
+    while idx < args.len() {
+        let arg = args[idx]
+        if arg == "--runtime-path" && idx + 1 < args.len() {
+            path = .Some(args[idx + 1].clone())
+            idx += 2
+        } else if !ui && arg == "--ttl" && idx + 1 < args.len() {
+            let .Some(parsed) = arahkan.domain.parse_ttl_duration_sec(args[idx + 1]) else {
+                std.sys.Stdio.eprintln("arahkan-daemon: --ttl must be between 1s and 1h")
+                return 1u8
+            }
+            ttl = parsed
+            idx += 2
+        } else if ui && arg == "--no-open" {
+            open_browser = false
+            idx += 1
+        } else {
+            std.sys.Stdio.eprintln("arahkan-daemon: expected pair [--ttl 5m] or ui [--no-open], optionally with --runtime-path PATH")
+            return 1u8
+        }
+    }
+    let selected_path = if path.is_some() { path.clone() } else { arahkan.gateway.default_runtime_path() }
+    let .Some(runtime_path) = selected_path else {
+        std.sys.Stdio.eprintln("arahkan-daemon: no runtime discovery path is available")
+        return 1u8
+    }
+    let .Ok(discovery) = try arahkan.gateway.load_runtime_discovery(runtime_path) else {
+        std.sys.Stdio.eprintln("arahkan-daemon: could not read secure runtime discovery")
+        return 1u8
+    }
+    let response = try arahkan.gateway.request_pairing_code_loopback(discovery, ttl)
+    arahkan.gateway.zeroize_oauth_text(move discovery.admin_token)
+    let .Ok(pair) = move response else {
+        std.sys.Stdio.eprintln("arahkan-daemon: Gateway did not issue a pairing code")
+        return 1u8
+    }
+    let line = if ui { pair.ui_url.clone() } else { std.json.encode(pair) }
+    defer {
+        arahkan.gateway.zeroize_oauth_text(move line)
+        arahkan.gateway.zeroize_oauth_text(move pair.code)
+        arahkan.gateway.zeroize_oauth_text(move pair.ui_url)
+    }
+    if (try std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))).is_err() {
+        return 1u8
+    }
+    if open_browser {
+        let cmd = if std.os.target() is .MacOs {
+            std.sys.argv_command(["open", pair.ui_url.clone()])
+        } else if std.os.target() is .Windows {
+            std.sys.argv_command(["rundll32.exe", "url.dll,FileProtocolHandler", pair.ui_url.clone()])
+        } else {
+            std.sys.argv_command(["xdg-open", pair.ui_url.clone()])
+        }
+        let opened: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        if opened.is_none() {
+            std.sys.Stdio.eprintln("arahkan-daemon: could not open the browser")
+            return 1u8
+        }
+    }
+    0u8
+}

@@ -564,6 +564,8 @@ jobs:
             throw "Unexpected MinGW/POSIX runtime DLL import detected:`n$imports"
           }
 
+          $runtimePath = Join-Path $env:RUNNER_TEMP "arahkan-runtime-$env:GITHUB_RUN_ID.json"
+          $env:ARAHKAN_RUNTIME_PATH = $runtimePath
           $proc = Start-Process -FilePath $exe -PassThru -NoNewWindow
           try {
             $resp = $null
@@ -585,12 +587,24 @@ jobs:
             if ($env:ARAHKAN_PREVIEW_VERSION -and $resp.version -ne $env:ARAHKAN_PREVIEW_VERSION) {
               throw "Expected preview version $env:ARAHKAN_PREVIEW_VERSION, got $($resp.version)"
             }
+            $runtime = Get-Content -Raw -LiteralPath $runtimePath | ConvertFrom-Json
+            if ($runtime.port -ne 8787 -or $runtime.pid -ne $proc.Id -or -not $runtime.admin_token) {
+              throw "Windows runtime discovery does not identify the running daemon"
+            }
+            $acl = Get-Acl -LiteralPath $runtimePath
+            $currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            $rules = $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
+            if (-not $acl.AreAccessRulesProtected -or $rules.Count -ne 1 -or
+                $rules[0].IdentityReference.Value -ne $currentSid -or $rules[0].AccessControlType -ne 'Allow') {
+              throw "Windows runtime discovery must grant access solely to the current user"
+            }
             Write-Host "Windows /health ok (PID $($proc.Id)): $($resp | ConvertTo-Json -Compress)"
           } finally {
             if (-not $proc.HasExited) {
               Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
               $proc.WaitForExit(5000) | Out-Null
             }
+            Remove-Item -LiteralPath $runtimePath -Force -ErrorAction SilentlyContinue
           }
 
       - name: Package Gateway preview

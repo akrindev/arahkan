@@ -38,10 +38,10 @@ test "Control Plane reads require the configured bearer and expose only quota me
     let cfg = quota_test_config()?
     let rt = RouterRuntime.from_config(cfg)
     let rt_q = RouterRuntime.share(rt)
-    provide {
+    provide { std.sys.MemFs,
         std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(), OAuthRuntime.Off, OAuthLogin.Off,
         arahkan.ledger.QuotaStore.Memory(), WidgetSnapshotSink.Memory(), http.SseHub.None,
-        GatewayExchangeWithRuntime(cfg, move rt),
+        ControlPlane.Off, GatewayExchangeWithRuntime(cfg, move rt),
         QuotaRuntime.Live(cfg, move rt_q, arahkan.quota.compiled_in_limit_feed()),
     } {
         SecretStore.put("env:ARAHKAN_CONTROL_TEST", arahkan.domain.SecretBytes.from_str("control-test"))?
@@ -83,10 +83,10 @@ test "Gateway warns at 80 percent, fails over capped accounts and stops at the m
     let cfg = quota_test_config()?
     let rt = RouterRuntime.from_config(cfg)
     let rt_q = RouterRuntime.share(rt)
-    provide {
+    provide { std.sys.MemFs,
         std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(), OAuthRuntime.Off, OAuthLogin.Off,
         arahkan.ledger.QuotaStore.Memory(), WidgetSnapshotSink.Memory(), http.SseHub.None,
-        GatewayExchangeWithRuntime(cfg, move rt),
+        ControlPlane.Off, GatewayExchangeWithRuntime(cfg, move rt),
         QuotaRuntime.Live(cfg, move rt_q, arahkan.quota.compiled_in_limit_feed()),
     } {
         SecretStore.put("env:ARAHKAN_CONTROL_TEST", arahkan.domain.SecretBytes.from_str("control-test"))?
@@ -121,10 +121,10 @@ test "Streaming SSE inference records usage, triggers immediate widget flush, an
     let cfg = quota_test_config()?
     let rt = RouterRuntime.from_config(cfg)
     let rt_q = RouterRuntime.share(rt)
-    provide {
+    provide { std.sys.MemFs,
         std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(), OAuthRuntime.Off, OAuthLogin.Off,
         arahkan.ledger.QuotaStore.Memory(), WidgetSnapshotSink.Memory(), http.SseHub.None,
-        GatewayExchangeWithRuntime(cfg, move rt),
+        ControlPlane.Off, GatewayExchangeWithRuntime(cfg, move rt),
         QuotaRuntime.Live(cfg, move rt_q, arahkan.quota.compiled_in_limit_feed()),
     } {
         SecretStore.put("env:ARAHKAN_CONTROL_TEST", arahkan.domain.SecretBytes.from_str("control-test"))?
@@ -249,10 +249,10 @@ model = "gpt-4.1"
 "#)?
     let rt = RouterRuntime.from_config(cfg)
     let rt_q = RouterRuntime.share(rt)
-    provide {
+    provide { std.sys.MemFs,
         std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(), OAuthRuntime.Off, OAuthLogin.Off,
         arahkan.ledger.QuotaStore.Memory(), WidgetSnapshotSink.Memory(), http.SseHub.None,
-        GatewayExchangeWithRuntime(cfg, move rt),
+        ControlPlane.Off, GatewayExchangeWithRuntime(cfg, move rt),
         QuotaRuntime.Live(cfg, move rt_q, arahkan.quota.compiled_in_limit_feed()),
     } {
         SecretStore.put("env:ARAHKAN_CONTROL_TEST", arahkan.domain.SecretBytes.from_str("control-test"))?
@@ -299,7 +299,7 @@ test "QuotaRuntime.Live subscribes to active http.SseHub without holding mutex a
         http.SseHub.Memory(http.SseHubConfig {}),
     } {
         let rt = RouterRuntime.from_config(cfg)
-        provide {
+        provide { std.sys.MemFs,
             SecretStore.Memory(), UpstreamTransport.Memory(), OAuthRuntime.Off, OAuthLogin.Off,
             arahkan.ledger.QuotaStore.Memory(), WidgetSnapshotSink.Memory(),
             QuotaRuntime.Live(cfg, move rt, arahkan.quota.compiled_in_limit_feed()),

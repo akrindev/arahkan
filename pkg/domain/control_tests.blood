@@ -1,0 +1,87 @@
+namespace arahkan.domain
+
+test "Control Plane query credential detection rejects tokens and pairing codes" {
+    assert !has_query_credential("")
+    assert !has_query_credential("foo=bar&page=2")
+    assert has_query_credential("token=abc")
+    assert has_query_credential("foo=1&CODE=secret")
+    assert has_query_credential("pair=one-time")
+    assert has_query_credential("api_key=sk-test")
+    assert has_query_credential("access_token=tok")
+    assert has_query_credential("authorization=bearer")
+}
+
+test "Control Plane secret origin guard allows loopback and HTTPS and blocks plain HTTP" {
+    assert is_loopback_origin("http://127.0.0.1")
+    assert is_loopback_origin("http://127.0.0.1:8787")
+    assert is_loopback_origin("http://localhost:3000")
+    assert is_loopback_origin("http://[::1]:8787")
+    assert !is_loopback_origin("http://127.0.0.1.evil.test")
+    assert !is_loopback_origin("http://127.0.0.1:99999")
+    assert !is_loopback_origin("http://example.com")
+    assert is_allowed_secret_origin(.Some("https://arahkan.example.com"), .None, .None)
+    assert is_allowed_secret_origin(.Some("http://127.0.0.1:8787"), .None, .None)
+    assert !is_allowed_secret_origin(.Some("http://arahkan.example.com"), .None, .None)
+    assert !is_allowed_secret_origin(.Some("http://dashboardé.test"), .None, .None)
+    assert !is_allowed_secret_origin(.None, .Some("arahkan.example.com"), .Some("http"))
+    assert is_allowed_secret_origin(.None, .Some("127.0.0.1:8787"), .Some("http"))
+    assert is_allowed_secret_origin(.None, .None, .None)
+}
+
+test "Control Plane TTL parsing and Gateway Target validation enforce bounds and TLS" {
+    assert parse_ttl_duration_sec("300") == .Some(300)
+    assert parse_ttl_duration_sec("5m") == .Some(300)
+    assert parse_ttl_duration_sec("1h") == .Some(3600)
+    assert parse_ttl_duration_sec("30s") == .Some(30)
+    assert parse_ttl_duration_sec("0").is_none()
+    assert parse_ttl_duration_sec("3601").is_none()
+    assert parse_ttl_duration_sec("2h").is_none()
+    assert parse_ttl_duration_sec("abc").is_none()
+
+    GatewayTarget.validate(GatewayTarget { id: "local", name: "Local", kind: .Local, base_url: "http://127.0.0.1:8787" })?
+    GatewayTarget.validate(GatewayTarget { id: "prod", name: "Prod", kind: .Remote, base_url: "https://gw.example.com" })?
+    assert (try GatewayTarget.validate(GatewayTarget { id: "bad", name: "Bad", kind: .Remote, base_url: "http://gw.example.com" })).is_err()
+    assert (try GatewayTarget.validate(GatewayTarget { id: "", name: "Bad", kind: .Local, base_url: "http://127.0.0.1:8787" })).is_err()
+}
+
+test "GatewayConfig parses control_plane and runtime_path and round-trips through TOML with UTF-8 labels" {
+    let raw = r#"
+[gateway]
+host = "127.0.0.1"
+port = 8787
+default_profile = "free-first"
+privacy_mode = true
+runtime_path = "/tmp/arahkan/runtime.json"
+
+[control_plane]
+cors_allow_origins = ["https://app.example.com"]
+allow_private_network = true
+
+[[accounts]]
+id = "openai-main"
+provider = "openai"
+secret_ref = "env:OPENAI_API_KEY"
+label = "Tim Arahkan — 東京 \"main\""
+
+[[routes]]
+name = "chat"
+strategy = "quota-aware"
+[[routes.targets]]
+account = "openai-main"
+model = "gpt-6-luna"
+weight = 2
+"#
+    let parsed = parse_config(raw)?
+    let encoded = serialize_config_toml(parsed)
+    let reparsed = parse_config(encoded)?
+    assert reparsed.runtime_path == .Some("/tmp/arahkan/runtime.json")
+    assert reparsed.control_plane.cors_allow_origins == ["https://app.example.com"]
+    assert reparsed.control_plane.allow_private_network
+    assert reparsed.privacy_mode
+    assert reparsed.accounts[0].label == "Tim Arahkan — 東京 \"main\""
+    assert reparsed.routes[0].targets[0].model_id == "gpt-6-luna"
+    assert secret_backend_kind("env:OPENAI_API_KEY") == "env"
+    assert secret_backend_kind("file:/run/secret") == "file"
+    assert secret_backend_kind("vault:openai") == "store"
+    assert secret_backend_kind("") == "none"
+}

@@ -80,6 +80,7 @@ pub struct BudgetWarning {
 pub struct AccountQuotaSummary {
     pub account_id: str
     pub provider_id: str
+    pub label: str = ""
     pub remaining_bps: u32
     pub confidence: Confidence
     pub bottleneck_metric: Option<Metric> = .None
@@ -100,10 +101,34 @@ pub struct SnapshotV1 {
     pub seq: u64 = 0
     pub generated_at_ms: u64 = 0
     pub active_profile: str
+    pub privacy_redacted: bool = false
     pub accounts: Vec<AccountQuotaSummary> = []
     pub windows: Vec<Window> = []
     pub budget_warnings: Vec<BudgetWarning> = []
     pub needs_reauth: Vec<AccountReauthNotice> = []
+}
+
+pub fn SnapshotV1.redact_for_privacy(snapshot: SnapshotV1) -> SnapshotV1 {
+    let out = snapshot.clone()
+    out.privacy_redacted = true
+    for acct in mut out.accounts {
+        acct.label = "Upstream Account"
+    }
+    for notice in mut out.needs_reauth {
+        notice.label = "Upstream Account"
+    }
+    for warning in mut out.budget_warnings {
+        warning.spent_usd = ""
+        warning.limit_usd = ""
+    }
+    for window in mut out.windows {
+        if window.metric is .CostUsd || window.metric is .Credits {
+            window.limit_units = 0
+            window.used_units = 0
+            window.remaining_units = 0
+        }
+    }
+    out
 }
 
 
@@ -307,6 +332,10 @@ priv fn put_window(mut windows: Vec<Window>, move w: Window) {
     } else {
         windows.push(move w)
     }
+}
+
+pub fn EngineState.remove_account(mut state: EngineState, account_id: str) {
+    let _ = state.accounts.remove(account_id)
 }
 
 pub fn EngineState.get_window(

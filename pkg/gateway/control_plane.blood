@@ -1,0 +1,371 @@
+namespace arahkan.gateway
+
+priv const CONTROL_TOKEN_LIMIT: u64 = 256
+
+priv struct ControlToken {
+    priv value: str
+    priv expires_at_ms: u64
+    priv streams: Vec<http.ConnId> = []
+}
+
+priv struct ControlSessions {
+    priv pairing: Vec<ControlToken> = []
+    priv sessions: Vec<ControlToken> = []
+}
+
+priv fn clear_control_sessions(move state: std.sync.Mutex<ControlSessions>) {
+    let ControlSessions { pairing, sessions } = std.sync.Mutex.into_inner(move state)
+    for item in move pairing {
+        zeroize_oauth_text(move item.value)
+    }
+    for item in move sessions {
+        zeroize_oauth_text(move item.value)
+    }
+}
+
+priv fn prune_control_tokens(
+    mut tokens: Vec<ControlToken>, now: u64, remove: str, mut streams: Vec<http.ConnId>,
+) -> bool {
+    let old = std.mem.replace(mut tokens, [])
+    let removed = false
+    for entry in move old {
+        let matches = bearer_matches(remove, entry.value) && entry.expires_at_ms > now
+        if matches || entry.expires_at_ms <= now {
+            if matches { removed = true }
+            for conn in entry.streams { streams.push(conn) }
+            zeroize_oauth_text(move entry.value)
+        } else {
+            tokens.push(move entry)
+        }
+    }
+    removed
+}
+
+priv fn close_session_subscriptions(streams: [http.ConnId]) needs { http.SseHub } {
+    for conn in streams { http.SseHub.unsubscribe_all(conn) }
+}
+
+priv fn has_control_token(tokens: [ControlToken], value: str, now: u64) -> bool {
+    for entry in tokens {
+        if entry.expires_at_ms > now && bearer_matches(value, entry.value) {
+            return true
+        }
+    }
+    false
+}
+
+pub shareable service ControlPlane default ControlPlane.Off {
+    fn enabled() -> bool
+    fn expire() {}
+    fn on_close(_conn: http.ConnId) {}
+    fn handle(meta: http.RequestMeta, req: http.Request) -> http.Outcome
+}
+
+pub layer ControlPlane.Off: ControlPlane {
+    fn enabled() -> bool { false }
+    fn handle(_meta: http.RequestMeta, _req: http.Request) -> http.Outcome {
+        .Reply(http.Response.status_json(404))
+    }
+}
+
+priv fn control_response(move response: http.Response) -> http.Outcome {
+    .Reply(http.Response.with_header(move response, "Cache-Control", "no-store"))
+}
+
+priv fn control_error(status: u16, error: str, message: str) -> http.Outcome {
+    let response = http.Response.json(status, arahkan.domain.ControlErrorResponse {
+        error: error.clone(),
+        message: message.clone(),
+    })
+    if status == 401 {
+        response.headers = "WWW-Authenticate: Bearer\r\n"
+    }
+    control_response(move response)
+}
+
+priv fn invalid_control_body() -> http.Outcome {
+    control_error(400, "invalid_body", "Expected a valid JSON request body")
+}
+
+priv fn control_query_rejected(req: http.Request) -> bool {
+    let query = req.query()
+    if query.len() == 0 { return false }
+    let .Ok(text) = try std.text.from_utf8_slice(query) else { return true }
+    arahkan.domain.has_query_credential(text) || text.contains("%")
+}
+
+priv fn issue_pairing_code(
+    state: std.sync.Mutex<ControlSessions>,
+    req: http.Request,
+    origin: str,
+    now: u64,
+) -> http.Outcome needs { ControlCrypto } {
+    let ttl = if req.body_bytes().len() == 0 {
+        arahkan.domain.DEFAULT_PAIR_TTL_SEC
+    } else {
+        let .Ok(input) = try std.json.decode_bytes<arahkan.domain.AuthPairRequest>(req.body_bytes()) else {
+            return invalid_control_body()
+        }
+        input.ttl_sec ?? arahkan.domain.DEFAULT_PAIR_TTL_SEC
+    }
+    if ttl == 0 || ttl > arahkan.domain.MAX_PAIR_TTL_SEC {
+        return control_error(400, "invalid_ttl", "Pairing TTL must be between 1 and 3600 seconds")
+    }
+    let .Ok(code) = try ControlCrypto.random_token() else {
+        return control_error(503, "pairing_unavailable", "Could not create a pairing code")
+    }
+    defer zeroize_oauth_text(move code)
+    let expires_at_ms = now + ttl * 1000
+    let saved = std.sync.Mutex.with(state, { mut auth =>
+        let unused: Vec<http.ConnId> = []
+        let _ = prune_control_tokens(mut auth.pairing, now, "", mut unused)
+        if auth.pairing.len() >= CONTROL_TOKEN_LIMIT {
+            return false
+        }
+        auth.pairing.push(ControlToken { value: code.clone(), expires_at_ms })
+        true
+    })
+    if !saved {
+        return control_error(429, "pairing_limit", "Too many pending pairing codes")
+    }
+    control_response(http.Response.json(200, arahkan.domain.AuthPairResponse {
+        code: code.clone(),
+        expires_at_ms,
+        ttl_sec: ttl,
+        ui_url: "$origin/#pair=$code",
+    }))
+}
+
+priv fn exchange_pairing_code(
+    state: std.sync.Mutex<ControlSessions>,
+    req: http.Request,
+    seq: u64,
+    now: u64,
+) -> http.Outcome needs { ControlCrypto, http.SseHub } {
+    let .Ok(input) = try std.json.decode_bytes<arahkan.domain.AuthExchangeRequest>(req.body_bytes()) else {
+        return invalid_control_body()
+    }
+    let arahkan.domain.AuthExchangeRequest { code } = move input
+    defer zeroize_oauth_text(move code)
+    let .Ok(token) = try ControlCrypto.random_token() else {
+        return control_error(503, "pairing_unavailable", "Could not create a session token")
+    }
+    defer zeroize_oauth_text(move token)
+    let expires_at_ms = now + arahkan.domain.DEFAULT_SESSION_TTL_SEC * 1000
+    let expired: Vec<http.ConnId> = []
+    let status: u16 = std.sync.Mutex.with(state, { mut auth =>
+        let _ = prune_control_tokens(mut auth.sessions, now, "", mut expired)
+        if auth.sessions.len() >= CONTROL_TOKEN_LIMIT {
+            return 429u16
+        }
+        if !prune_control_tokens(mut auth.pairing, now, code, mut expired) {
+            return 401u16
+        }
+        auth.sessions.push(ControlToken { value: token.clone(), expires_at_ms })
+        200u16
+    })
+    close_session_subscriptions(expired.view_of())
+    match status {
+        429 => control_error(429, "session_limit", "Too many active Control Plane sessions")
+        401 => control_error(401, "invalid_pairing_code", "Pairing code is invalid or expired")
+        _ => control_response(http.Response.json(200, arahkan.domain.AuthExchangeResponse {
+            access_token: token.clone(), expires_at_ms, seq,
+        }))
+    }
+}
+
+pub layer ControlPlane.Live(
+    config: arahkan.domain.GatewayConfig,
+    admin_token: str,
+    origin: str,
+    config_path: Option<str>,
+): ControlPlane needs { ControlCrypto, SecretStore, QuotaRuntime, OAuthLogin, std.sys.Clock, http.SseHub } {
+    let state: std.sync.Mutex<ControlSessions> = std.sync.Mutex.new(ControlSessions {})
+    defer clear_control_sessions(move state)
+
+    fn enabled() -> bool { true }
+
+    fn expire() {
+        let now = wall_ms()
+        let expired: Vec<http.ConnId> = []
+        std.sync.Mutex.with(state, { mut auth =>
+            let _ = prune_control_tokens(mut auth.sessions, now, "", mut expired)
+        })
+        close_session_subscriptions(expired.view_of())
+    }
+
+    fn on_close(conn: http.ConnId) {
+        std.sync.Mutex.with(state, { mut auth =>
+            for session in mut auth.sessions {
+                let streams = std.mem.replace(mut session.streams, [])
+                for open in streams {
+                    if open != conn { session.streams.push(open) }
+                }
+            }
+        })
+    }
+
+    fn handle(meta: http.RequestMeta, req: http.Request) -> http.Outcome {
+        let view = QuotaRuntime.control_view(config)
+        let policy = view.config.control_plane
+        let cors = http.CorsConfig {
+            allow_origins: policy.cors_allow_origins.clone(),
+            allow_headers: "Authorization, Content-Type, Last-Event-ID",
+            allow_credentials: true,
+        }
+        if req.method() is .Options {
+            if control_query_rejected(req) {
+                return control_error(400, "query_credentials", "Credentials belong in an Authorization header or JSON body")
+            }
+            let .Some(response) = req.cors_preflight(cors) else {
+                return control_error(403, "origin_denied", "Origin is not enabled for this Control Plane")
+            }
+            if (req.header("Access-Control-Request-Private-Network") ?? "") == "true" {
+                if !policy.allow_private_network {
+                    return control_error(403, "private_network_denied", "Private network access is not enabled")
+                }
+                return control_response(http.Response.with_header(move response, "Access-Control-Allow-Private-Network", "true"))
+            }
+            return control_response(move response)
+        }
+        let outcome = handle_control_request(state, meta, req, view, admin_token, origin, config_path)
+        match move outcome {
+            .Reply(response) => {
+                req.apply_cors(mut response, cors)
+                .Reply(move response)
+            }
+            .Sse { head, config: options, flight } => {
+                let allowed = req.header("Origin") ?? ""
+                if allowed.is_empty() || allowed == "*" || !policy.cors_allow_origins.contains(allowed) {
+                    return .Sse { head, config: options, flight }
+                }
+                let next = http.ResponseHead.with_added_header(move head, "Access-Control-Allow-Origin", allowed) ?? http.ResponseHead.new(200)
+                let next = http.ResponseHead.with_added_header(move next, "Access-Control-Allow-Credentials", "true") ?? http.ResponseHead.new(200)
+                let next = http.ResponseHead.with_added_header(move next, "Vary", "Origin") ?? http.ResponseHead.new(200)
+                .Sse { head: move next, config: options, flight }
+            }
+            other => move other
+        }
+    }
+}
+
+priv fn handle_control_request(
+    state: std.sync.Mutex<ControlSessions>, meta: http.RequestMeta, req: http.Request,
+    view: ControlStateView, admin_token: str, origin: str, config_path: Option<str>,
+) -> http.Outcome needs { ControlCrypto, SecretStore, QuotaRuntime, OAuthLogin, std.sys.Clock, http.SseHub } {
+    if control_query_rejected(req) {
+        return control_error(400, "query_credentials", "Credentials belong in an Authorization header or JSON body")
+    }
+    if req.body_bytes().len() > arahkan.domain.CONTROL_MAX_BODY_BYTES {
+        return control_error(413, "body_too_large", "Control Plane request body exceeds 256 KiB")
+    }
+    let path = std.text.from_utf8_slice(req.path()) ?? ""
+    let now = wall_ms()
+    if path == "/api/v1/auth/exchange" {
+        return exchange_pairing_code(state, req, view.seq, now)
+    }
+    let token = req.bearer() ?? ""
+    defer zeroize_oauth_text(move token)
+    let admin = bearer_matches(token, admin_token) || control_authorized(view.config, req)
+    if path == "/api/v1/auth/pair" {
+        if !admin {
+            return control_error(401, "admin_required", "An admin bearer token is required")
+        }
+        return issue_pairing_code(state, req, origin, now)
+    }
+    let session = std.sync.Mutex.with(state, { auth =>
+        has_control_token(auth.sessions, token, now)
+    })
+    if !admin && !session {
+        return control_error(401, "unauthorized", "A Control Plane bearer token is required")
+    }
+    match path {
+        "/api/v1/auth/logout" => {
+            let closed: Vec<http.ConnId> = []
+            let _ = std.sync.Mutex.with(state, { mut auth =>
+                prune_control_tokens(mut auth.sessions, now, token, mut closed)
+            })
+            close_session_subscriptions(closed.view_of())
+            control_response(http.Response { status: 204, content_type: "", headers: "", body: .Empty })
+        }
+        "/api/v1/snapshot" => QuotaRuntime.control_read(meta, req)
+        "/api/v1/events" => {
+            let outcome = QuotaRuntime.control_read(meta, req)
+            if !admin && outcome is .Sse { .. } {
+                let registered = std.sync.Mutex.with(state, { mut auth =>
+                    for entry in mut auth.sessions {
+                        if bearer_matches(token, entry.value) {
+                            if !entry.streams.contains(meta.conn_id) { entry.streams.push(meta.conn_id) }
+                            return true
+                        }
+                    }
+                    false
+                })
+                if !registered {
+                    http.SseHub.unsubscribe_all(meta.conn_id)
+                    return control_error(401, "unauthorized", "The Control Plane session has expired")
+                }
+            }
+            outcome
+        }
+        "/api/v1/oauth" => control_response(OAuthLogin.control_authenticated(req))
+        "/api/v1/health" => control_response(http.Response.json(200, arahkan.domain.ControlHealthResponse {
+            version: arahkan.domain.VERSION,
+            seq: view.seq,
+            active_profile: arahkan.domain.profile_wire_name(view.profile),
+            host: view.config.host.clone(),
+            port: view.config.port,
+            privacy_mode: view.config.privacy_mode,
+        }))
+        "/api/v1/profile" | "/api/v1/providers" | "/api/v1/accounts" | "/api/v1/routes" | "/api/v1/budgets" | "/api/v1/config" =>
+            control_edit_response(path, view, req, config_path, admin)
+        _ => {
+            if req.param(0).is_some() {
+                return control_edit_response(path, view, req, config_path, admin)
+            }
+            control_error(404, "not_found", "Control Plane endpoint was not found")
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PairRequestError {
+    Unavailable
+    Rejected
+    InvalidResponse
+}
+
+pub fn request_pairing_code_loopback(
+    discovery: arahkan.domain.RuntimeDiscoveryV1, ttl_sec: u64,
+) -> arahkan.domain.AuthPairResponse needs { UpstreamTransport } fails { PairRequestError } {
+    let req = UpstreamRequest {
+        method: .Post,
+        url: "http://127.0.0.1:${discovery.port}/api/v1/auth/pair",
+        headers: [arahkan.domain.HeaderPair { name: "Content-Type", value: "application/json" }],
+        body: std.bytes.of_str(std.json.encode(arahkan.domain.AuthPairRequest { ttl_sec: .Some(ttl_sec) })),
+    }
+    let auth = UpstreamAuth.Bearer { secret: arahkan.domain.SecretBytes.from_str(discovery.admin_token) }
+    let stream = UpstreamTransport.open(req, move auth) catch { _ => fail .Unavailable }
+    defer UpstreamTransport.close(move stream)
+    if stream.head.status != 200 { fail .Rejected }
+    let reply: Vec<u8> = []
+    defer arahkan.domain.zeroize_bytes(mut reply)
+    loop {
+        let .Some(chunk) = UpstreamTransport.read_chunk(mut stream) catch { _ => fail .Unavailable } else { break }
+        defer arahkan.domain.zeroize_bytes(mut chunk)
+        if chunk.len() > 4096 - reply.len() { fail .InvalidResponse }
+        for byte in chunk { reply.push(byte) }
+    }
+    let pair = std.json.decode_bytes<arahkan.domain.AuthPairResponse>(reply.view_of()) catch { _ => fail .InvalidResponse }
+    let expected_url = "http://127.0.0.1:${discovery.port}/#pair=${pair.code}"
+    if pair.ui_url != expected_url || pair.code.is_empty() {
+        fail .InvalidResponse
+    }
+    for i in 0..pair.code.len() {
+        let b = pair.code.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_') {
+            fail .InvalidResponse
+        }
+    }
+    pair
+}

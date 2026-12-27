@@ -613,7 +613,7 @@ test "begin_request delivers SSE chunks incrementally before upstream completion
 @tag("native")
 test "GatewayExchange streams SSE responses via http.Outcome.Pull and serves buffered endpoints" {
     let config = test_gateway_config()?
-    provide { std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(), QuotaRuntime.Off, OAuthRuntime.Off, OAuthLogin.Off, GatewayExchange(config) } {
+    provide { std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(), QuotaRuntime.Off, OAuthRuntime.Off, OAuthLogin.Off, ControlPlane.Off, GatewayExchange(config) } {
         SecretStore.put("openai:primary", arahkan.domain.SecretBytes.from_str("sk-live-secret"))?
         UpstreamTransportCtrl.push_auth_response(
             .Bearer,
@@ -771,7 +771,7 @@ priority = 2
 @tag("native")
 test "cross-dialect buffered and SSE dispatch translates Chat -> Anthropic/Gemini with X-Arahkan-Warnings" {
     let cfg = multi_dialect_gateway_config()?
-    provide { std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(), QuotaRuntime.Off, OAuthRuntime.Off, OAuthLogin.Off, GatewayExchange(cfg) } {
+    provide { std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(), QuotaRuntime.Off, OAuthRuntime.Off, OAuthLogin.Off, ControlPlane.Off, GatewayExchange(cfg) } {
         SecretStore.put("anthropic:main", arahkan.domain.SecretBytes.from_str("sk-ant-1"))?
 
         // Buffered OpenAI Chat -> Anthropic Messages with dropped `seed` warning
@@ -825,7 +825,7 @@ test "cross-dialect buffered and SSE dispatch translates Chat -> Anthropic/Gemin
 @tag("native")
 test "same-dialect lossless pass-through works for /v1/responses and /v1/messages" {
     let cfg = multi_dialect_gateway_config()?
-    provide { std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(), QuotaRuntime.Off, OAuthRuntime.Off, OAuthLogin.Off, GatewayExchange(cfg) } {
+    provide { std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(), QuotaRuntime.Off, OAuthRuntime.Off, OAuthLogin.Off, ControlPlane.Off, GatewayExchange(cfg) } {
         SecretStore.put("openai:primary", arahkan.domain.SecretBytes.from_str("sk-oa-1"))?
         SecretStore.put("anthropic:main", arahkan.domain.SecretBytes.from_str("sk-ant-1"))?
 
@@ -867,7 +867,7 @@ test "same-dialect lossless pass-through works for /v1/responses and /v1/message
 @tag("native")
 test "strict_capabilities skips incompatible primary target before dispatch" {
     let cfg = multi_dialect_gateway_config()?
-    provide { std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(), QuotaRuntime.Off, OAuthRuntime.Off, OAuthLogin.Off, GatewayExchange(cfg) } {
+    provide { std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(), QuotaRuntime.Off, OAuthRuntime.Off, OAuthLogin.Off, ControlPlane.Off, GatewayExchange(cfg) } {
         SecretStore.put("openai:backup", arahkan.domain.SecretBytes.from_str("sk-oa-2"))?
         UpstreamTransportCtrl.push_auth_response(
             .Bearer,
@@ -891,7 +891,7 @@ test "pre-first-byte failover handles 429 Retry-After, 503, and ConnectTimeout a
     let rt = RouterRuntime.from_config(cfg)
     let rt_inspect = RouterRuntime.share(rt)
     defer RouterRuntime.release(move rt_inspect)
-    provide { std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(), QuotaRuntime.Off, OAuthRuntime.Off, OAuthLogin.Off, GatewayExchangeWithRuntime(cfg, move rt) } {
+    provide { std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(), QuotaRuntime.Off, OAuthRuntime.Off, OAuthLogin.Off, ControlPlane.Off, GatewayExchangeWithRuntime(cfg, move rt) } {
         SecretStore.put("openai:primary", arahkan.domain.SecretBytes.from_str("sk-oa-1"))?
         SecretStore.put("openai:backup", arahkan.domain.SecretBytes.from_str("sk-oa-2"))?
 
@@ -955,7 +955,7 @@ test "pre-first-byte failover handles 429 Retry-After, 503, and ConnectTimeout a
 @tag("native")
 test "post-first-byte IdleTimeout emits single client-dialect terminal SSE error with zero failover" {
     let cfg = multi_dialect_gateway_config()?
-    provide { std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(), QuotaRuntime.Off, OAuthRuntime.Off, OAuthLogin.Off, GatewayExchange(cfg) } {
+    provide { std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(), QuotaRuntime.Off, OAuthRuntime.Off, OAuthLogin.Off, ControlPlane.Off, GatewayExchange(cfg) } {
         SecretStore.put("anthropic:main", arahkan.domain.SecretBytes.from_str("sk-ant-1"))?
         UpstreamTransportCtrl.push_stream_error(
             UpstreamResponseHead { status: 200, content_type: "text/event-stream", headers: [] },

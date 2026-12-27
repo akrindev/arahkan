@@ -8,6 +8,8 @@ pub const EVENT_HEARTBEAT_MS: u64 = 15_000
 pub enum EventKind {
     QuotaDelta
     ProfileChanged
+    ConfigChanged
+    AccountChanged
     ProviderHealth
     QuotaExhausted
     AccountNeedsReauth
@@ -20,6 +22,8 @@ pub fn EventKind.wire_name(kind: EventKind) -> str {
     match kind {
         .QuotaDelta => "quota.delta"
         .ProfileChanged => "profile.changed"
+        .ConfigChanged => "config.changed"
+        .AccountChanged => "account.changed"
         .ProviderHealth => "provider.health"
         .QuotaExhausted => "quota.exhausted"
         .AccountNeedsReauth => "account.needs_reauth"
@@ -64,6 +68,7 @@ pub struct EventRing {
     priv capacity: u64
     priv instance_id: u64
     priv next_seq: u64
+    priv replay_floor: u64 = 0
     priv records: Vec<SseEventRecord>
 }
 
@@ -125,6 +130,21 @@ pub fn EventRing.latest_seq(ring: EventRing) -> u64 {
     ring.next_seq - 1
 }
 
+pub fn EventRing.next_seq(ring: EventRing) -> u64 {
+    ring.next_seq
+}
+
+pub fn EventRing.replay_floor(ring: EventRing) -> u64 {
+    ring.replay_floor
+}
+
+pub fn EventRing.discard_replay(mut ring: EventRing) {
+    ring.replay_floor = ring.next_seq
+    for record in mut ring.records {
+        record.data = ""
+    }
+}
+
 pub fn EventRing.len(ring: EventRing) -> u64 {
     ring.records.len()
 }
@@ -152,7 +172,7 @@ pub fn EventRing.replay_since(ring: EventRing, last_event_id: Option<u64>) -> Re
         return .NeedSnapshot
     }
     let latest = ring.latest_seq()
-    if cursor > latest {
+    if cursor > latest || cursor < ring.replay_floor {
         return .NeedSnapshot
     }
     let total = ring.records.len()

@@ -1,0 +1,47 @@
+namespace arahkan.domain
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum GatewayTargetKind {
+    Local
+    Remote
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GatewayTarget {
+    pub id: str
+    pub name: str
+    pub kind: GatewayTargetKind = .Local
+    pub base_url: str
+    pub credential_secret_ref: str = ""
+    pub ledger_path: str = ""
+    pub widget_snapshot_path: str = ""
+    pub config_path: str = ""
+}
+
+priv fn is_loopback_http_url(url: str) -> bool {
+    if !url.starts_with("http://") {
+        return false
+    }
+    let rest = url[7..]
+    let host_end = match (try rest.find("/")).ok() {
+        .Some(pos) => pos
+        .None => rest.len()
+    }
+    is_loopback_authority(rest[0..host_end])
+}
+
+pub fn GatewayTarget.validate(target: GatewayTarget) fails { ConfigError } {
+    if target.id.trim_view().is_empty() {
+        fail config_error("gateway_target.id", "Gateway Target id must not be empty")
+    }
+    if target.name.trim_view().is_empty() {
+        fail config_error("gateway_target.name", "Gateway Target name must not be empty")
+    }
+    let normalized = normalize_base_url(target.base_url, "gateway_target.base_url")?
+    if target.kind is .Remote && !normalized.starts_with("https://") && !is_loopback_http_url(normalized) {
+        fail config_error("gateway_target.base_url", "remote Gateway Target base_url must use https:// unless loopback")
+    }
+    if target.kind is .Local && !normalized.starts_with("https://") && !is_loopback_http_url(normalized) {
+        fail config_error("gateway_target.base_url", "local Gateway Target base_url must target loopback or https://")
+    }
+}

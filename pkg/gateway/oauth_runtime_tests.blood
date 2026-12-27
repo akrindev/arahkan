@@ -210,10 +210,10 @@ test "OAuth inference retries one 401 and publishes a redacted event when a late
     let rt = RouterRuntime.from_config(config)
     let rt_q = RouterRuntime.share(rt)
     let feed = arahkan.quota.compiled_in_limit_feed()
-    provide {
+    provide { std.sys.MemFs,
         std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(), OAuthRuntime.Live(config), OAuthLogin.Off,
         arahkan.ledger.QuotaStore.Memory(), WidgetSnapshotSink.Memory(), http.SseHub.None,
-        QuotaRuntime.Live(config, move rt_q, feed), GatewayExchangeWithRuntime(config, move rt),
+        QuotaRuntime.Live(config, move rt_q, feed), ControlPlane.Off, GatewayExchangeWithRuntime(config, move rt),
     } {
         std.sys.Clock.Test.set_step(std.time.nanos(0))
         seed_primary_oauth(wall_ms() + 3_600_000)?
@@ -272,10 +272,10 @@ test "OAuth status changes update queued quota deltas while retaining quota obse
     let rt = RouterRuntime.from_config(config)
     let rt_q = RouterRuntime.share(rt)
     let feed = arahkan.quota.compiled_in_limit_feed()
-    provide {
+    provide { std.sys.MemFs,
         std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(), OAuthRuntime.Live(config), OAuthLogin.Off,
         arahkan.ledger.QuotaStore.Memory(), WidgetSnapshotSink.Memory(), http.SseHub.None,
-        QuotaRuntime.Live(config, move rt_q, feed), GatewayExchangeWithRuntime(config, move rt),
+        QuotaRuntime.Live(config, move rt_q, feed), ControlPlane.Off, GatewayExchangeWithRuntime(config, move rt),
     } {
         std.sys.Clock.Test.set_step(std.time.nanos(0))
         let start = wall_ms()
