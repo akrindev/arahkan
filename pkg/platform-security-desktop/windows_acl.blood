@@ -10,7 +10,7 @@ pub layer RuntimeFileAcl.Platform: arahkan.gateway.RuntimeFileAcl needs { WinAcl
             try {
                 write_posix_runtime(path, content)?
             } catch {
-                std.os.Errno { .. } => fail .IoFailed
+                std.os.Errno { .. } | std.sys.IoError { .. } => fail .IoFailed
                 _ => ?
             }
             return
@@ -22,12 +22,15 @@ pub layer RuntimeFileAcl.Platform: arahkan.gateway.RuntimeFileAcl needs { WinAcl
     }
 
     fn load_posix(path: str) -> arahkan.domain.RuntimeDiscoveryV1 fails { arahkan.gateway.RuntimeFileError } {
-        if std.os.target() is .Windows { fail .InsecurePermissions }
-        try {
-            read_posix_runtime(path)?
-        } catch {
-            std.os.Errno { .. } | std.sys.IoError { .. } => fail .IoFailed
-            _ => ?
+        if std.os.target() is .Windows {
+            fail .InsecurePermissions
+        } else {
+            try {
+                read_posix_runtime(path)?
+            } catch {
+                std.os.Errno { .. } | std.sys.IoError { .. } => fail .IoFailed
+                _ => ?
+            }
         }
     }
 
