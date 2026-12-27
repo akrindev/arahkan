@@ -182,24 +182,24 @@ pub fn EventRing.replay_since(ring: EventRing, last_event_id: Option<u64>) -> Re
 }
 
 // Pure 4 Hz (`250 ms`) coalescer for routine `quota.delta` updates plus `15 s` heartbeat timing.
-@derive(Eq, Show)
-pub struct EventCoalescer {
-    priv pending_data: Option<str>
+@derive(Copy, Eq, Show)
+pub struct EventCoalescer<T> {
+    priv pending_data: Option<T>
     priv last_flush_ms: Option<u64>
 }
 
-pub fn EventCoalescer.new() -> EventCoalescer {
+pub fn EventCoalescer.new<T>() -> EventCoalescer<T> {
     EventCoalescer {
         pending_data: .None,
         last_flush_ms: .None,
     }
 }
 
-pub fn EventCoalescer.queue_delta(mut c: EventCoalescer, data: str, _now_ms: u64) {
-    c.pending_data = .Some(data.clone())
+pub fn EventCoalescer.queue_delta<T>(mut c: EventCoalescer<T>, move data: T, _now_ms: u64) {
+    c.pending_data = .Some(move data)
 }
 
-pub fn EventCoalescer.flush_due(mut c: EventCoalescer, now_ms: u64) -> Option<str> {
+pub fn EventCoalescer.flush_due<T: std.Storable>(mut c: EventCoalescer<T>, now_ms: u64) -> Option<T> {
     if c.pending_data.is_none() {
         return .None
     }
@@ -214,18 +214,18 @@ pub fn EventCoalescer.flush_due(mut c: EventCoalescer, now_ms: u64) -> Option<st
     std.mem.replace(mut c.pending_data, .None)
 }
 
-pub fn EventCoalescer.clear_pending(mut c: EventCoalescer, now_ms: u64) {
+pub fn EventCoalescer.clear_pending<T>(mut c: EventCoalescer<T>, now_ms: u64) {
     c.pending_data = .None
     c.last_flush_ms = .Some(now_ms)
 }
 
-pub fn EventCoalescer.is_heartbeat_due(_c: EventCoalescer, last_sent_ms: u64, now_ms: u64) -> bool {
+pub fn EventCoalescer.is_heartbeat_due<T>(_c: EventCoalescer<T>, last_sent_ms: u64, now_ms: u64) -> bool {
     now_ms >= last_sent_ms && (now_ms - last_sent_ms) >= EVENT_HEARTBEAT_MS
 }
 
 priv struct EventHubState {
     priv ring: EventRing
-    priv coalescer: EventCoalescer
+    priv coalescer: EventCoalescer<str>
 }
 
 pub struct EventHub {
@@ -252,7 +252,7 @@ pub fn EventHub.release(move hub: EventHub) {
 // Queues a routine delta for 4 Hz coalescing; returns `Some(record)` immediately if due.
 pub fn EventHub.publish_delta(hub: EventHub, data: str, now_ms: u64) -> Option<SseEventRecord> {
     std.sync.Shared.with_mutex<EventHubState, Option<SseEventRecord>>(hub.state, { mut st =>
-        st.coalescer.queue_delta(data, now_ms)
+        st.coalescer.queue_delta(data.clone(), now_ms)
         match st.coalescer.flush_due(now_ms) {
             .Some(payload) => {
                 let name = EventKind.wire_name(.QuotaDelta)

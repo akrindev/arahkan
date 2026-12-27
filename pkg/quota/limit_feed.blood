@@ -444,6 +444,13 @@ pub fn resolve_limit_feed(
     local_providers: [arahkan.domain.ProviderConfig] = [],
 ) -> LimitFeedV1 fails { Error } {
     let resolved = compiled.clone()
+    // A local dialect change invalidates the compiled parser default.
+    for local in local_providers {
+        let .Some(builtin) = arahkan.domain.builtin_provider(local.id) else { continue }
+        if local.dialect != builtin.dialect && find_provider_idx(resolved.providers, local.id) is .Some(index) {
+            resolved.providers[index].quota_headers = .None
+        }
+    }
     if cached_remote is .Some(rem) {
         if rem.updated_at_ms > resolved.updated_at_ms {
             resolved.updated_at_ms = rem.updated_at_ms
