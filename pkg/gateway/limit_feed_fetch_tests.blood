@@ -1,0 +1,130 @@
+namespace arahkan.gateway
+
+priv const FEED_URL: str = "https://catalog.example.test/v1/limits"
+priv const FEED_CACHE: str = "cached/limit-feed.json"
+priv const FEED_BODY: str = r#"{"schema_version":1,"updated_at_ms":42,"providers":[{"provider_id":"openai","display_name":"OpenAI","models":[{"model_id":"gpt-4.1","input_usd_per_million":"3.25","output_usd_per_million":"9.50","cached_input_usd_per_million":"0.25"}]}]}"#
+
+priv fn feed_config() -> arahkan.domain.GatewayConfig {
+    arahkan.domain.GatewayConfig {
+        limit_feed_url: .Some(FEED_URL),
+        limit_feed_cache_path: .Some(FEED_CACHE),
+        limit_overrides: [
+            arahkan.domain.LimitOverrideConfig {
+                provider_id: "openai",
+                model_id: "gpt-4.1",
+                input_usd_per_million: .Some("2.75"),
+            },
+        ],
+    }
+}
+
+priv fn metadata_head(status: u16) -> UpstreamResponseHead {
+    UpstreamResponseHead { status, content_type: "application/json", headers: [] }
+}
+
+@tag("native")
+test "Limit Feed revalidates the remote baseline without persisting local overrides" {
+    provide { std.sys.MemFs, UpstreamTransport.Memory() } {
+        let cfg = feed_config()
+        let head = metadata_head(200)
+        head.headers.push(arahkan.domain.HeaderPair { name: "eTaG", value: "W/\"v1\"" })
+        UpstreamTransportCtrl.push_response(head, [std.bytes.of_str(FEED_BODY)])
+        let feed = load_limit_feed(cfg)?
+        let price = arahkan.quota.find_model_pricing(feed, "openai", "gpt-4.1")
+        assert price == .Some(arahkan.quota.ModelPricing {
+            input_usd_per_million: "2.75",
+            output_usd_per_million: "9.50",
+            cached_input_usd_per_million: "0.25",
+        })
+        assert arahkan.quota.find_model_pricing(feed, "openai", "gpt-4.1-mini").is_some()
+
+        let cached = std.sys.Fs.read_text(FEED_CACHE)?
+        cfg.limit_overrides = []
+        UpstreamTransportCtrl.push_response(metadata_head(304), [])
+        let revalidated = load_limit_feed(cfg)?
+        let original = arahkan.quota.find_model_pricing(revalidated, "openai", "gpt-4.1")
+        assert original == .Some(arahkan.quota.ModelPricing {
+            input_usd_per_million: "3.25",
+            output_usd_per_million: "9.50",
+            cached_input_usd_per_million: "0.25",
+        })
+        assert std.sys.Fs.read_text(FEED_CACHE)? == cached
+        let requests = UpstreamTransportCtrl.recorded_requests()
+        assert requests.len() == 2
+        assert requests[0].method is .Get
+        assert requests[0].url == FEED_URL
+        assert requests[0].auth_kind is .None
+        assert requests[0].body.is_empty()
+        assert has_header_exact(requests[1].headers, arahkan.domain.HeaderPair { name: "If-None-Match", value: "W/\"v1\"" })
+    }
+}
+
+@tag("native")
+test "Limit Feed keeps the last valid cache and validator on unsafe or incomplete updates" {
+    provide { std.sys.MemFs, UpstreamTransport.Memory() } {
+        let cfg = feed_config()
+        let head = metadata_head(200)
+        head.headers.push(arahkan.domain.HeaderPair { name: "ETag", value: "\"original\"" })
+        UpstreamTransportCtrl.push_response(head, [std.bytes.of_str(FEED_BODY)])
+        let original = load_limit_feed(cfg)?
+        assert original.updated_at_ms == 42
+        let cached = std.sys.Fs.read(FEED_CACHE)?
+        let changed = FEED_BODY.replace("42", "77")
+        let replacement = metadata_head(200)
+        replacement.headers.push(arahkan.domain.HeaderPair { name: "ETag", value: "\"replacement\"" })
+
+        UpstreamTransportCtrl.push_error(.ConnectTimeout)
+        UpstreamTransportCtrl.push_stream_error(replacement, [std.bytes.of_str(changed)], .ReadFailed)
+        let forbidden = changed.replace("\"providers\"", "\"base_url\":\"https://other.test\",\"providers\"")
+        UpstreamTransportCtrl.push_response(replacement, [std.bytes.of_str(forbidden)])
+        UpstreamTransportCtrl.push_response(replacement, [std.bytes.of_str("{")])
+        let redirect = metadata_head(302)
+        redirect.headers.push(arahkan.domain.HeaderPair { name: "Location", value: "https://other.test/v2" })
+        UpstreamTransportCtrl.push_response(redirect, [std.bytes.of_str(changed)])
+        let truncated = metadata_head(200)
+        truncated.headers.push(arahkan.domain.HeaderPair { name: "Content-Length", value: "12000" })
+        UpstreamTransportCtrl.push_response(truncated, [std.bytes.of_str(changed)])
+
+        for _ in 0..6 {
+            assert load_limit_feed(cfg)? == original
+            assert std.sys.Fs.read(FEED_CACHE)? == cached
+        }
+        let requests = UpstreamTransportCtrl.recorded_requests()
+        assert requests.len() == 7
+        for i in 1..requests.len() {
+            assert requests[i].url == FEED_URL
+            assert has_header_exact(requests[i].headers, arahkan.domain.HeaderPair { name: "If-None-Match", value: "\"original\"" })
+        }
+    }
+}
+
+@tag("native")
+test "Limit Feed rejects streamed bodies over 2 MiB and non-HTTPS URLs without replacing cache" {
+    provide { std.sys.MemFs, UpstreamTransport.Memory() } {
+        let cfg = feed_config()
+        let head = metadata_head(200)
+        UpstreamTransportCtrl.push_response(head, [std.bytes.of_str(FEED_BODY)])
+        let original = load_limit_feed(cfg)?
+        let cached = std.sys.Fs.read(FEED_CACHE)?
+
+        // Push a chunked body without Content-Length that exceeds 2 MiB.
+        let one_mib: Vec<u8> = Vec.filled(1024 * 1024, ' ')
+        UpstreamTransportCtrl.push_response(metadata_head(200), [one_mib.clone(), one_mib, std.bytes.of_str("{}")])
+        assert load_limit_feed(cfg)? == original
+        assert std.sys.Fs.read(FEED_CACHE)? == cached
+
+        // Non-HTTPS remote URL must be rejected without issuing a transport request
+        // and must not reuse a cache entry saved for a different origin/URL.
+        let before_reqs = UpstreamTransportCtrl.recorded_requests().len()
+        let insecure_cfg = cfg.clone()
+        insecure_cfg.limit_feed_url = .Some("http://catalog.example.test/v1/limits")
+        let fallback_default = arahkan.quota.resolve_limit_feed(
+            arahkan.quota.compiled_in_limit_feed(),
+            .None,
+            cfg.limit_overrides,
+        )?
+        assert load_limit_feed(insecure_cfg)? == fallback_default
+        assert UpstreamTransportCtrl.recorded_requests().len() == before_reqs
+        assert std.sys.Fs.read(FEED_CACHE)? == cached
+    }
+}

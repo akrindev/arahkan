@@ -4,6 +4,8 @@ Workspace {
         "pkg/domain"
         "pkg/protocol"
         "pkg/router"
+        "pkg/quota"
+        "pkg/ledger"
         "pkg/gateway"
         "pkg/tls-ffi"
         "pkg/platform-security-desktop"
@@ -13,5 +15,6 @@ Workspace {
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls"], caps: [.Fs] }
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
     ]
 }

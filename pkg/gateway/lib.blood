@@ -81,7 +81,7 @@ priv fn take_flight(
     found
 }
 
-pub layer GatewayApp(config: arahkan.domain.GatewayConfig): http.App needs { UpstreamTransport, SecretStore, std.sys.Clock } {
+pub layer GatewayApp(config: arahkan.domain.GatewayConfig): http.App needs { UpstreamTransport, SecretStore, std.sys.Clock, QuotaRuntime } {
     let runtime: RouterRuntime = RouterRuntime.from_config(config)
     defer RouterRuntime.release(move runtime)
 
@@ -99,7 +99,7 @@ pub layer GatewayApp(config: arahkan.domain.GatewayConfig): http.App needs { Ups
             return answer.into_json_error()
         }
         let path = std.text.from_utf8_slice(req.path()) ?? ""
-        let now_ms = std.sys.Clock.now() / 1_000_000
+        let now_ms = wall_ms()
         dispatch_request_with_runtime(config, .Some(RouterRuntime.share(runtime)), now_ms, req.method(), path, req.body_bytes()).response
     }
 }
@@ -109,7 +109,7 @@ pub layer GatewayApp(config: arahkan.domain.GatewayConfig): http.App needs { Ups
 pub layer GatewayExchangeWithRuntime(
     config: arahkan.domain.GatewayConfig,
     move runtime: RouterRuntime,
-): http.Exchange needs { UpstreamTransport, SecretStore, std.sys.Clock } {
+): http.Exchange needs { UpstreamTransport, SecretStore, std.sys.Clock, QuotaRuntime } {
     let flights: std.sync.Mutex<Vec<FlightEntry>> = std.sync.Mutex.new(Vec.new_linear<FlightEntry>())
     defer release_flights(move flights)
     defer RouterRuntime.release(move runtime)
@@ -121,6 +121,8 @@ pub layer GatewayExchangeWithRuntime(
         b.add(.Post, "/v1/embeddings", 3)?
         b.add(.Post, "/v1/responses", 4)?
         b.add(.Post, "/v1/messages", 5)?
+        b.add(.Get, "/api/v1/snapshot", 6)?
+        b.add(.Get, "/api/v1/events", 7)?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -128,7 +130,10 @@ pub layer GatewayExchangeWithRuntime(
             return .Reply(answer.into_json_error())
         }
         let path = std.text.from_utf8_slice(req.path()) ?? ""
-        let now_ms = std.sys.Clock.now() / 1_000_000
+        if path == "/api/v1/snapshot" || path == "/api/v1/events" {
+            return QuotaRuntime.control(meta, req)
+        }
+        let now_ms = wall_ms()
         match begin_request_with_runtime(config, .Some(RouterRuntime.share(runtime)), now_ms, req.method(), path, req.body_bytes()) {
             .Buffered(result) => .Reply(result.response)
             .Streaming(active) => {
@@ -158,7 +163,10 @@ pub layer GatewayExchangeWithRuntime(
             .Some(chunk) => {
                 out.push_bytes(chunk.view_of())
                 if active.finished {
-                    let _ = ActiveSseStream.into_observation_and_close(move active)
+                    let now_ms = wall_ms()
+                    let latency_ms = if now_ms >= active.start_ms { now_ms - active.start_ms } else { 0 }
+                    let obs = ActiveSseStream.into_observation_and_close(move active)
+                    QuotaRuntime.record_observation(obs, latency_ms, now_ms)
                     .Done
                 } else {
                     std.sync.Mutex.with(flights, { mut list =>
@@ -172,13 +180,17 @@ pub layer GatewayExchangeWithRuntime(
                 }
             }
             .None => {
-                let _ = ActiveSseStream.into_observation_and_close(move active)
+                let now_ms = wall_ms()
+                let latency_ms = if now_ms >= active.start_ms { now_ms - active.start_ms } else { 0 }
+                let obs = ActiveSseStream.into_observation_and_close(move active)
+                QuotaRuntime.record_observation(obs, latency_ms, now_ms)
                 .Done
             }
         }
     }
 
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        QuotaRuntime.on_close(meta.conn_id)
         let active_opt = std.sync.Mutex.with(flights, { mut list =>
             take_flight(mut list, meta.request_id)
         })
@@ -191,7 +203,7 @@ pub layer GatewayExchangeWithRuntime(
 
 // Incremental HTTP/1.1 Gateway server exchange: replies synchronously for buffered JSON endpoints
 // and streams SSE responses chunk-by-chunk via `http.Outcome.Pull` without whole-stream buffering.
-pub layer GatewayExchange(config: arahkan.domain.GatewayConfig): http.Exchange needs { UpstreamTransport, SecretStore, std.sys.Clock } {
+pub layer GatewayExchange(config: arahkan.domain.GatewayConfig): http.Exchange needs { UpstreamTransport, SecretStore, std.sys.Clock, QuotaRuntime } {
     let runtime: RouterRuntime = RouterRuntime.from_config(config)
     let flights: std.sync.Mutex<Vec<FlightEntry>> = std.sync.Mutex.new(Vec.new_linear<FlightEntry>())
     defer release_flights(move flights)
@@ -204,6 +216,8 @@ pub layer GatewayExchange(config: arahkan.domain.GatewayConfig): http.Exchange n
         b.add(.Post, "/v1/embeddings", 3)?
         b.add(.Post, "/v1/responses", 4)?
         b.add(.Post, "/v1/messages", 5)?
+        b.add(.Get, "/api/v1/snapshot", 6)?
+        b.add(.Get, "/api/v1/events", 7)?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -211,7 +225,10 @@ pub layer GatewayExchange(config: arahkan.domain.GatewayConfig): http.Exchange n
             return .Reply(answer.into_json_error())
         }
         let path = std.text.from_utf8_slice(req.path()) ?? ""
-        let now_ms = std.sys.Clock.now() / 1_000_000
+        if path == "/api/v1/snapshot" || path == "/api/v1/events" {
+            return QuotaRuntime.control(meta, req)
+        }
+        let now_ms = wall_ms()
         match begin_request_with_runtime(config, .Some(RouterRuntime.share(runtime)), now_ms, req.method(), path, req.body_bytes()) {
             .Buffered(result) => .Reply(result.response)
             .Streaming(active) => {
@@ -241,7 +258,10 @@ pub layer GatewayExchange(config: arahkan.domain.GatewayConfig): http.Exchange n
             .Some(chunk) => {
                 out.push_bytes(chunk.view_of())
                 if active.finished {
-                    let _ = ActiveSseStream.into_observation_and_close(move active)
+                    let now_ms = wall_ms()
+                    let latency_ms = if now_ms >= active.start_ms { now_ms - active.start_ms } else { 0 }
+                    let obs = ActiveSseStream.into_observation_and_close(move active)
+                    QuotaRuntime.record_observation(obs, latency_ms, now_ms)
                     .Done
                 } else {
                     std.sync.Mutex.with(flights, { mut list =>
@@ -255,13 +275,17 @@ pub layer GatewayExchange(config: arahkan.domain.GatewayConfig): http.Exchange n
                 }
             }
             .None => {
-                let _ = ActiveSseStream.into_observation_and_close(move active)
+                let now_ms = wall_ms()
+                let latency_ms = if now_ms >= active.start_ms { now_ms - active.start_ms } else { 0 }
+                let obs = ActiveSseStream.into_observation_and_close(move active)
+                QuotaRuntime.record_observation(obs, latency_ms, now_ms)
                 .Done
             }
         }
     }
 
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        QuotaRuntime.on_close(meta.conn_id)
         let active_opt = std.sync.Mutex.with(flights, { mut list =>
             take_flight(mut list, meta.request_id)
         })
@@ -294,6 +318,7 @@ pub fn bind_address(host: str, port: u16) -> std.os.Fd needs { std.sys.Net } fai
 
 pub fn serve_listener(move listener: std.os.Fd) needs {
     http.Exchange,
+    http.SseHub,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
@@ -302,7 +327,7 @@ pub fn serve_listener(move listener: std.os.Fd) needs {
     defer { std.sys.Net.close(move listener) ?? () }
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { std.sys.Signals.close(move signals) ?? () }
-    provide { http.SseHub.None, http.WorkerLane.None, http.PipeLane.None, SignalTicker(signals) } {
+    provide { http.WorkerLane.None, http.PipeLane.None, SignalTicker(signals) } {
         http.serve_exchange_on(listener, http.ServeOptions { tick_ms: .Some(10) })?
     }
 }

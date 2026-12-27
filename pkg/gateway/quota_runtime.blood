@@ -1,0 +1,874 @@
+namespace arahkan.gateway
+
+pub const SSE_TOPIC_EVENTS: str = "arahkan.events"
+priv const BURST_WINDOW_MS: u64 = 15_000
+priv const BURST_REQUEST_THRESHOLD: u32 = 3
+
+@derive(Copy, Eq, Show)
+pub enum BudgetGateDecision {
+    Allowed
+    AccountHardCapped
+    GlobalHardCapped
+}
+
+/// Per-Gateway hot state. The HTTP exchange, polling task and timer share one
+/// view. Network, disk and reactor wakeups always run outside the state lock.
+pub shareable service QuotaRuntime default QuotaRuntime.Off {
+    fn control(meta: http.RequestMeta, req: http.Request) -> http.Outcome
+    fn check_budget_before_dispatch(account_id: str, now_ms: u64) -> BudgetGateDecision {
+        let _ = account_id
+        let _ = now_ms
+        .Allowed
+    }
+    fn record_observation(obs: arahkan.domain.PassThroughObservation, latency_ms: u64, now_ms: u64) {
+        let _ = obs
+        let _ = latency_ms
+        let _ = now_ms
+    }
+    fn record_limit_event(
+        route_name: str,
+        provider_id: str,
+        account_id: str,
+        model_id: str,
+        status: u16,
+        headers: [arahkan.domain.HeaderPair],
+        limit_reason: str,
+        now_ms: u64,
+    ) {
+        let _ = route_name
+        let _ = provider_id
+        let _ = account_id
+        let _ = model_id
+        let _ = status
+        let _ = headers
+        let _ = limit_reason
+        let _ = now_ms
+    }
+    fn switch_profile(profile: arahkan.domain.RouteProfile) {
+        let _ = profile
+    }
+    fn on_close(conn_id: http.ConnId) {
+        let _ = conn_id
+    }
+    fn flush_due() {}
+    fn poll_due() {}
+}
+
+pub layer QuotaRuntime.Off: QuotaRuntime {
+    fn control(_meta: http.RequestMeta, _req: http.Request) -> http.Outcome {
+        .Reply(http.Response.status_json(404))
+    }
+}
+
+@derive(Copy)
+priv struct BurstWindow {
+    priv start_ms: u64 = 0
+    priv count: u32 = 0
+}
+
+priv struct QuotaState {
+    priv engine: arahkan.quota.EngineState
+    priv poll_scheduler: arahkan.quota.PollSchedulerState
+    priv ring: EventRing
+    priv coalescer: EventCoalescer
+    priv widget_debouncer: WidgetSnapshotDebouncer
+    priv widget_dirty: bool = false
+    priv profile: arahkan.domain.RouteProfile
+    priv current_month_start_ms: i64 = 0
+    priv account_spend: Map<str, decimal.Decimal>
+    priv global_spend: decimal.Decimal
+    priv recent_bursts: Map<str, BurstWindow>
+    priv polling_in_flight: Set<str>
+}
+
+priv struct ObsCommit {
+    priv sse_record: Option<SseEventRecord>
+    priv widget_bytes: Option<Vec<u8>>
+    priv target_bps: u32
+}
+
+priv struct FlushCommit {
+    priv sse_record: Option<SseEventRecord>
+    priv widget_bytes: Option<Vec<u8>>
+}
+
+priv struct HeadroomSync {
+    priv account_id: str
+    priv model_id: str
+    priv permille: u32
+}
+
+priv struct PollCommit {
+    priv sse_record: Option<SseEventRecord>
+    priv widget_bytes: Option<Vec<u8>>
+    priv headroom_updates: Vec<HeadroomSync>
+}
+
+priv fn profile_name(profile: arahkan.domain.RouteProfile) -> str {
+    match profile {
+        .Balanced => "balanced"
+        .FreeFirst => "free-first"
+        .Fastest => "fastest"
+        .CostSaver => "cost-saver"
+    }
+}
+
+pub fn wall_ms() -> u64 needs { std.sys.Clock } {
+    let ms = std.sys.Clock.wall().ns / 1_000_000
+    if ms < 0 { 0 } else { ms.to_u64() }
+}
+
+priv fn utc_month_start_ms(now_ms: u64) -> i64 {
+    let now_i = if now_ms > std.i64.MAX.to_u64() / 1_000_000 {
+        std.i64.MAX / 1_000_000
+    } else {
+        now_ms.to_i64()
+    }
+    let dt = std.time.utc(std.time.Timestamp { ns: now_i * 1_000_000 })
+    let day_one = std.time.Day(1u8)
+    let first_day = std.time.date(dt.date.year, dt.date.month, day_one) catch {
+        std.Malformed {} => return 0
+    }
+    std.time.days_from_civil(first_day) * arahkan.ledger.DAY_MS
+}
+
+priv fn maybe_rollover_month(mut st: QuotaState, now_ms: u64) {
+    let month_start = utc_month_start_ms(now_ms)
+    if month_start != st.current_month_start_ms {
+        st.account_spend = Map.new()
+        st.global_spend = decimal.Decimal.ZERO
+        st.current_month_start_ms = month_start
+    }
+}
+
+priv fn add_decimal_safe(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal {
+    a.checked_add(b) catch {
+        std.Overflow => a
+    }
+}
+
+priv fn add_spend(mut st: QuotaState, account_id: str, cost: decimal.Decimal) {
+    if cost.is_zero() {
+        return
+    }
+    let prev = st.account_spend.lookup(account_id) ?? decimal.Decimal.ZERO
+    st.account_spend.insert(account_id.clone(), add_decimal_safe(prev, cost))
+    st.global_spend = add_decimal_safe(st.global_spend, cost)
+}
+
+priv fn parse_budget_limit(raw: str) -> Option<decimal.Decimal> {
+    (try arahkan.quota.parse_usd_decimal(raw)).ok()
+}
+
+priv fn compute_budget_warnings(
+    cfg: arahkan.domain.GatewayConfig,
+    st: QuotaState,
+) -> Vec<arahkan.quota.BudgetWarning> {
+    let warnings: Vec<arahkan.quota.BudgetWarning> = []
+    if cfg.budgets.global_monthly_usd is .Some(lim_str) {
+        if parse_budget_limit(lim_str) is .Some(lim_dec) {
+            match arahkan.quota.evaluate_budget(st.global_spend, lim_dec, cfg.budgets.soft_warning_pct, true) {
+                .Ok => ()
+                .SoftWarning { used_pct } => {
+                    warnings.push(arahkan.quota.BudgetWarning {
+                        scope: "global",
+                        account_id: "",
+                        used_pct,
+                        hard_capped: false,
+                        spent_usd: st.global_spend.normalize().to_str(),
+                        limit_usd: lim_dec.normalize().to_str(),
+                    })
+                }
+                .HardCapExceeded { used_pct } => {
+                    warnings.push(arahkan.quota.BudgetWarning {
+                        scope: "global",
+                        account_id: "",
+                        used_pct,
+                        hard_capped: true,
+                        spent_usd: st.global_spend.normalize().to_str(),
+                        limit_usd: lim_dec.normalize().to_str(),
+                    })
+                }
+            }
+        }
+    }
+    for acct in cfg.accounts {
+        if !acct.enabled {
+            continue
+        }
+        let .Some(lim_str) = acct.monthly_budget_usd else { continue }
+        let .Some(lim_dec) = parse_budget_limit(lim_str) else { continue }
+        let spent = st.account_spend.lookup(acct.id) ?? decimal.Decimal.ZERO
+        match arahkan.quota.evaluate_budget(spent, lim_dec, acct.budget_soft_warning_pct, acct.budget_hard_cap) {
+            .Ok => ()
+            .SoftWarning { used_pct } => {
+                warnings.push(arahkan.quota.BudgetWarning {
+                    scope: "account",
+                    account_id: acct.id.clone(),
+                    used_pct,
+                    hard_capped: false,
+                    spent_usd: spent.normalize().to_str(),
+                    limit_usd: lim_dec.normalize().to_str(),
+                })
+            }
+            .HardCapExceeded { used_pct } => {
+                warnings.push(arahkan.quota.BudgetWarning {
+                    scope: "account",
+                    account_id: acct.id.clone(),
+                    used_pct,
+                    hard_capped: true,
+                    spent_usd: spent.normalize().to_str(),
+                    limit_usd: lim_dec.normalize().to_str(),
+                })
+            }
+        }
+    }
+    warnings
+}
+
+priv fn is_account_hard_capped(
+    cfg: arahkan.domain.GatewayConfig,
+    st: QuotaState,
+    account_id: str,
+) -> bool {
+    let .Some(acct) = cfg.find_account(account_id) else { return false }
+    if !acct.enabled || !acct.budget_hard_cap {
+        return false
+    }
+    let .Some(lim_str) = acct.monthly_budget_usd else { return false }
+    let .Some(lim_dec) = parse_budget_limit(lim_str) else { return false }
+    let spent = st.account_spend.lookup(account_id) ?? decimal.Decimal.ZERO
+    arahkan.quota.evaluate_budget(spent, lim_dec, acct.budget_soft_warning_pct, acct.budget_hard_cap) is .HardCapExceeded { .. }
+}
+
+priv fn is_global_hard_capped(
+    cfg: arahkan.domain.GatewayConfig,
+    st: QuotaState,
+) -> bool {
+    let .Some(lim_str) = cfg.budgets.global_monthly_usd else { return false }
+    let .Some(lim_dec) = parse_budget_limit(lim_str) else { return false }
+    arahkan.quota.evaluate_budget(st.global_spend, lim_dec, cfg.budgets.soft_warning_pct, true) is .HardCapExceeded { .. }
+}
+
+priv fn initial_quota_state(
+    cfg: arahkan.domain.GatewayConfig,
+    feed: arahkan.quota.LimitFeedV1,
+) -> std.sync.Mutex<QuotaState> needs { std.sys.Clock, arahkan.ledger.QuotaStore } {
+    let engine = arahkan.quota.EngineState.new()
+    let poll_scheduler = arahkan.quota.PollSchedulerState.new()
+    let now = wall_ms()
+    let month_start = utc_month_start_ms(now)
+
+    for acct in cfg.accounts {
+        if acct.enabled {
+            poll_scheduler.register_account(acct.id, acct.poll_usage, now)
+        }
+    }
+    for route in cfg.routes {
+        for target in route.targets {
+            let .Some(account) = cfg.find_account(target.account_id) else { continue }
+            if !account.enabled { continue }
+            for provider in feed.providers {
+                if provider.provider_id != account.provider_id { continue }
+                for model in provider.models {
+                    if model.model_id != target.model_id { continue }
+                    for window in model.windows {
+                        engine.seed_from_limit_feed(provider.provider_id, account.id, model.model_id, window, now)
+                    }
+                }
+            }
+        }
+    }
+
+    let account_spend: Map<str, decimal.Decimal> = Map.new()
+    let global_spend = decimal.Decimal.ZERO
+    let rollups = match try arahkan.ledger.QuotaStore.query_rollups(arahkan.ledger.GRANULARITY_HOUR, month_start) {
+        .Ok(rows) => rows
+        .Err(err) => {
+            let _ = err
+            []
+        }
+    }
+    for row in rollups {
+        if parse_budget_limit(row.total_cost_usd) is .Some(cost) {
+            let prev = account_spend.lookup(row.account_id) ?? decimal.Decimal.ZERO
+            account_spend.insert(row.account_id.clone(), add_decimal_safe(prev, cost))
+            global_spend = add_decimal_safe(global_spend, cost)
+        }
+    }
+
+    std.sync.Mutex.new(QuotaState {
+        engine,
+        poll_scheduler,
+        ring: EventRing.new(),
+        coalescer: EventCoalescer.new(),
+        widget_debouncer: WidgetSnapshotDebouncer.new(),
+        widget_dirty: false,
+        profile: cfg.default_profile,
+        current_month_start_ms: month_start,
+        account_spend,
+        global_spend,
+        recent_bursts: Map.new(),
+        polling_in_flight: Set.new(),
+    })
+}
+
+priv fn release_quota_state(move state: std.sync.Mutex<QuotaState>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+priv fn release_router_slot(move slot: std.sync.Mutex<RouterRuntime>) {
+    let rt = std.sync.Mutex.into_inner(move slot)
+    RouterRuntime.release(move rt)
+}
+
+priv fn control_authorized(cfg: arahkan.domain.GatewayConfig, req: http.Request) -> bool needs { SecretStore } {
+    let .Some(reference) = cfg.control_secret_ref else { return false }
+    let .Some(token) = req.bearer() else { return false }
+    let secret = match try SecretStore.get(reference) {
+        .Ok(s) => move s
+        .Err(SecretError.NotFound)
+            | .Err(SecretError.AccessDenied)
+            | .Err(SecretError.Unavailable)
+            | .Err(SecretError.InvalidRef) => return false
+    }
+    defer arahkan.domain.SecretBytes.zeroize(move secret)
+    let expected = secret.as_bytes()
+    if expected.is_empty() || expected.len() != token.len() { return false }
+    let diff: u8 = 0
+    for i in 0..expected.len() {
+        diff = diff | (token.byte(i) ^ expected[i])
+    }
+    diff == 0
+}
+
+priv fn parse_last_event_id(req: http.Request) -> Option<u64> {
+    let .Some(raw) = req.header("Last-Event-ID") else { return .None }
+    let trimmed = raw.trim_view()
+    if trimmed.is_empty() {
+        return .None
+    }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+    }
+    (try std.num.parse_u64(trimmed)).ok()
+}
+
+priv fn build_snapshot(
+    cfg: arahkan.domain.GatewayConfig,
+    mut st: QuotaState,
+    now_ms: u64,
+) -> arahkan.quota.SnapshotV1 {
+    let warnings = compute_budget_warnings(cfg, st)
+    st.engine.build_snapshot(st.ring.latest_seq(), now_ms, profile_name(st.profile), warnings)
+}
+
+priv fn abs_diff_u32(a: u32, b: u32) -> u64 {
+    if a >= b { (a - b).to_u64() } else { (b - a).to_u64() }
+}
+
+priv fn emit_sse_frame(rec: SseEventRecord) needs { http.SseHub } {
+    if http.SseHub.is_active() {
+        let _ = http.SseHub.publish(
+            SSE_TOPIC_EVENTS,
+            http.SseFrame {
+                event: rec.event.clone(),
+                id: "${rec.id}",
+                data: rec.data.clone(),
+            },
+        )
+    }
+}
+
+priv fn flush_widget_bytes(bytes_opt: Option<Vec<u8>>) needs { WidgetSnapshotSink } {
+    if bytes_opt is .Some(bytes) {
+        let _ok = match try WidgetSnapshotSink.write_snapshot(bytes.view_of()) {
+            .Ok(()) => true
+            .Err(WidgetSinkError.IoFailed) | .Err(WidgetSinkError.InvalidPath) => false
+        }
+    }
+}
+
+priv fn compute_cost(
+    feed: arahkan.quota.LimitFeedV1,
+    provider_id: str,
+    model_id: str,
+    usage: arahkan.domain.TokenUsage,
+) -> (decimal.Decimal, i64) {
+    let .Some(pricing) = arahkan.quota.find_model_pricing(feed, provider_id, model_id) else {
+        return (decimal.Decimal.ZERO, 0)
+    }
+    let cost_dec = match try arahkan.quota.compute_request_cost_usd(usage, pricing) {
+        .Ok(d) => d
+        .Err(err) => {
+            let _ = err
+            return (decimal.Decimal.ZERO, 0)
+        }
+    }
+    let cost_micro = match try arahkan.quota.cost_to_micro_usd(cost_dec) {
+        .Ok(m) => m
+        .Err(err) => {
+            let _ = err
+            0
+        }
+    }
+    (cost_dec, cost_micro)
+}
+
+priv fn track_burst(mut st: QuotaState, account_id: str, now_ms: u64) -> bool {
+    let prev = st.recent_bursts.lookup(account_id) ?? BurstWindow {}
+    let next = if prev.count == 0 || now_ms < prev.start_ms || (now_ms - prev.start_ms) >= BURST_WINDOW_MS {
+        BurstWindow { start_ms: now_ms, count: 1 }
+    } else {
+        BurstWindow { start_ms: prev.start_ms, count: prev.count + 1 }
+    }
+    let triggered = next.count >= BURST_REQUEST_THRESHOLD
+    st.recent_bursts.insert(account_id.clone(), next)
+    triggered
+}
+
+pub layer QuotaRuntime.Live(
+    config: arahkan.domain.GatewayConfig,
+    move router: RouterRuntime,
+    feed: arahkan.quota.LimitFeedV1,
+): QuotaRuntime needs { std.sys.Clock, SecretStore, UpstreamTransport, arahkan.ledger.QuotaStore, WidgetSnapshotSink, http.SseHub } {
+    let router_slot: std.sync.Mutex<RouterRuntime> = std.sync.Mutex.new(move router)
+    defer release_router_slot(move router_slot)
+    let state: std.sync.Mutex<QuotaState> = initial_quota_state(config, feed)
+    defer release_quota_state(move state)
+
+    fn control(meta: http.RequestMeta, req: http.Request) -> http.Outcome {
+        match req.method() {
+            .Get | .Head => ()
+            _ => return .Reply(http.Response.wrong_method_json("GET, HEAD"))
+        }
+        if !control_authorized(config, req) {
+            let denied = http.Response.status_json(401)
+            denied.headers = "WWW-Authenticate: Bearer\r\nCache-Control: no-store\r\n"
+            return .Reply(denied)
+        }
+        let path = std.text.from_utf8_slice(req.path()) ?? ""
+        let now = wall_ms()
+
+        if path == "/api/v1/events" {
+            let last_id = parse_last_event_id(req)
+            let initial_events: Vec<SseEventRecord> = std.sync.Mutex.with(state, { mut st =>
+                maybe_rollover_month(mut st, now)
+                for acct in config.accounts {
+                    if acct.enabled {
+                        st.poll_scheduler.request_trigger(acct.id, .UiOpen, now)
+                    }
+                }
+                match st.ring.replay_since(last_id) {
+                    .Events(recs) => move recs
+                    .NeedSnapshot => {
+                        let snap = build_snapshot(config, mut st, now)
+                        [SseEventRecord {
+                            id: snap.seq,
+                            event: EventKind.wire_name(.Snapshot),
+                            data: std.json.encode(snap),
+                        }]
+                    }
+                }
+            })
+            if http.SseHub.is_active() {
+                if !http.SseHub.subscribe(meta.conn_id, SSE_TOPIC_EVENTS) {
+                    return .Reply(http.Response.status_json(503))
+                }
+                for rec in initial_events {
+                    let _ = http.SseHub.push_to(
+                        meta.conn_id,
+                        http.SseFrame {
+                            event: rec.event,
+                            id: "${rec.id}",
+                            data: rec.data,
+                        },
+                    )
+                }
+                let base = http.ResponseHead.new(200)
+                let head = match try base.with_added_header("Cache-Control", "no-store") {
+                    .Ok(h) => h.clone()
+                    .Err(http.InvalidHeader.EmptyName)
+                        | .Err(http.InvalidHeader.BadNameByte { .. })
+                        | .Err(http.InvalidHeader.BadValueByte { .. })
+                        | .Err(http.InvalidHeader.EmptyBearerToken) => http.ResponseHead.new(200)
+                }
+                return .Sse {
+                    head,
+                    config: http.SseConfig { heartbeat_ms: EVENT_HEARTBEAT_MS },
+                    flight: http.FlightId.new(meta.request_id),
+                }
+            }
+            let out = ""
+            for rec in initial_events {
+                out.push(format_sse_record(rec))
+            }
+            return .Reply(http.Response {
+                status: 200,
+                content_type: "text/event-stream",
+                headers: "Cache-Control: no-store\r\nX-Accel-Buffering: no\r\n",
+                body: .Text(move out),
+            })
+        }
+
+        let current = std.sync.Mutex.with(state, { mut st =>
+            maybe_rollover_month(mut st, now)
+            for acct in config.accounts {
+                if acct.enabled {
+                    st.poll_scheduler.request_trigger(acct.id, .UiOpen, now)
+                }
+            }
+            build_snapshot(config, mut st, now)
+        })
+        let response = http.Response.json(200, current)
+        response.headers = "Cache-Control: no-store\r\n"
+        .Reply(response)
+    }
+
+    fn check_budget_before_dispatch(account_id: str, now_ms: u64) -> BudgetGateDecision {
+        std.sync.Mutex.with(state, { mut st =>
+            maybe_rollover_month(mut st, now_ms)
+            if is_global_hard_capped(config, st) {
+                return .GlobalHardCapped
+            }
+            if !account_id.is_empty() && is_account_hard_capped(config, st, account_id) {
+                return .AccountHardCapped
+            }
+            .Allowed
+        })
+    }
+
+    fn record_observation(obs: arahkan.domain.PassThroughObservation, latency_ms: u64, now_ms: u64) {
+        let (cost_dec, cost_micro_usd) = compute_cost(feed, obs.provider_id, obs.model_id, obs.usage)
+        let commit: ObsCommit = std.sync.Mutex.with(state, { mut st =>
+            maybe_rollover_month(mut st, now_ms)
+            let before_bps = st.engine.remaining_quota_bps(obs.account_id)
+            let was_capped = is_account_hard_capped(config, st, obs.account_id) || is_global_hard_capped(config, st)
+            let _ = st.engine.reconcile_live_headers(
+                obs.provider_id,
+                obs.account_id,
+                obs.model_id,
+                obs.status,
+                obs.response_headers,
+                obs.usage,
+                now_ms,
+            )
+            add_spend(mut st, obs.account_id, cost_dec)
+            st.poll_scheduler.record_activity(obs.account_id, now_ms)
+            let after_bps = st.engine.remaining_quota_bps(obs.account_id)
+            let target_bps = st.engine.target_remaining_quota_bps(obs.account_id, obs.model_id)
+            let delta_bps = abs_diff_u32(before_bps, after_bps)
+            let burst_hit = track_burst(mut st, obs.account_id, now_ms)
+            if obs.status == 429 {
+                st.poll_scheduler.request_trigger(obs.account_id, .RateLimited429, now_ms)
+            } else if burst_hit || delta_bps >= WIDGET_IMMEDIATE_DELTA_BPS {
+                st.poll_scheduler.request_trigger(obs.account_id, .Burst, now_ms)
+            }
+            let now_capped = is_account_hard_capped(config, st, obs.account_id) || is_global_hard_capped(config, st)
+            let newly_capped = !was_capped && now_capped
+            let is_critical = obs.status == 429 || newly_capped || after_bps == 0
+            let snap_opt: Option<arahkan.quota.SnapshotV1> = .None
+            let sse_record: Option<SseEventRecord> = if is_critical {
+                let kind_name = EventKind.wire_name(.QuotaExhausted)
+                let snap = build_snapshot(config, mut st, now_ms)
+                let payload = std.json.encode(snap)
+                let seq = st.ring.push(kind_name, payload)
+                snap_opt = .Some(move snap)
+                .Some(SseEventRecord { id: seq, event: kind_name, data: payload })
+            } else {
+                let snap = build_snapshot(config, mut st, now_ms)
+                let payload = std.json.encode(snap)
+                st.coalescer.queue_delta(payload, now_ms)
+                snap_opt = .Some(move snap)
+                match st.coalescer.flush_due(now_ms) {
+                    .Some(flushed) => {
+                        let name = EventKind.wire_name(.QuotaDelta)
+                        let seq = st.ring.push(name, flushed)
+                        .Some(SseEventRecord { id: seq, event: name, data: flushed })
+                    }
+                    .None => .None
+                }
+            }
+            st.widget_dirty = true
+            let widget_trigger: WidgetFlushTrigger = if obs.status == 429 || newly_capped {
+                .RateLimited429
+            } else {
+                .Routine
+            }
+            let widget_bytes: Option<Vec<u8>> = if st.widget_debouncer.should_flush(now_ms, delta_bps, widget_trigger) {
+                st.widget_debouncer.mark_flushed(now_ms)
+                st.widget_dirty = false
+                match snap_opt {
+                    .Some(snap) => .Some(std.bytes.of_str(std.json.encode(snap)))
+                    .None => .Some(std.bytes.of_str(std.json.encode(build_snapshot(config, mut st, now_ms))))
+                }
+            } else {
+                .None
+            }
+            ObsCommit { sse_record, widget_bytes, target_bps }
+        })
+
+        std.sync.Mutex.with(router_slot, { rt =>
+            rt.set_quota_headroom(obs.account_id, obs.model_id, commit.target_bps / 10)
+        })
+
+        let cached_tok = if obs.usage.cached_tokens > obs.usage.prompt_tokens {
+            obs.usage.prompt_tokens
+        } else {
+            obs.usage.cached_tokens
+        }
+        let ledger_ts = if now_ms > std.i64.MAX.to_u64() { std.i64.MAX } else { now_ms.to_i64() }
+        let _recorded = match try arahkan.ledger.QuotaStore.record_event(arahkan.ledger.UsageLedgerEvent {
+            timestamp_ms: ledger_ts,
+            route_name: obs.route_name.clone(),
+            provider_id: obs.provider_id.clone(),
+            account_id: obs.account_id.clone(),
+            model_id: obs.model_id.clone(),
+            status: obs.status,
+            streamed: obs.streamed,
+            prompt_tokens: obs.usage.prompt_tokens,
+            completion_tokens: obs.usage.completion_tokens,
+            cached_tokens: cached_tok,
+            latency_ms,
+            cost_usd: cost_dec.normalize().to_str(),
+            cost_micro_usd,
+            limit_reason: "",
+        }) {
+            .Ok(()) => true
+            .Err(arahkan.ledger.QuotaStoreError.Database(_))
+                | .Err(arahkan.ledger.QuotaStoreError.InvalidInput)
+                | .Err(arahkan.ledger.QuotaStoreError.Closed)
+                | .Err(arahkan.ledger.QuotaStoreError.QueueFull) => false
+        }
+
+        flush_widget_bytes(commit.widget_bytes)
+        if commit.sse_record is .Some(rec) {
+            emit_sse_frame(rec)
+        }
+    }
+
+    fn record_limit_event(
+        route_name: str,
+        provider_id: str,
+        account_id: str,
+        model_id: str,
+        status: u16,
+        headers: [arahkan.domain.HeaderPair],
+        limit_reason: str,
+        now_ms: u64,
+    ) {
+        let commit: ObsCommit = std.sync.Mutex.with(state, { mut st =>
+            maybe_rollover_month(mut st, now_ms)
+            let target_bps: u32 = arahkan.quota.BPS_SCALE
+            if !account_id.is_empty() && !headers.is_empty() {
+                let _ = st.engine.reconcile_live_headers(
+                    provider_id,
+                    account_id,
+                    model_id,
+                    status,
+                    headers,
+                    arahkan.domain.TokenUsage {},
+                    now_ms,
+                )
+                target_bps = st.engine.target_remaining_quota_bps(account_id, model_id)
+            } else if !account_id.is_empty() {
+                target_bps = st.engine.target_remaining_quota_bps(account_id, model_id)
+            }
+            if !account_id.is_empty() {
+                st.poll_scheduler.request_trigger(account_id, .RateLimited429, now_ms)
+            }
+            let snap = build_snapshot(config, mut st, now_ms)
+            let payload = std.json.encode(snap)
+            let name = EventKind.wire_name(.QuotaExhausted)
+            let seq = st.ring.push(name, payload)
+            st.widget_debouncer.mark_flushed(now_ms)
+            st.widget_dirty = false
+            ObsCommit {
+                sse_record: .Some(SseEventRecord { id: seq, event: name, data: payload }),
+                widget_bytes: .Some(std.bytes.of_str(std.json.encode(snap))),
+                target_bps,
+            }
+        })
+
+        if !account_id.is_empty() && !model_id.is_empty() {
+            std.sync.Mutex.with(router_slot, { rt =>
+                rt.set_quota_headroom(account_id, model_id, commit.target_bps / 10)
+            })
+        }
+
+        if limit_reason != arahkan.quota.LIMIT_REASON_LOCAL_BUDGET {
+            let ledger_ts = if now_ms > std.i64.MAX.to_u64() { std.i64.MAX } else { now_ms.to_i64() }
+            let _recorded = match try arahkan.ledger.QuotaStore.record_event(arahkan.ledger.UsageLedgerEvent {
+                timestamp_ms: ledger_ts,
+                route_name: route_name.clone(),
+                provider_id: provider_id.clone(),
+                account_id: account_id.clone(),
+                model_id: model_id.clone(),
+                status,
+                streamed: false,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                cached_tokens: 0,
+                latency_ms: 0,
+                cost_usd: "0",
+                cost_micro_usd: 0,
+                limit_reason: limit_reason.clone(),
+            }) {
+                .Ok(()) => true
+                .Err(arahkan.ledger.QuotaStoreError.Database(_))
+                    | .Err(arahkan.ledger.QuotaStoreError.InvalidInput)
+                    | .Err(arahkan.ledger.QuotaStoreError.Closed)
+                    | .Err(arahkan.ledger.QuotaStoreError.QueueFull) => false
+            }
+        }
+
+        flush_widget_bytes(commit.widget_bytes)
+        if commit.sse_record is .Some(rec) {
+            emit_sse_frame(rec)
+        }
+    }
+
+    fn switch_profile(profile: arahkan.domain.RouteProfile) {
+        let now = wall_ms()
+        let commit: FlushCommit = std.sync.Mutex.with(state, { mut st =>
+            maybe_rollover_month(mut st, now)
+            st.profile = profile
+            let snap = build_snapshot(config, mut st, now)
+            let payload = std.json.encode(snap)
+            let name = EventKind.wire_name(.ProfileChanged)
+            let seq = st.ring.push(name, payload)
+            st.widget_debouncer.mark_flushed(now)
+            st.widget_dirty = false
+            FlushCommit {
+                sse_record: .Some(SseEventRecord { id: seq, event: name, data: payload }),
+                widget_bytes: .Some(std.bytes.of_str(std.json.encode(snap))),
+            }
+        })
+        std.sync.Mutex.with(router_slot, { rt =>
+            rt.set_profile(profile)
+        })
+        flush_widget_bytes(commit.widget_bytes)
+        if commit.sse_record is .Some(rec) {
+            emit_sse_frame(rec)
+        }
+    }
+
+    fn on_close(conn_id: http.ConnId) {
+        if http.SseHub.is_active() {
+            http.SseHub.unsubscribe_all(conn_id)
+        }
+    }
+
+    fn flush_due() {
+        let now = wall_ms()
+        let commit: FlushCommit = std.sync.Mutex.with(state, { mut st =>
+            maybe_rollover_month(mut st, now)
+            let sse_record: Option<SseEventRecord> = match st.coalescer.flush_due(now) {
+                .Some(payload) => {
+                    let name = EventKind.wire_name(.QuotaDelta)
+                    let seq = st.ring.push(name, payload)
+                    .Some(SseEventRecord { id: seq, event: name, data: payload })
+                }
+                .None => .None
+            }
+            let widget_bytes: Option<Vec<u8>> = if st.widget_dirty && st.widget_debouncer.should_flush(now, 0, .Routine) {
+                st.widget_debouncer.mark_flushed(now)
+                st.widget_dirty = false
+                .Some(std.bytes.of_str(std.json.encode(build_snapshot(config, mut st, now))))
+            } else {
+                .None
+            }
+            FlushCommit { sse_record, widget_bytes }
+        })
+        flush_widget_bytes(commit.widget_bytes)
+        if commit.sse_record is .Some(rec) {
+            emit_sse_frame(rec)
+        }
+    }
+
+    fn poll_due() {
+        let now = wall_ms()
+        let due_accounts: Vec<str> = std.sync.Mutex.with(state, { mut st =>
+            let ready = st.poll_scheduler.due_accounts(now)
+            let claimed: Vec<str> = []
+            for acct_id in ready {
+                if st.polling_in_flight.insert(acct_id.clone()) {
+                    claimed.push(acct_id.clone())
+                }
+            }
+            claimed
+        })
+
+        for acct_id in due_accounts {
+            let fetched = try fetch_usage_windows(config, acct_id, now)
+            let commit: PollCommit = std.sync.Mutex.with(state, { mut st =>
+                let _ = st.polling_in_flight.remove(acct_id)
+                st.poll_scheduler.mark_polled(acct_id, now)
+                let windows = match fetched {
+                    .Ok(ws) => move ws
+                    .Err(_) => []
+                }
+                if windows.is_empty() {
+                    return PollCommit {
+                        sse_record: .None,
+                        widget_bytes: .None,
+                        headroom_updates: [],
+                    }
+                }
+                let before_bps = st.engine.remaining_quota_bps(acct_id)
+                for w in windows {
+                    st.engine.reconcile_usage_api(w, now)
+                }
+                let after_bps = st.engine.remaining_quota_bps(acct_id)
+                let delta_bps = abs_diff_u32(before_bps, after_bps)
+                let headroom_updates: Vec<HeadroomSync> = []
+                for route in config.routes {
+                    for target in route.targets {
+                        if target.account_id == acct_id {
+                            let target_bps = st.engine.target_remaining_quota_bps(acct_id, target.model_id)
+                            headroom_updates.push(HeadroomSync {
+                                account_id: acct_id.clone(),
+                                model_id: target.model_id.clone(),
+                                permille: target_bps / 10,
+                            })
+                        }
+                    }
+                }
+                let snap = build_snapshot(config, mut st, now)
+                let payload = std.json.encode(snap)
+                st.coalescer.queue_delta(payload, now)
+                let sse_record: Option<SseEventRecord> = match st.coalescer.flush_due(now) {
+                    .Some(flushed) => {
+                        let name = EventKind.wire_name(.QuotaDelta)
+                        let seq = st.ring.push(name, flushed)
+                        .Some(SseEventRecord { id: seq, event: name, data: flushed })
+                    }
+                    .None => .None
+                }
+                st.widget_dirty = true
+                let widget_bytes: Option<Vec<u8>> = if st.widget_debouncer.should_flush(now, delta_bps, .Routine) {
+                    st.widget_debouncer.mark_flushed(now)
+                    st.widget_dirty = false
+                    .Some(std.bytes.of_str(std.json.encode(snap)))
+                } else {
+                    .None
+                }
+                PollCommit { sse_record, widget_bytes, headroom_updates }
+            })
+            if !commit.headroom_updates.is_empty() {
+                std.sync.Mutex.with(router_slot, { rt =>
+                    for upd in commit.headroom_updates {
+                        rt.set_quota_headroom(upd.account_id, upd.model_id, upd.permille)
+                    }
+                })
+            }
+            flush_widget_bytes(commit.widget_bytes)
+            if commit.sse_record is .Some(rec) {
+                emit_sse_frame(rec)
+            }
+        }
+    }
+}

@@ -88,19 +88,21 @@ pub fn load_env_and_file_env_secrets(
     config: arahkan.domain.GatewayConfig,
 ) -> Vec<arahkan.gateway.SecretEntry> needs { std.sys.Env, std.sys.Fs } {
     let entries: Vec<arahkan.gateway.SecretEntry> = []
-    let seen = Set.new()
+    let refs = Set.new<str>()
+    if config.control_secret_ref is .Some(control_ref) {
+        let _ = refs.insert(control_ref.clone())
+    }
     for acct in config.accounts {
-        if !acct.enabled {
-            continue
+        if acct.enabled {
+            let _ = refs.insert(acct.secret_ref.clone())
         }
-        let .Some(var_name) = env_ref_name(acct.secret_ref) else {
-            continue
-        }
-        if !seen.insert(acct.secret_ref.clone()) {
+    }
+    for secret_ref in refs.items_view() {
+        let .Some(var_name) = env_ref_name(secret_ref) else {
             continue
         }
         if std.sys.Env.var(var_name) is .Some(val) {
-            entries.push(arahkan.gateway.SecretEntry.from_str(acct.secret_ref, val))
+            entries.push(arahkan.gateway.SecretEntry.from_str(secret_ref, val))
             continue
         }
         let file_var = "${var_name}_FILE"
@@ -112,7 +114,7 @@ pub fn load_env_and_file_env_secrets(
                 let copy = secret.as_bytes().to_vec()
                 arahkan.domain.SecretBytes.zeroize(move secret)
                 entries.push(arahkan.gateway.SecretEntry {
-                    secret_ref: acct.secret_ref.clone(),
+                    secret_ref: secret_ref.clone(),
                     value: move copy,
                 })
             }

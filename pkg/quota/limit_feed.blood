@@ -1,0 +1,408 @@
+namespace arahkan.quota
+
+pub const LIMIT_FEED_SCHEMA_VERSION: u32 = 1
+pub const LIMIT_FEED_MAX_BYTES: u64 = 2 * 1024 * 1024
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct LimitFeedWindowDef {
+    pub scope: Scope = .Model
+    pub metric: Metric
+    pub kind: WindowKind
+    pub period_sec: u64 = 0
+    pub limit_units: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LimitFeedModel {
+    pub model_id: str
+    pub max_context_tokens: u64 = 0
+    pub input_usd_per_million: str = "0"
+    pub output_usd_per_million: str = "0"
+    pub cached_input_usd_per_million: str = "0"
+    pub windows: Vec<LimitFeedWindowDef> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LimitFeedProvider {
+    pub provider_id: str
+    pub display_name: str
+    pub models: Vec<LimitFeedModel> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LimitFeedV1 {
+    pub schema_version: u32 = LIMIT_FEED_SCHEMA_VERSION
+    pub updated_at_ms: u64 = 0
+    pub etag: str = ""
+    pub providers: Vec<LimitFeedProvider> = []
+}
+
+// Derived JSON ignores unknown fields and accepts the last copy of a key. Require
+// metadata only, including after JSON escape decoding, at each level of the feed.
+priv fn metadata_key(parent: str, key: str) -> bool {
+    match parent {
+        "" => key == "schema_version" || key == "updated_at_ms" || key == "etag" || key == "providers"
+        "providers" => key == "provider_id" || key == "display_name" || key == "models"
+        "models" => key == "model_id" || key == "max_context_tokens" || key == "windows"
+            || key == "input_usd_per_million" || key == "output_usd_per_million" || key == "cached_input_usd_per_million"
+        "windows" => key == "scope" || key == "metric" || key == "kind" || key == "period_sec" || key == "limit_units"
+        _ => false
+    }
+}
+
+priv fn validate_metadata(input: std.json.Cursor, parent: str) fails { std.json.Bad, Error } {
+    let cursor = input
+    let seen = Set.new<str>()
+    loop {
+        let .Some(field) = cursor.next_field()? else { break }
+        let key = field.key_str()?
+        if !metadata_key(parent, key) { fail .ForbiddenField { field: key } }
+        if !seen.insert(key.clone()) { fail .InvalidSchema { message: "duplicate field in Limit Feed" } }
+        if key == "providers" || key == "models" || key == "windows" {
+            let children = field.value
+            loop {
+                let .Some(child) = children.next_elem()? else { break }
+                validate_metadata(child, key)?
+            }
+        } else if field.value.kind()? is .Object {
+            // std.Json additionally accepts a wrapped unit variant {"Name":{}}.
+            let wrapper = field.value
+            let .Some(variant) = wrapper.next_field()? else { fail .InvalidSchema { message: "empty enum" } }
+            let payload = variant.value
+            if payload.next_field()?.is_some() || wrapper.next_field()?.is_some() {
+                fail .InvalidSchema { message: "unexpected data inside an enum" }
+            }
+        }
+    }
+    if parent.is_empty() && (!seen.contains("schema_version") || !seen.contains("providers")) {
+        fail .InvalidSchema { message: "schema_version and providers are required" }
+    }
+}
+
+priv fn validate_rate(rate: str) fails { Error } {
+    if !arahkan.domain.is_usd_amount(rate, 22) { fail .InvalidDecimal { value: rate.clone() } }
+}
+
+priv fn validate_model(model: LimitFeedModel) fails { Error } {
+    if model.model_id.trim_view().is_empty() {
+        fail .InvalidSchema { message: "empty Limit Feed model_id" }
+    }
+    validate_rate(model.input_usd_per_million)?
+    validate_rate(model.output_usd_per_million)?
+    validate_rate(model.cached_input_usd_per_million)?
+    let seen = Set.new()
+    for w in model.windows {
+        if ((w.kind is .Rolling || w.kind is .Fixed) && w.period_sec == 0) || w.period_sec > std.u64.MAX / 1000 {
+            fail .InvalidSchema { message: "invalid Quota Window period" }
+        }
+        if !seen.insert((w.scope, w.metric, w.kind, w.period_sec)) {
+            fail .InvalidSchema { message: "duplicate Quota Window" }
+        }
+    }
+}
+
+pub fn compiled_in_limit_feed() -> LimitFeedV1 {
+    LimitFeedV1 {
+        schema_version: LIMIT_FEED_SCHEMA_VERSION,
+        updated_at_ms: 0,
+        etag: "builtin-v1",
+        providers: [
+            LimitFeedProvider {
+                provider_id: "openai",
+                display_name: "OpenAI",
+                models: [
+                    LimitFeedModel {
+                        model_id: "gpt-4.1",
+                        max_context_tokens: 1_047_576,
+                        input_usd_per_million: "2.00",
+                        output_usd_per_million: "8.00",
+                        cached_input_usd_per_million: "0.50",
+                        windows: [
+                            LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 500 },
+                            LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 30_000 },
+                        ],
+                    },
+                    LimitFeedModel {
+                        model_id: "gpt-4.1-mini",
+                        max_context_tokens: 1_047_576,
+                        input_usd_per_million: "0.40",
+                        output_usd_per_million: "1.60",
+                        cached_input_usd_per_million: "0.10",
+                        windows: [
+                            LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 500 },
+                            LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 200_000 },
+                        ],
+                    },
+                    LimitFeedModel {
+                        model_id: "gpt-4o",
+                        max_context_tokens: 128_000,
+                        input_usd_per_million: "2.50",
+                        output_usd_per_million: "10.00",
+                        cached_input_usd_per_million: "1.25",
+                        windows: [
+                            LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 500 },
+                            LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 30_000 },
+                        ],
+                    },
+                ],
+            },
+            LimitFeedProvider {
+                provider_id: "anthropic",
+                display_name: "Anthropic",
+                models: [
+                    LimitFeedModel {
+                        model_id: "claude-sonnet-4",
+                        max_context_tokens: 200_000,
+                        input_usd_per_million: "3.00",
+                        output_usd_per_million: "15.00",
+                        cached_input_usd_per_million: "0.30",
+                        windows: [
+                            LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 50 },
+                            LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 40_000 },
+                            LimitFeedWindowDef { scope: .Account, metric: .Tokens, kind: .Rolling, period_sec: 18_000, limit_units: 250_000 },
+                        ],
+                    },
+                    LimitFeedModel {
+                        model_id: "claude-3-5-haiku",
+                        max_context_tokens: 200_000,
+                        input_usd_per_million: "0.80",
+                        output_usd_per_million: "4.00",
+                        cached_input_usd_per_million: "0.08",
+                        windows: [
+                            LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 50 },
+                            LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 50_000 },
+                        ],
+                    },
+                ],
+            },
+            LimitFeedProvider {
+                provider_id: "gemini",
+                display_name: "Google Gemini",
+                models: [
+                    LimitFeedModel {
+                        model_id: "gemini-2.5-pro",
+                        max_context_tokens: 1_048_576,
+                        input_usd_per_million: "1.25",
+                        output_usd_per_million: "10.00",
+                        cached_input_usd_per_million: "0.3125",
+                        windows: [
+                            LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 150 },
+                            LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 250_000 },
+                        ],
+                    },
+                    LimitFeedModel {
+                        model_id: "gemini-2.5-flash",
+                        max_context_tokens: 1_048_576,
+                        input_usd_per_million: "0.15",
+                        output_usd_per_million: "0.60",
+                        cached_input_usd_per_million: "0.0375",
+                        windows: [
+                            LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 1000 },
+                            LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 1_000_000 },
+                        ],
+                    },
+                ],
+            },
+        ],
+    }
+}
+
+pub fn parse_and_validate_remote_limit_feed(raw: [u8]) -> LimitFeedV1 fails { Error } {
+    if raw.len() > LIMIT_FEED_MAX_BYTES {
+        fail .FeedTooLarge { len: raw.len(), max: LIMIT_FEED_MAX_BYTES }
+    }
+    let feed = try {
+        let decoded = std.json.decode_bytes<LimitFeedV1>(raw)?
+        validate_metadata(std.json.Cursor.new(raw), "")?
+        decoded
+    } catch {
+        std.json.Bad { .. } => fail .InvalidSchema { message: "limit_feed_v1 does not match required schema" }
+        _ => ?
+    }
+    if feed.schema_version != LIMIT_FEED_SCHEMA_VERSION {
+        fail .InvalidSchema { message: "unsupported limit_feed_v1 schema_version ${feed.schema_version}" }
+    }
+    let providers = std.OrderedMap.new<str, bool>()
+    for prov in feed.providers {
+        if prov.provider_id.trim_view().is_empty() || providers.contains(prov.provider_id) {
+            fail .InvalidSchema { message: "empty or duplicate Limit Feed provider_id" }
+        }
+        providers.insert(prov.provider_id.clone(), true)
+        let models = std.OrderedMap.new<str, bool>()
+        for model in prov.models {
+            if models.contains(model.model_id) {
+                fail .InvalidSchema { message: "duplicate Limit Feed model_id" }
+            }
+            models.insert(model.model_id.clone(), true)
+            validate_model(model)?
+        }
+    }
+    feed
+}
+
+priv fn upsert_window_def(mut windows: Vec<LimitFeedWindowDef>, def: LimitFeedWindowDef) {
+    for i in 0..windows.len() {
+        let cur = windows[i]
+        if cur.scope == def.scope && cur.metric == def.metric && cur.kind == def.kind && cur.period_sec == def.period_sec {
+            windows[i] = def
+            return
+        }
+    }
+    windows.push(def)
+}
+
+priv fn find_provider_idx(providers: [LimitFeedProvider], provider_id: str) -> Option<u64> {
+    for i in 0..providers.len() {
+        if providers[i].provider_id == provider_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_model_idx(models: [LimitFeedModel], model_id: str) -> Option<u64> {
+    for i in 0..models.len() {
+        if models[i].model_id == model_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn merge_provider(mut target: Vec<LimitFeedProvider>, incoming: LimitFeedProvider) {
+    let .Some(pidx) = find_provider_idx(target, incoming.provider_id) else {
+        target.push(incoming.clone())
+        return
+    }
+    let existing_prov = target[pidx].clone()
+    for model in incoming.models {
+        match find_model_idx(existing_prov.models, model.model_id) {
+            .Some(midx) => {
+                existing_prov.models[midx] = model.clone()
+            }
+            .None => {
+                existing_prov.models.push(model.clone())
+            }
+        }
+    }
+    target[pidx] = existing_prov
+}
+
+priv fn apply_local_override(
+    mut providers: Vec<LimitFeedProvider>,
+    ov: arahkan.domain.LimitOverrideConfig,
+) fails { Error } {
+    let pidx = match find_provider_idx(providers, ov.provider_id) {
+        .Some(i) => i
+        .None => {
+            providers.push(LimitFeedProvider {
+                provider_id: ov.provider_id.clone(),
+                display_name: ov.provider_id.clone(),
+                models: [],
+            })
+            providers.len() - 1
+        }
+    }
+    let prov = providers[pidx].clone()
+    let midx = match find_model_idx(prov.models, ov.model_id) {
+        .Some(i) => i
+        .None => {
+            prov.models.push(LimitFeedModel { model_id: ov.model_id.clone() })
+            prov.models.len() - 1
+        }
+    }
+    let model = prov.models[midx].clone()
+    if ov.input_usd_per_million is .Some(v) {
+        validate_rate(v)?
+        model.input_usd_per_million = v.clone()
+    }
+    if ov.output_usd_per_million is .Some(v) {
+        validate_rate(v)?
+        model.output_usd_per_million = v.clone()
+    }
+    if ov.cached_input_usd_per_million is .Some(v) {
+        validate_rate(v)?
+        model.cached_input_usd_per_million = v.clone()
+    }
+    if ov.rpm_limit is .Some(lim) {
+        upsert_window_def(
+            mut model.windows,
+            LimitFeedWindowDef {
+                scope: .Model,
+                metric: .Requests,
+                kind: .Fixed,
+                period_sec: 60,
+                limit_units: lim,
+            },
+        )
+    }
+    if ov.tpm_limit is .Some(lim) {
+        upsert_window_def(
+            mut model.windows,
+            LimitFeedWindowDef {
+                scope: .Model,
+                metric: .Tokens,
+                kind: .Fixed,
+                period_sec: 60,
+                limit_units: lim,
+            },
+        )
+    }
+    if ov.rolling_token_limit is .Some(lim) {
+        let period = ov.rolling_window_sec ?? 18_000
+        upsert_window_def(
+            mut model.windows,
+            LimitFeedWindowDef {
+                scope: .Account,
+                metric: .Tokens,
+                kind: .Rolling,
+                period_sec: period,
+                limit_units: lim,
+            },
+        )
+    }
+    prov.models[midx] = model
+    providers[pidx] = prov
+}
+
+pub fn resolve_limit_feed(
+    compiled: LimitFeedV1,
+    cached_remote: Option<LimitFeedV1>,
+    local_overrides: [arahkan.domain.LimitOverrideConfig],
+) -> LimitFeedV1 fails { Error } {
+    let resolved = compiled.clone()
+    if cached_remote is .Some(rem) {
+        if rem.updated_at_ms > resolved.updated_at_ms {
+            resolved.updated_at_ms = rem.updated_at_ms
+        }
+        if !rem.etag.is_empty() {
+            resolved.etag = rem.etag.clone()
+        }
+        for prov in rem.providers {
+            merge_provider(mut resolved.providers, prov)
+        }
+    }
+    for ov in local_overrides {
+        apply_local_override(mut resolved.providers, ov)?
+    }
+    resolved
+}
+
+pub fn find_feed_model(feed: LimitFeedV1, provider_id: str, model_id: str) -> Option<view LimitFeedModel> from { feed } {
+    let .Some(pidx) = find_provider_idx(feed.providers, provider_id) else {
+        return .None
+    }
+    let .Some(midx) = find_model_idx(feed.providers[pidx].models, model_id) else {
+        return .None
+    }
+    feed.providers[pidx].models.get_view(midx)
+}
+
+pub fn find_model_pricing(feed: LimitFeedV1, provider_id: str, model_id: str) -> Option<ModelPricing> {
+    let .Some(m) = find_feed_model(feed, provider_id, model_id) else { return .None }
+    .Some(ModelPricing {
+        input_usd_per_million: m.input_usd_per_million.clone(),
+        output_usd_per_million: m.output_usd_per_million.clone(),
+        cached_input_usd_per_million: m.cached_input_usd_per_million.clone(),
+    })
+}

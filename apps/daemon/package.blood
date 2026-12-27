@@ -4,9 +4,11 @@ Package {
     entry: "arahkan.daemon.main"
     deps: [
         Dep { name: "arahkan.domain", caps: [] }
-        Dep { name: "arahkan.gateway", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "arahkan.tls_ffi", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "arahkan.platform_security_desktop", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "arahkan.quota", caps: [] }
+        Dep { name: "arahkan.gateway", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "arahkan.ledger", caps: [.Clock, .Fs, .Scheduler, .Stdio] }
+        Dep { name: "arahkan.tls_ffi", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "arahkan.platform_security_desktop", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

@@ -1,0 +1,114 @@
+namespace arahkan.ledger
+
+pub const HOUR_MS: i64 = 3_600_000
+pub const DAY_MS: i64 = 86_400_000
+pub const GRANULARITY_HOUR: str = "hour"
+pub const GRANULARITY_DAY: str = "day"
+
+// Strictly metadata-only usage record. Prompt and completion bodies are never stored.
+@derive(Eq, Show, std.Json, sql.Row)
+pub struct UsageLedgerEvent {
+    pub timestamp_ms: i64
+    pub route_name: str
+    pub provider_id: str
+    pub account_id: str
+    pub model_id: str
+    pub status: u16
+    pub streamed: bool
+    pub prompt_tokens: u64
+    pub completion_tokens: u64
+    pub cached_tokens: u64
+    pub latency_ms: u64
+    pub cost_usd: str
+    pub cost_micro_usd: i64
+    pub limit_reason: str = ""
+}
+
+@derive(Eq, Show, std.Json, sql.Row)
+pub struct UsageRollupRow {
+    pub bucket_start_ms: i64
+    pub granularity: str
+    pub provider_id: str
+    pub account_id: str
+    pub model_id: str
+    pub request_count: i64
+    pub prompt_tokens: i64
+    pub completion_tokens: i64
+    pub cached_tokens: i64
+    pub error_count: i64
+    pub total_cost_usd: str
+    pub total_cost_micro_usd: i64
+}
+
+@derive(Copy, Eq, Show)
+pub enum QuotaStoreError {
+    Database(sql.Error)
+    InvalidInput
+    Closed
+    QueueFull
+}
+
+priv const SCHEMA_SQL: str = """
+CREATE TABLE IF NOT EXISTS usage_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp_ms INTEGER NOT NULL,
+    route_name TEXT NOT NULL,
+    provider_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    status INTEGER NOT NULL,
+    streamed INTEGER NOT NULL,
+    prompt_tokens INTEGER NOT NULL,
+    completion_tokens INTEGER NOT NULL,
+    cached_tokens INTEGER NOT NULL,
+    latency_ms INTEGER NOT NULL,
+    cost_usd TEXT NOT NULL,
+    cost_micro_usd INTEGER NOT NULL,
+    limit_reason TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_usage_events_ts
+    ON usage_events (timestamp_ms);
+CREATE INDEX IF NOT EXISTS idx_usage_events_acct_ts
+    ON usage_events (account_id, timestamp_ms);
+CREATE TABLE IF NOT EXISTS usage_rollups (
+    granularity TEXT NOT NULL,
+    bucket_start_ms INTEGER NOT NULL,
+    provider_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    request_count INTEGER NOT NULL,
+    prompt_tokens INTEGER NOT NULL,
+    completion_tokens INTEGER NOT NULL,
+    cached_tokens INTEGER NOT NULL,
+    error_count INTEGER NOT NULL,
+    total_cost_usd TEXT NOT NULL,
+    total_cost_micro_usd INTEGER NOT NULL,
+    PRIMARY KEY (granularity, bucket_start_ms, provider_id, account_id, model_id)
+);
+"""
+
+pub fn bucket_start_ms(timestamp_ms: i64, bucket_ms: i64) -> i64 {
+    if bucket_ms <= 0 {
+        return timestamp_ms
+    }
+    let rem = timestamp_ms % bucket_ms
+    if rem < 0 {
+        let end = timestamp_ms - rem
+        if end < std.i64.MIN + bucket_ms { std.i64.MIN } else { end - bucket_ms }
+    } else {
+        timestamp_ms - rem
+    }
+}
+
+pub fn is_error_status(status: u16) -> bool {
+    status >= 400
+}
+
+pub fn retention_cutoff_ms(now_ms: i64, retention_days: u32) -> i64 {
+    let span = retention_days.to_i64() * DAY_MS
+    if now_ms < std.i64.MIN + span { std.i64.MIN } else { now_ms - span }
+}
+
+priv fn init_schema() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(SCHEMA_SQL)?
+}

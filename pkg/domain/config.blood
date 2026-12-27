@@ -58,6 +58,9 @@ pub fn CapabilityMask.supports(supported: CapabilityMask, required: CapabilityMa
 pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 15_000
 pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 60_000
 pub const MAX_TIMEOUT_MS: u64 = 600_000
+pub const DEFAULT_RAW_RETENTION_DAYS: u32 = 30
+pub const MAX_RAW_RETENTION_DAYS: u32 = 3650
+pub const DEFAULT_BUDGET_SOFT_WARNING_PCT: u8 = 80
 
 @derive(Eq, Show)
 pub struct ProviderConfig {
@@ -66,6 +69,7 @@ pub struct ProviderConfig {
     pub base_url: str
     pub auth_kind: AuthKind = .Bearer
     pub extra_headers: Vec<HeaderPair> = []
+    pub usage_path: Option<str> = .None
 }
 
 @derive(Eq, Show)
@@ -75,6 +79,29 @@ pub struct UpstreamAccountConfig {
     pub secret_ref: str = ""
     pub label: str = ""
     pub enabled: bool = true
+    pub poll_usage: bool = true
+    pub monthly_budget_usd: Option<str> = .None
+    pub budget_soft_warning_pct: u8 = DEFAULT_BUDGET_SOFT_WARNING_PCT
+    pub budget_hard_cap: bool = true
+}
+
+@derive(Eq, Show)
+pub struct BudgetsConfig {
+    pub global_monthly_usd: Option<str> = .None
+    pub soft_warning_pct: u8 = DEFAULT_BUDGET_SOFT_WARNING_PCT
+}
+
+@derive(Eq, Show)
+pub struct LimitOverrideConfig {
+    pub provider_id: str
+    pub model_id: str
+    pub input_usd_per_million: Option<str> = .None
+    pub output_usd_per_million: Option<str> = .None
+    pub cached_input_usd_per_million: Option<str> = .None
+    pub rpm_limit: Option<u64> = .None
+    pub tpm_limit: Option<u64> = .None
+    pub rolling_window_sec: Option<u64> = .None
+    pub rolling_token_limit: Option<u64> = .None
 }
 
 @derive(Eq, Show)
@@ -104,6 +131,14 @@ pub struct GatewayConfig {
     pub port: u16 = DEFAULT_BIND_PORT
     pub default_profile: RouteProfile = .Balanced
     pub custom_ca_bundle: Option<str> = .None
+    pub control_secret_ref: Option<str> = .None
+    pub ledger_path: Option<str> = .None
+    pub widget_snapshot_path: Option<str> = .None
+    pub raw_retention_days: u32 = DEFAULT_RAW_RETENTION_DAYS
+    pub limit_feed_url: Option<str> = .None
+    pub limit_feed_cache_path: Option<str> = .None
+    pub budgets: BudgetsConfig = BudgetsConfig {}
+    pub limit_overrides: Vec<LimitOverrideConfig> = []
     pub providers: Vec<ProviderConfig> = []
     pub accounts: Vec<UpstreamAccountConfig> = []
     pub routes: Vec<RouteConfig> = []
@@ -397,6 +432,20 @@ priv fn parse_extra_headers(table: toml.Value, path: str) -> Vec<HeaderPair> fai
     headers
 }
 
+/// A poll shares the Provider's origin and can never redirect its credentials.
+pub fn is_origin_relative_path(raw: str) -> bool {
+    if !raw.starts_with("/") || raw.starts_with("//") || raw.contains("://") {
+        return false
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b <= 32 || b >= 127 || b == '\\' || b == '#' {
+            return false
+        }
+    }
+    true
+}
+
 priv fn parse_providers(doc: toml.Value) -> Vec<ProviderConfig> fails { ConfigError } {
     let providers: Vec<ProviderConfig> = []
     let seen = Set.new()
@@ -409,7 +458,7 @@ priv fn parse_providers(doc: toml.Value) -> Vec<ProviderConfig> fails { ConfigEr
     }
     for i in 0..items.len() {
         let prefix = "providers[$i]"
-        reject_unknown_keys(items[i], ["id", "dialect", "base_url", "auth_kind", "extra_headers"], prefix)?
+        reject_unknown_keys(items[i], ["id", "dialect", "base_url", "auth_kind", "extra_headers", "usage_path"], prefix)?
         let id = require_str(items[i], "id", "$prefix.id")?
         if !seen.insert(id.clone()) {
             fail config_error("$prefix.id", "duplicate Provider id '$id'")
@@ -421,7 +470,15 @@ priv fn parse_providers(doc: toml.Value) -> Vec<ProviderConfig> fails { ConfigEr
         let auth_raw = optional_str(items[i], "auth_kind", "bearer", "$prefix.auth_kind")?
         let auth_kind = parse_auth_kind(auth_raw, "$prefix.auth_kind")?
         let extra_headers = parse_extra_headers(items[i], "$prefix.extra_headers")?
-        providers.push(ProviderConfig { id, dialect, base_url, auth_kind, extra_headers })
+        let usage_path: Option<str> = .None
+        if items[i].get("usage_path").is_some() {
+            let path = require_str(items[i], "usage_path", "$prefix.usage_path")?
+            if !is_origin_relative_path(path) {
+                fail config_error("$prefix.usage_path", "expected an origin-relative path beginning with a single slash")
+            }
+            usage_path = .Some(path)
+        }
+        providers.push(ProviderConfig { id, dialect, base_url, auth_kind, extra_headers, usage_path })
     }
     providers
 }
@@ -433,6 +490,96 @@ priv fn find_provider_auth(providers: [ProviderConfig], id: str) -> Option<AuthK
         }
     }
     .None
+}
+
+/// A plain, non-negative decimal. All 28-digit coefficients fit Decimal's 96-bit
+/// mantissa. Per-million rates leave six scale places free for a one-token cost.
+pub fn is_usd_amount(raw: str, max_scale: u64) -> bool {
+    if raw.is_empty() || raw.starts_with(".") || raw.ends_with(".") {
+        return false
+    }
+    let saw_dot = false
+    let digits: u64 = 0
+    let scale: u64 = 0
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b >= '0' && b <= '9' {
+            if digits > 0 || b != '0' { digits += 1 }
+            if saw_dot { scale += 1 }
+        } else if b == '.' && !saw_dot {
+            saw_dot = true
+        } else {
+            return false
+        }
+    }
+    digits <= 28 && scale <= max_scale
+}
+
+priv fn optional_nonneg_usd_str(table: toml.Value, key: str, path: str) -> Option<str> fails { ConfigError } {
+    if table.get(key) is .None {
+        return .None
+    }
+    let raw = require_str(table, key, path)?
+    let trimmed = raw.trim()
+    if !is_usd_amount(trimmed, if key.ends_with("_per_million") { 22 } else { 28 }) {
+        fail config_error(path, "$key must be a non-negative decimal USD string")
+    }
+    .Some(trimmed)
+}
+
+priv fn parse_pct(table: toml.Value, key: str, default_val: u8, path: str) -> u8 fails { ConfigError } {
+    let .Some(val) = table.get(key) else {
+        return default_val
+    }
+    match val {
+        .Int { v } => {
+            if v < 1 || v > 100 {
+                fail config_error(path, "$key must be between 1 and 100")
+            }
+            v.to_u8()
+        }
+        _ => fail config_error(path, "expected integer percentage between 1 and 100")
+    }
+}
+
+priv fn parse_optional_nonneg_u64(table: toml.Value, key: str, min_val: i64, path: str) -> Option<u64> fails { ConfigError } {
+    let .Some(val) = table.get(key) else {
+        return .None
+    }
+    match val {
+        .Int { v } => {
+            if v < min_val {
+                fail config_error(path, "$key must be >= $min_val")
+            }
+            .Some(v.to_u64())
+        }
+        _ => fail config_error(path, "expected integer for $key")
+    }
+}
+
+priv fn validate_https_url(raw: str, path: str) -> str fails { ConfigError } {
+    let trimmed = raw.trim_view()
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b <= 32 || b >= 127 {
+            fail config_error(path, "URL must contain printable ASCII characters without whitespace")
+        }
+        if b == '@' || b == '#' {
+            fail config_error(path, "URL must not contain userinfo or fragments")
+        }
+    }
+    let scheme_len: u64 = 8
+    if !trimmed.starts_with("https://") {
+        fail config_error(path, "limit_feed_url must start with https://")
+    }
+    if trimmed.len() <= scheme_len {
+        fail config_error(path, "limit_feed_url must include a host")
+    }
+    let first_host_byte = trimmed.byte(scheme_len)
+    if first_host_byte == '/' || first_host_byte == ':' || first_host_byte == '?' {
+        fail config_error(path, "limit_feed_url must include a non-empty host")
+    }
+    trimmed.clone()
 }
 
 priv fn parse_accounts(doc: toml.Value, providers: [ProviderConfig]) -> Vec<UpstreamAccountConfig> fails { ConfigError } {
@@ -447,7 +594,21 @@ priv fn parse_accounts(doc: toml.Value, providers: [ProviderConfig]) -> Vec<Upst
     }
     for i in 0..items.len() {
         let prefix = "accounts[$i]"
-        reject_unknown_keys(items[i], ["id", "provider", "secret_ref", "label", "enabled"], prefix)?
+        reject_unknown_keys(
+            items[i],
+            [
+                "id",
+                "provider",
+                "secret_ref",
+                "label",
+                "enabled",
+                "poll_usage",
+                "monthly_budget_usd",
+                "budget_soft_warning_pct",
+                "budget_hard_cap",
+            ],
+            prefix,
+        )?
         let id = require_str(items[i], "id", "$prefix.id")?
         if !seen.insert(id.clone()) {
             fail config_error("$prefix.id", "duplicate Upstream Account id '$id'")
@@ -462,9 +623,97 @@ priv fn parse_accounts(doc: toml.Value, providers: [ProviderConfig]) -> Vec<Upst
         }
         let label = optional_str(items[i], "label", "", "$prefix.label")?
         let enabled = optional_bool(items[i], "enabled", true, "$prefix.enabled")?
-        accounts.push(UpstreamAccountConfig { id, provider_id, secret_ref, label, enabled })
+        let poll_usage = optional_bool(items[i], "poll_usage", true, "$prefix.poll_usage")?
+        let monthly_budget_usd = optional_nonneg_usd_str(items[i], "monthly_budget_usd", "$prefix.monthly_budget_usd")?
+        let budget_soft_warning_pct = parse_pct(
+            items[i],
+            "budget_soft_warning_pct",
+            DEFAULT_BUDGET_SOFT_WARNING_PCT,
+            "$prefix.budget_soft_warning_pct",
+        )?
+        let budget_hard_cap = optional_bool(items[i], "budget_hard_cap", true, "$prefix.budget_hard_cap")?
+        accounts.push(UpstreamAccountConfig {
+            id,
+            provider_id,
+            secret_ref,
+            label,
+            enabled,
+            poll_usage,
+            monthly_budget_usd,
+            budget_soft_warning_pct,
+            budget_hard_cap,
+        })
     }
     accounts
+}
+
+priv fn parse_budgets(doc: toml.Value) -> BudgetsConfig fails { ConfigError } {
+    let .Some(val) = doc.get("budgets") else {
+        return BudgetsConfig {}
+    }
+    reject_unknown_keys(val, ["global_monthly_usd", "soft_warning_pct"], "budgets")?
+    let global_monthly_usd = optional_nonneg_usd_str(val, "global_monthly_usd", "budgets.global_monthly_usd")?
+    let soft_warning_pct = parse_pct(val, "soft_warning_pct", DEFAULT_BUDGET_SOFT_WARNING_PCT, "budgets.soft_warning_pct")?
+    BudgetsConfig { global_monthly_usd, soft_warning_pct }
+}
+
+priv fn parse_limit_overrides(doc: toml.Value) -> Vec<LimitOverrideConfig> fails { ConfigError } {
+    let overrides: Vec<LimitOverrideConfig> = []
+    let seen = Set.new()
+    let .Some(val) = doc.get("limit_overrides") else {
+        return overrides
+    }
+    let items = match val {
+        .Array { items } => items
+        _ => fail config_error("limit_overrides", "expected array of tables [[limit_overrides]]")
+    }
+    for i in 0..items.len() {
+        let prefix = "limit_overrides[$i]"
+        reject_unknown_keys(
+            items[i],
+            [
+                "provider_id",
+                "model_id",
+                "input_usd_per_million",
+                "output_usd_per_million",
+                "cached_input_usd_per_million",
+                "rpm_limit",
+                "tpm_limit",
+                "rolling_window_sec",
+                "rolling_token_limit",
+            ],
+            prefix,
+        )?
+        let provider_id = require_str(items[i], "provider_id", "$prefix.provider_id")?.trim()
+        let model_id = require_str(items[i], "model_id", "$prefix.model_id")?.trim()
+        if !seen.insert((provider_id.clone(), model_id.clone())) {
+            fail config_error(prefix, "duplicate Provider and model limit override")
+        }
+        let input_usd_per_million = optional_nonneg_usd_str(items[i], "input_usd_per_million", "$prefix.input_usd_per_million")?
+        let output_usd_per_million = optional_nonneg_usd_str(items[i], "output_usd_per_million", "$prefix.output_usd_per_million")?
+        let cached_input_usd_per_million = optional_nonneg_usd_str(items[i], "cached_input_usd_per_million", "$prefix.cached_input_usd_per_million")?
+        let rpm_limit = parse_optional_nonneg_u64(items[i], "rpm_limit", 0, "$prefix.rpm_limit")?
+        let tpm_limit = parse_optional_nonneg_u64(items[i], "tpm_limit", 0, "$prefix.tpm_limit")?
+        let rolling_window_sec = parse_optional_nonneg_u64(items[i], "rolling_window_sec", 1, "$prefix.rolling_window_sec")?
+        let rolling_token_limit = parse_optional_nonneg_u64(items[i], "rolling_token_limit", 0, "$prefix.rolling_token_limit")?
+        if rolling_window_sec is .Some(period) {
+            if period > std.u64.MAX / 1000 || rolling_token_limit.is_none() {
+                fail config_error("$prefix.rolling_window_sec", "expected a period representable in milliseconds and a rolling_token_limit")
+            }
+        }
+        overrides.push(LimitOverrideConfig {
+            provider_id,
+            model_id,
+            input_usd_per_million,
+            output_usd_per_million,
+            cached_input_usd_per_million,
+            rpm_limit,
+            tpm_limit,
+            rolling_window_sec,
+            rolling_token_limit,
+        })
+    }
+    overrides
 }
 
 priv fn has_account(accounts: [UpstreamAccountConfig], id: str) -> bool {
@@ -644,13 +893,34 @@ pub fn parse_config(text: str) -> GatewayConfig fails { ConfigError } {
             fail ConfigError { path: "arahkan.toml", message: msg, line, col }
         }
     }
-    reject_unknown_keys(doc, ["gateway", "providers", "accounts", "routes"], "")?
+    reject_unknown_keys(doc, ["gateway", "providers", "accounts", "routes", "budgets", "limit_overrides"], "")?
     let host = DEFAULT_BIND_HOST.clone()
     let port: u16 = DEFAULT_BIND_PORT
     let default_profile: RouteProfile = .Balanced
     let custom_ca_bundle: Option<str> = .None
+    let control_secret_ref: Option<str> = .None
+    let ledger_path: Option<str> = .None
+    let widget_snapshot_path: Option<str> = .None
+    let raw_retention_days: u32 = DEFAULT_RAW_RETENTION_DAYS
+    let limit_feed_url: Option<str> = .None
+    let limit_feed_cache_path: Option<str> = .None
     if doc.get("gateway") is .Some(gw_val) {
-        reject_unknown_keys(gw_val, ["host", "port", "default_profile", "custom_ca_bundle"], "gateway")?
+        reject_unknown_keys(
+            gw_val,
+            [
+                "host",
+                "port",
+                "default_profile",
+                "custom_ca_bundle",
+                "control_secret_ref",
+                "ledger_path",
+                "widget_snapshot_path",
+                "raw_retention_days",
+                "limit_feed_url",
+                "limit_feed_cache_path",
+            ],
+            "gateway",
+        )?
         let parsed_host = optional_str(gw_val, "host", DEFAULT_BIND_HOST, "gateway.host")?
         let _ = parse_bind_ipv4(parsed_host)?
         host = parsed_host.trim()
@@ -671,9 +941,57 @@ pub fn parse_config(text: str) -> GatewayConfig fails { ConfigError } {
             let ca_path = require_str(gw_val, "custom_ca_bundle", "gateway.custom_ca_bundle")?
             custom_ca_bundle = .Some(ca_path.trim())
         }
+        if gw_val.get("control_secret_ref").is_some() {
+            control_secret_ref = .Some(require_str(gw_val, "control_secret_ref", "gateway.control_secret_ref")?.trim())
+        }
+        if gw_val.get("ledger_path") is .Some(_) {
+            let lp = require_str(gw_val, "ledger_path", "gateway.ledger_path")?
+            ledger_path = .Some(lp.trim())
+        }
+        if gw_val.get("widget_snapshot_path") is .Some(_) {
+            let wp = require_str(gw_val, "widget_snapshot_path", "gateway.widget_snapshot_path")?
+            widget_snapshot_path = .Some(wp.trim())
+        }
+        if gw_val.get("raw_retention_days") is .Some(ret_val) {
+            match ret_val {
+                .Int { v } => {
+                    if v < 1 || v > MAX_RAW_RETENTION_DAYS.to_i64() {
+                        fail config_error("gateway.raw_retention_days", "raw_retention_days must be between 1 and $MAX_RAW_RETENTION_DAYS")
+                    }
+                    raw_retention_days = v.to_u32()
+                }
+                _ => fail config_error("gateway.raw_retention_days", "expected integer days between 1 and $MAX_RAW_RETENTION_DAYS")
+            }
+        }
+        if gw_val.get("limit_feed_url") is .Some(_) {
+            let raw_url = require_str(gw_val, "limit_feed_url", "gateway.limit_feed_url")?
+            limit_feed_url = .Some(validate_https_url(raw_url, "gateway.limit_feed_url")?)
+        }
+        if gw_val.get("limit_feed_cache_path") is .Some(_) {
+            let cp = require_str(gw_val, "limit_feed_cache_path", "gateway.limit_feed_cache_path")?
+            limit_feed_cache_path = .Some(cp.trim())
+        }
     }
+    let budgets = parse_budgets(doc)?
+    let limit_overrides = parse_limit_overrides(doc)?
     let providers = parse_providers(doc)?
     let accounts = parse_accounts(doc, providers)?
     let routes = parse_routes(doc, accounts)?
-    GatewayConfig { host, port, default_profile, custom_ca_bundle, providers, accounts, routes }
+    GatewayConfig {
+        host,
+        port,
+        default_profile,
+        custom_ca_bundle,
+        control_secret_ref,
+        ledger_path,
+        widget_snapshot_path,
+        raw_retention_days,
+        limit_feed_url,
+        limit_feed_cache_path,
+        budgets,
+        limit_overrides,
+        providers,
+        accounts,
+        routes,
+    }
 }

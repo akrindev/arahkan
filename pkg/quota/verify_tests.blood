@@ -1,0 +1,85 @@
+namespace arahkan.quota
+
+priv fn budget_severity(dec: BudgetDecision) -> u8 {
+    match dec {
+        .Ok => 0u8
+        .SoftWarning { .. } => 1u8
+        .HardCapExceeded { .. } => 2u8
+    }
+}
+
+test "verify.property: compute_remaining_bps stays bounded in 0..=10000 and is monotonic" {
+    verify.property(verify.TrialOptions { seed: 2801, trials: 100 }) { mut t =>
+        let limit = t.pick(1_000_000) + 1
+        let rem_a = t.pick(limit + 50)
+        let rem_b = rem_a + t.pick(limit + 50)
+        let bps_a = compute_remaining_bps(limit, rem_a)
+        let bps_b = compute_remaining_bps(limit, rem_b)
+        if bps_a > BPS_SCALE || bps_b > BPS_SCALE {
+            return false
+        }
+        bps_a <= bps_b
+    }
+}
+
+test "verify.property: evaluate_budget severity is monotonically non-decreasing with spend" {
+    verify.property(verify.TrialOptions { seed: 2802, trials: 100 }) { mut t =>
+        let limit_micros = (t.pick(10_000_000) + 1).to_i64()
+        let spend_a_micros = t.pick(15_000_000).to_i64()
+        let spend_b_micros = spend_a_micros + t.pick(10_000_000).to_i64()
+        let soft_pct = (t.pick(100) + 1).to_u8()
+        let hard_cap = t.pick(2) == 1
+        let limit = decimal.Decimal.from_i64_scale(limit_micros, 6) catch { decimal.InvalidScale => return false }
+        let sa = decimal.Decimal.from_i64_scale(spend_a_micros, 6) catch { decimal.InvalidScale => return false }
+        let sb = decimal.Decimal.from_i64_scale(spend_b_micros, 6) catch { decimal.InvalidScale => return false }
+        let da = evaluate_budget(sa, limit, soft_pct, hard_cap)
+        let db = evaluate_budget(sb, limit, soft_pct, hard_cap)
+        budget_severity(da) <= budget_severity(db)
+    }
+}
+
+test "verify.property: select_bottleneck chooses minimum remaining_bps and reset restores full headroom" {
+    verify.property(verify.TrialOptions { seed: 2803, trials: 60 }) { mut t =>
+        let state = EngineState.new()
+        let w1_lim = t.pick(10_000) + 1
+        let w1_rem = t.pick(w1_lim + 1)
+        let w2_lim = t.pick(10_000) + 1
+        let w2_rem = t.pick(w2_lim + 1)
+        let w3_lim = t.pick(10_000) + 1
+        let w3_rem = t.pick(w3_lim + 1)
+        let reset_at: u64 = 5_000_000
+
+        state.reconcile_usage_api(Window {
+            scope: .Model, provider_id: "p", account_id: "a", target_model: "m1",
+            metric: .Requests, kind: .Fixed, period_sec: 60,
+            limit_units: w1_lim, remaining_units: w1_rem, resets_at_ms: reset_at, observed_at_ms: 1000,
+        }, 1000)
+        state.reconcile_usage_api(Window {
+            scope: .Model, provider_id: "p", account_id: "a", target_model: "m2",
+            metric: .Tokens, kind: .Rolling, period_sec: 300,
+            limit_units: w2_lim, remaining_units: w2_rem, resets_at_ms: reset_at, observed_at_ms: 1000,
+        }, 1000)
+        state.reconcile_usage_api(Window {
+            scope: .Account, provider_id: "p", account_id: "a",
+            metric: .Credits, kind: .Balance, period_sec: 0,
+            limit_units: w3_lim, remaining_units: w3_rem, resets_at_ms: reset_at, observed_at_ms: 1000,
+        }, 1000)
+
+        let .Some(winner) = state.select_bottleneck("a") else { return false }
+        let b1 = compute_remaining_bps(w1_lim, w1_rem)
+        let b2 = compute_remaining_bps(w2_lim, w2_rem)
+        let b3 = compute_remaining_bps(w3_lim, w3_rem)
+        if winner.remaining_bps > b1 || winner.remaining_bps > b2 || winner.remaining_bps > b3 {
+            return false
+        }
+
+        state.tick_staleness_and_resets(reset_at)
+        let snap = state.build_snapshot(1, reset_at, "balanced", [])
+        for w in snap.windows {
+            if w.used_units != 0 || w.remaining_bps != BPS_SCALE || w.confidence != .Unknown {
+                return false
+            }
+        }
+        true
+    }
+}
