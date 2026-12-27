@@ -90,7 +90,7 @@ test "OAuth code login protects management, verifies callback state, and stores 
     let config = login_config()
     let callback_port: u16 = 31001
     provide {
-        std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(),
+        std.sys.Clock.Test, std.sys.MemFs, SecretStore.Memory(), UpstreamTransport.Memory(),
         LoginCryptoFixture, QuotaRuntime.Off, OAuthRuntime.Live(config), OAuthLogin.Live(config, callback_port),
     } {
         SecretStore.put("vault:control", arahkan.domain.SecretBytes.from_str("dashboard-test"))?
@@ -187,5 +187,121 @@ test "OAuth device login polls on the Gateway and respects pending and slow-down
         assert stored_login_access("vault:bob")? == "account-access"
         let other: Option<str> = try stored_login_access("vault:alice")
         assert other.is_none()
+    }
+}
+
+@tag("native")
+test "legacy control auth follows live config so a rotated secret replaces the old one" {
+    let config = login_config()
+    config.control_secret_ref = .Some("vault:old-control")
+    let rt = RouterRuntime.from_config(config)
+    let quota_rt = RouterRuntime.share(rt)
+    defer RouterRuntime.release(move rt)
+    provide {
+        std.sys.Clock.Test, std.sys.MemFs, SecretStore.Memory(), UpstreamTransport.Memory(),
+        LoginCryptoFixture, arahkan.ledger.QuotaStore.Memory(), WidgetSnapshotSink.Memory(),
+        http.SseHub.None, OAuthRuntime.Live(config),
+        QuotaRuntime.Live(config, move quota_rt, arahkan.quota.compiled_in_limit_feed()),
+        OAuthLogin.Live(config, 31001u16),
+    } {
+        SecretStore.put("vault:old-control", arahkan.domain.SecretBytes.from_str("old-secret"))?
+        SecretStore.put("vault:new-control", arahkan.domain.SecretBytes.from_str("new-secret"))?
+        let status = r#"{"action":"status","account_id":"alice"}"#
+        assert login_command(
+            "Host: 127.0.0.1:8787\r\nAuthorization: Bearer old-secret\r\n", status,
+        )?.status == 200
+        let rotated = config.clone()
+        rotated.control_secret_ref = .Some("vault:new-control")
+        assert QuotaRuntime.apply_control_config(rotated, .ConfigChanged, .None, .Some("arahkan.toml"), arahkan.domain.serialize_config_toml(rotated), "", "") == .Applied
+        assert login_command(
+            "Host: 127.0.0.1:8787\r\nAuthorization: Bearer old-secret\r\n", status,
+        )?.status == 401
+        assert login_command(
+            "Host: 127.0.0.1:8787\r\nAuthorization: Bearer new-secret\r\n", status,
+        )?.status == 200
+        let snapshot_old = QuotaRuntime.control(http.RequestMeta {},
+            make_login_request("GET", "/api/v1/snapshot", "Host: 127.0.0.1:8787\r\nAuthorization: Bearer old-secret\r\n", "")?)
+        match snapshot_old {
+            .Reply(response) => assert response.status == 401
+            _ => assert false
+        }
+        let snapshot_new = QuotaRuntime.control(http.RequestMeta {},
+            make_login_request("GET", "/api/v1/snapshot", "Host: 127.0.0.1:8787\r\nAuthorization: Bearer new-secret\r\n", "")?)
+        match snapshot_new {
+            .Reply(response) => assert response.status == 200
+            _ => assert false
+        }
+        // Rotating the value behind the same reference also takes effect.
+        SecretStore.put("vault:new-control", arahkan.domain.SecretBytes.from_str("third-secret"))?
+        assert login_command(
+            "Host: 127.0.0.1:8787\r\nAuthorization: Bearer new-secret\r\n", status,
+        )?.status == 401
+        assert login_command(
+            "Host: 127.0.0.1:8787\r\nAuthorization: Bearer third-secret\r\n", status,
+        )?.status == 200
+    }
+}
+
+@tag("native")
+test "OAuth login attempts are bound to the account generation they started under" {
+    let config = login_config()
+    let rt = RouterRuntime.from_config(config)
+    let quota_rt = RouterRuntime.share(rt)
+    defer RouterRuntime.release(move rt)
+    provide {
+        std.sys.Clock.Test, std.sys.MemFs, SecretStore.Memory(), UpstreamTransport.Memory(),
+        LoginCryptoFixture, arahkan.ledger.QuotaStore.Memory(), WidgetSnapshotSink.Memory(),
+        http.SseHub.None, OAuthRuntime.Live(config),
+        QuotaRuntime.Live(config, move quota_rt, arahkan.quota.compiled_in_limit_feed()),
+        OAuthLogin.Live(config, 31001u16),
+    } {
+        std.sys.Clock.Test.set_step(std.time.nanos(0))
+        SecretStore.put("vault:control", arahkan.domain.SecretBytes.from_str("dashboard-test"))?
+        // Editing the account invalidates a pending code attempt.
+        assert login_command(LOGIN_HEADERS, r#"{"action":"start_code","account_id":"alice"}"#)?.status == 202
+        let edited = config.clone()
+        edited.accounts[0].secret_ref = "vault:alice-rotated"
+        assert QuotaRuntime.apply_control_config(edited, .ConfigChanged, .None, .Some("arahkan.toml"), arahkan.domain.serialize_config_toml(edited), "", "") == .Applied
+        assert login_callback("127.0.0.1:31001", "state=loopback-nonce&code=grant")?.status == 400
+        assert UpstreamTransportCtrl.recorded_requests().is_empty()
+        let alice_stored: Option<str> = try stored_login_access("vault:alice")
+        assert alice_stored.is_none()
+        let rotated_stored: Option<str> = try stored_login_access("vault:alice-rotated")
+        assert rotated_stored.is_none()
+        let stale = login_response_text(login_command(LOGIN_HEADERS, r#"{"action":"status","account_id":"alice"}"#)?)
+        assert stale.contains("failed")
+        // A fresh attempt under the restored config still completes.
+        assert QuotaRuntime.apply_control_config(config, .ConfigChanged, .None, .Some("arahkan.toml"), arahkan.domain.serialize_config_toml(config), "", "") == .Applied
+        assert login_command(LOGIN_HEADERS, r#"{"action":"start_code","account_id":"alice"}"#)?.status == 202
+        script_oauth_reply(200, LOGIN_TOKEN_REPLY)
+        assert login_callback("127.0.0.1:31001", "state=loopback-nonce&code=grant")?.status == 200
+        assert stored_login_access("vault:alice")? == "account-access"
+        // Deleting and recreating an identical account does not revive an
+        // attempt started under the previous incarnation.
+        assert login_command(LOGIN_HEADERS, r#"{"action":"start_code","account_id":"bob"}"#)?.status == 202
+        let deleted = config.clone()
+        deleted.accounts = [deleted.accounts[0].clone()]
+        assert QuotaRuntime.apply_control_config(deleted, .ConfigChanged, .None, .Some("arahkan.toml"), arahkan.domain.serialize_config_toml(deleted), "", "") == .Applied
+        let submit = r#"{"action":"submit_code","account_id":"bob","state":"loopback-nonce","code":"grant"}"#
+        assert login_command(LOGIN_HEADERS, submit)?.status == 404
+        assert QuotaRuntime.apply_control_config(config, .ConfigChanged, .None, .Some("arahkan.toml"), arahkan.domain.serialize_config_toml(config), "", "") == .Applied
+        assert login_command(LOGIN_HEADERS, submit)?.status == 409
+        assert UpstreamTransportCtrl.recorded_requests().len() == 1
+        let bob_stored: Option<str> = try stored_login_access("vault:bob")
+        assert bob_stored.is_none()
+        // Editing the Provider stops a pending device attempt from polling.
+        script_oauth_reply(200, r#"{"device_code":"device-code","user_code":"ABCD-EFGH","verification_uri":"https://issuer.example/activate","expires_in":300,"interval":5}"#)
+        assert login_command(LOGIN_HEADERS, r#"{"action":"start_device","account_id":"alice"}"#)?.status == 202
+        assert UpstreamTransportCtrl.recorded_requests().len() == 2
+        let moved = config.clone()
+        let moved_oauth = moved.providers[0].oauth.clone() ?? arahkan.domain.OAuthProviderConfig { token_url: "" }
+        moved_oauth.token_url = "https://issuer.example/other-token"
+        moved.providers[0].oauth = .Some(moved_oauth)
+        assert QuotaRuntime.apply_control_config(moved, .ConfigChanged, .None, .Some("arahkan.toml"), arahkan.domain.serialize_config_toml(moved), "", "") == .Applied
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        OAuthLogin.poll_due("alice")
+        assert UpstreamTransportCtrl.recorded_requests().len() == 2
+        let failed = login_response_text(login_command(LOGIN_HEADERS, r#"{"action":"status","account_id":"alice"}"#)?)
+        assert failed.contains("failed")
     }
 }

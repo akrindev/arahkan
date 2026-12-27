@@ -309,12 +309,19 @@ priv fn handle_control_request(
             }
             outcome
         }
-        "/api/v1/oauth" => control_response(OAuthLogin.control_authenticated(req))
+        "/api/v1/oauth" => {
+            if !arahkan.domain.control_may(
+                if admin { .Admin } else { .Session }, .ManageOAuthLogin,
+            ) {
+                return control_error(403, "admin_required", "OAuth login requires an admin bearer token")
+            }
+            control_response(OAuthLogin.control_authenticated(req))
+        }
         "/api/v1/health" => control_response(http.Response.json(200, arahkan.domain.ControlHealthResponse {
             version: arahkan.domain.VERSION,
             seq: view.seq,
             active_profile: arahkan.domain.profile_wire_name(view.profile),
-            host: view.config.host.clone(),
+            host: if view.config.privacy_mode { arahkan.domain.PRIVACY_REDACTED_ID } else { view.config.host.clone() },
             port: view.config.port,
             privacy_mode: view.config.privacy_mode,
         }))

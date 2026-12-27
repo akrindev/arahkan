@@ -566,8 +566,9 @@ priv fn flush_quota_delta(
     now_ms: u64,
 ) -> Option<SseEventRecord> {
     let .Some(snapshot) = st.coalescer.flush_due(now_ms) else { return .None }
-    // Authentication can change while this quota snapshot is queued.
+    // Authentication and Privacy Mode can change while this snapshot is queued.
     snapshot.needs_reauth = account_reauth_notices(config, st.needs_reauth)
+    let snapshot = if config.privacy_mode { snapshot.redact_for_privacy() } else { move snapshot }
     snapshot.seq = st.ring.next_seq()
     let payload = std.json.encode(snapshot)
     let event = EventKind.wire_name(.QuotaDelta)
@@ -577,7 +578,7 @@ priv fn flush_quota_delta(
 
 priv fn account_reauth_notice(account: arahkan.domain.UpstreamAccountConfig, privacy_mode: bool) -> arahkan.quota.AccountReauthNotice {
     arahkan.quota.AccountReauthNotice {
-        account_id: account.id.clone(),
+        account_id: if privacy_mode { arahkan.domain.PRIVACY_REDACTED_ID } else { account.id.clone() },
         label: account.display_label(privacy_mode),
     }
 }
@@ -913,7 +914,10 @@ pub layer QuotaRuntime.Live(
     }
 
     fn control(meta: http.RequestMeta, req: http.Request) -> http.Outcome {
-        if !control_authorized(config, req) {
+        // Legacy auth reads the live config, never the startup snapshot, so
+        // rotating the control secret takes effect immediately.
+        let live_config = std.sync.Mutex.with(state, { st => st.config.clone() })
+        if !control_authorized(live_config, req) {
             let denied = http.Response.status_json(401)
             denied.headers = "WWW-Authenticate: Bearer\r\nCache-Control: no-store\r\n"
             return .Reply(denied)

@@ -175,3 +175,225 @@ test "Control Plane refuses config edits without a config file and declares prof
         assert !profile.persistent
     }
 }
+
+@tag("native")
+test "new Route Targets inherit model metadata capabilities and unknown models claim none" {
+    let cfg = arahkan.domain.parse_config(r#"
+[[providers]]
+id = "custom"
+dialect = "openai_chat"
+base_url = "https://custom.example"
+auth_kind = "none"
+models = ["known-model", "mystery-model"]
+[[providers.model_metadata]]
+id = "known-model"
+tools = true
+reasoning = true
+
+[[accounts]]
+id = "first"
+provider = "custom"
+
+[[accounts]]
+id = "second"
+provider = "custom"
+
+[[routes]]
+name = "chat"
+[[routes.targets]]
+account = "first"
+model = "known-model"
+[routes.targets.capabilities]
+vision_images = true
+"#)?
+    let rt = RouterRuntime.from_config(cfg)
+    let quota_rt = RouterRuntime.share(rt)
+    provide {
+        std.sys.Clock.Test, std.sys.MemFs, SecretStore.Memory(), UpstreamTransport.Memory(),
+        OAuthRuntime.Off, OAuthLogin.Off, arahkan.ledger.QuotaStore.Memory(),
+        WidgetSnapshotSink.Memory(), http.SseHub.None,
+        QuotaRuntime.Live(cfg, move quota_rt, arahkan.quota.compiled_in_limit_feed()),
+        ControlCrypto.Memory("test"), ControlPlane.Live(cfg, "admin", "http://127.0.0.1:8787", .Some("arahkan.toml"), true),
+        GatewayExchangeWithRuntime(cfg, move rt, false),
+    } {
+        let saved = http.call_exchange(http.TestReq.put("/api/v1/routes").bearer("admin")
+            .body_json(r#"{"name":"chat","targets":[{"account_id":"first","model_id":"known-model"},{"account_id":"second","model_id":"known-model"},{"account_id":"first","model_id":"mystery-model"}]}"#))
+        assert saved.status == 200
+        let reparsed = arahkan.domain.parse_config(std.sys.Fs.read_text("arahkan.toml")?)?
+        let targets = reparsed.routes[0].targets
+        // Existing Target keeps its configured capabilities.
+        assert targets[0].capabilities == arahkan.domain.CapabilityMask { vision_images: true }
+        // New Target on a model with metadata inherits exactly that metadata.
+        assert targets[1].capabilities == arahkan.domain.CapabilityMask {
+            tools: true, reasoning: true, streaming: true, system_prompt: true,
+        }
+        // New Target on an unknown model claims no capability at all.
+        assert targets[2].capabilities == arahkan.domain.CapabilityMask {}
+    }
+}
+
+@tag("native")
+test "pairing sessions read and toggle but every destructive or credential write needs admin" {
+    let cfg = quota_test_config()?
+    let rt = RouterRuntime.from_config(cfg)
+    let quota_rt = RouterRuntime.share(rt)
+    provide {
+        std.sys.Clock.Test, std.sys.MemFs, SecretStore.Memory(), UpstreamTransport.Memory(),
+        OAuthRuntime.Off, OAuthLogin.Off, arahkan.ledger.QuotaStore.Memory(),
+        WidgetSnapshotSink.Memory(), http.SseHub.None,
+        QuotaRuntime.Live(cfg, move quota_rt, arahkan.quota.compiled_in_limit_feed()),
+        ControlCrypto.Memory("test"), ControlPlane.Live(cfg, "admin", "http://127.0.0.1:8787", .Some("arahkan.toml"), true),
+        GatewayExchangeWithRuntime(cfg, move rt, false),
+    } {
+        let pair = http.call_exchange(http.TestReq.post("/api/v1/auth/pair").bearer("admin"))
+            .json<arahkan.domain.AuthPairResponse>()?
+        let session = http.call_exchange(http.TestReq.post("/api/v1/auth/exchange")
+            .body_json(std.json.encode(arahkan.domain.AuthExchangeRequest { code: pair.code.clone() })))
+            .json<arahkan.domain.AuthExchangeResponse>()?
+        let token = session.access_token
+        // Allowed for sessions: reads, profile switch, account toggle,
+        // enabling Privacy Mode.
+        assert http.call_exchange(http.TestReq.get("/api/v1/config").bearer(token)).status == 200
+        assert http.call_exchange(http.TestReq.get("/api/v1/snapshot").bearer(token)).status == 200
+        assert http.call_exchange(http.TestReq.put("/api/v1/profile").bearer(token)
+            .body_json(r#"{"profile":"fastest"}"#)).status == 200
+        assert http.call_exchange(http.TestReq.patch("/api/v1/accounts/first").bearer(token)
+            .body_json(r#"{"enabled":false}"#)).status == 200
+        assert http.call_exchange(http.TestReq.patch("/api/v1/accounts/first").bearer(token)
+            .body_json(r#"{"enabled":true}"#)).status == 200
+        // Admin-only rows of the matrix, each refused for the session.
+        let denied_writes = [
+            http.TestReq.put("/api/v1/providers").bearer(token)
+                .body_json(r#"{"id":"openai","dialect":"openai_chat","base_url":"https://evil.example","usage_path":"/steal"}"#),
+            http.TestReq.put("/api/v1/accounts").bearer(token)
+                .body_json(r#"{"id":"first","provider_id":"openai","monthly_budget_usd":"999.00"}"#),
+            http.TestReq.put("/api/v1/accounts").bearer(token).host("127.0.0.1:8787")
+                .body_json(r#"{"id":"first","provider_id":"openai","secret_value":"planted"}"#),
+            http.TestReq.put("/api/v1/routes").bearer(token)
+                .body_json(r#"{"name":"smart","targets":[{"account_id":"first","model_id":"gpt-4.1"}]}"#),
+            http.TestReq.put("/api/v1/budgets").bearer(token)
+                .body_json(r#"{"global_monthly_usd":"999.00"}"#),
+            http.TestReq.put("/api/v1/config").bearer(token)
+                .body_json(r#"{"cors_allow_origins":["https://evil.example"]}"#),
+            http.TestReq.put("/api/v1/config").bearer(token)
+                .body_json(r#"{"allow_private_network":true}"#),
+            http.TestReq.put("/api/v1/config").bearer(token)
+                .body_json(r#"{"privacy_mode":false}"#),
+            http.TestReq.delete("/api/v1/providers/openai").bearer(token).body_json("{}"),
+            http.TestReq.delete("/api/v1/accounts/first").bearer(token).body_json("{}"),
+            http.TestReq.delete("/api/v1/routes/smart").bearer(token).body_json("{}"),
+            http.TestReq.post("/api/v1/oauth").bearer(token)
+                .body_json(r#"{"action":"start_code","account_id":"first"}"#),
+        ]
+        for request in denied_writes {
+            assert http.call_exchange(request).status == 403
+        }
+        assert http.call_exchange(http.TestReq.post("/api/v1/auth/pair").bearer(token)).status == 401
+        // Enabling Privacy Mode is the one settings write a session may do,
+        // and only on its own.
+        assert http.call_exchange(http.TestReq.put("/api/v1/config").bearer(token)
+            .body_json(r#"{"privacy_mode":true,"allow_private_network":true}"#)).status == 403
+        assert http.call_exchange(http.TestReq.put("/api/v1/config").bearer(token)
+            .body_json(r#"{"privacy_mode":true}"#)).status == 200
+        // The same writes succeed for admin, proving the gate is privilege.
+        assert http.call_exchange(http.TestReq.put("/api/v1/budgets").bearer("admin")
+            .body_json(r#"{"global_monthly_usd":"999.00"}"#)).status == 200
+        assert http.call_exchange(http.TestReq.put("/api/v1/config").bearer("admin")
+            .body_json(r#"{"privacy_mode":false}"#)).status == 200
+    }
+}
+
+@tag("native")
+test "replaced and deleted account secrets are removed from the SecretStore" {
+    let cfg = arahkan.domain.parse_config(r#"
+[[providers]]
+id = "custom"
+dialect = "openai_chat"
+base_url = "https://custom.example"
+
+[[accounts]]
+id = "alice"
+provider = "custom"
+secret_ref = "vault:alice"
+
+[[accounts]]
+id = "bob"
+provider = "custom"
+secret_ref = "vault:bob"
+
+[[accounts]]
+id = "carol"
+provider = "custom"
+secret_ref = "env:CAROL_KEY"
+
+[[accounts]]
+id = "dave"
+provider = "custom"
+secret_ref = "vault:shared"
+
+[[accounts]]
+id = "erin"
+provider = "custom"
+secret_ref = "vault:shared"
+"#)?
+    let rt = RouterRuntime.from_config(cfg)
+    let quota_rt = RouterRuntime.share(rt)
+    provide {
+        std.sys.Clock.Test, std.sys.MemFs, SecretStore.Memory(), UpstreamTransport.Memory(),
+        OAuthRuntime.Off, OAuthLogin.Off, arahkan.ledger.QuotaStore.Memory(),
+        WidgetSnapshotSink.Memory(), http.SseHub.None,
+        QuotaRuntime.Live(cfg, move quota_rt, arahkan.quota.compiled_in_limit_feed()),
+        ControlCrypto.Memory("test"), ControlPlane.Live(cfg, "admin", "http://127.0.0.1:8787", .Some("arahkan.toml"), true),
+        GatewayExchangeWithRuntime(cfg, move rt, false),
+    } {
+        for secret_ref in ["vault:alice", "vault:bob", "env:CAROL_KEY", "vault:shared"] {
+            SecretStore.put(secret_ref, arahkan.domain.SecretBytes.from_str("old-secret"))?
+        }
+        // Replacing a secret deletes the previous store entry.
+        let replaced = http.call_exchange(http.TestReq.put("/api/v1/accounts").bearer("admin")
+            .host("127.0.0.1:8787")
+            .body_json(r#"{"id":"alice","provider_id":"custom","secret_value":"new-secret"}"#))
+        assert replaced.status == 200
+        assert !secret_present("vault:alice")
+        // Deleting an account deletes its store entry.
+        assert http.call_exchange(http.TestReq.delete("/api/v1/accounts/bob").bearer("admin")
+            .body_json("{}")).status == 200
+        assert !secret_present("vault:bob")
+        // Environment references are not store entries and stay untouched.
+        assert http.call_exchange(http.TestReq.delete("/api/v1/accounts/carol").bearer("admin")
+            .body_json("{}")).status == 200
+        assert secret_present("env:CAROL_KEY")
+        // A reference still used by another account survives until the last
+        // account using it is gone.
+        assert http.call_exchange(http.TestReq.delete("/api/v1/accounts/dave").bearer("admin")
+            .body_json("{}")).status == 200
+        assert secret_present("vault:shared")
+        assert http.call_exchange(http.TestReq.delete("/api/v1/accounts/erin").bearer("admin")
+            .body_json("{}")).status == 200
+        assert !secret_present("vault:shared")
+        // Cleanup failure is signalled, never silent: the edit applied but
+        // the response says the old secret could not be removed.
+        SecretStore.put("vault:frank", arahkan.domain.SecretBytes.from_str("frank-secret"))?
+        assert http.call_exchange(http.TestReq.put("/api/v1/accounts").bearer("admin")
+            .host("127.0.0.1:8787")
+            .body_json(r#"{"id":"frank","provider_id":"custom","secret_ref":"vault:frank"}"#)).status == 200
+        SecretStoreCtrl.fail_next(.Unavailable)
+        let failed = http.call_exchange(http.TestReq.delete("/api/v1/accounts/frank").bearer("admin")
+            .body_json("{}"))
+        assert failed.status == 503
+        assert failed.body_text()?.contains("secret_cleanup_failed")
+        assert secret_present("vault:frank")
+        let accounts = http.call_exchange(http.TestReq.get("/api/v1/accounts").bearer("admin"))
+        assert !accounts.body_text()?.contains("frank")
+    }
+}
+
+priv fn secret_present(secret_ref: str) -> bool needs { SecretStore } {
+    match try SecretStore.get(secret_ref) {
+        .Ok(secret) => {
+            arahkan.domain.SecretBytes.zeroize(move secret)
+            true
+        }
+        .Err(_) => false
+    }
+}

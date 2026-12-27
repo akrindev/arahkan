@@ -48,6 +48,49 @@ pub struct ControlHealthResponse {
     pub privacy_mode: bool = false
 }
 
+@derive(Copy, Eq, Show)
+pub enum ControlPrincipal {
+    Admin
+    Session
+}
+
+@derive(Copy, Eq, Show)
+pub enum ControlOperation {
+    ReadState
+    SwitchProfile
+    ToggleAccount
+    EnablePrivacyMode
+    IssuePairing
+    ManageOAuthLogin
+    WriteProvider
+    DeleteProvider
+    WriteAccount
+    DeleteAccount
+    WriteRoute
+    DeleteRoute
+    WriteBudgets
+    WriteGatewaySettings
+    WriteSecret
+}
+
+// Privilege matrix. Admin (runtime discovery token or legacy control
+// secret) may do everything. A pairing Session may read state, switch the
+// Route Profile, toggle an Upstream Account (the idempotent actions ADR
+// 0006 names), and enable Privacy Mode, which only ever hides more. Every
+// destructive or credential-level operation (Provider/Account/Route/
+// budget/settings writes and deletes, secret submission, OAuth login,
+// pairing issuance, disabling Privacy Mode, CORS/PNA changes) is
+// admin-only; ADR 0006 is silent there, so the matrix fails closed.
+pub fn control_may(principal: ControlPrincipal, operation: ControlOperation) -> bool {
+    match principal {
+        .Admin => true
+        .Session => match operation {
+            .ReadState | .SwitchProfile | .ToggleAccount | .EnablePrivacyMode => true
+            _ => false
+        }
+    }
+}
+
 @derive(Copy, Eq, Show, std.Json)
 pub struct AuthPairRequest {
     pub ttl_sec: Option<u64> = .None
@@ -301,12 +344,16 @@ pub fn mask_secret_metadata(secret_ref: str) -> str {
     "••••••••"
 }
 
+// Credentials never belong in a query string, where proxies and logs retain
+// them. Matching is deliberately fail-closed: keys are normalized for case
+// and separators, percent-encoded keys are rejected outright, and any key
+// carrying a credential-bearing word (token, secret, pairing, session, code,
+// key, and kin) is refused rather than enumerated one spelling at a time.
 pub fn has_query_credential(query: str) -> bool {
     if query.is_empty() {
         return false
     }
-    let parts = query.split("&")
-    for part in parts {
+    for part in query.replace(";", "&").split("&") {
         if part.is_empty() {
             continue
         }
@@ -314,17 +361,22 @@ pub fn has_query_credential(query: str) -> bool {
             .Some(pos) => pos
             .None => part.len()
         }
-        let key = part[0..key_end].trim()
-        if key.eq_ignore_ascii_case("token")
-            || key.eq_ignore_ascii_case("code")
-            || key.eq_ignore_ascii_case("pair")
-            || key.eq_ignore_ascii_case("bearer")
-            || key.eq_ignore_ascii_case("api_key")
-            || key.eq_ignore_ascii_case("apikey")
-            || key.eq_ignore_ascii_case("access_token")
-            || key.eq_ignore_ascii_case("secret")
-            || key.eq_ignore_ascii_case("auth")
-            || key.eq_ignore_ascii_case("authorization") {
+        let raw_key = part[0..key_end].trim()
+        if raw_key.contains("%") {
+            return true
+        }
+        let key = raw_key.lower().replace("-", "_").replace(".", "_")
+        let key = if key.ends_with("[]") { key[0..(key.len() - 2)].clone() } else { key }
+        if key == "code" || key == "pair" || key == "auth" || key == "admin"
+            || key == "session" || key == "cookie" || key == "jwt" || key == "pwd"
+            || key.contains("token") || key.contains("secret")
+            || key.contains("password") || key.contains("passwd")
+            || key.contains("credential") || key.contains("pairing")
+            || key.contains("bearer") || key.contains("api_key")
+            || key.contains("apikey") || key.contains("authorization")
+            || key.starts_with("session_") || key.ends_with("_session")
+            || key.starts_with("auth_") || key.ends_with("_auth")
+            || key.ends_with("_code") || key.ends_with("_key") {
             return true
         }
     }
@@ -556,7 +608,29 @@ pub fn all_profile_names() -> Vec<str> {
     ["balanced", "free-first", "fastest", "cost-saver"]
 }
 
-pub fn mask_provider_view(provider: ProviderConfig) -> MaskedProviderView {
+// Privacy Mode contract for every masked view: identifiers (account,
+// Provider, model, Route names) become "redacted"; tags, tier, base URL,
+// usage path, model lists, and Tier Pool names are emptied; budget
+// percentages and per-million cost become 0; money and secret metadata stay
+// hidden. Operational state (enabled, strategy, timeouts, dialect) remains
+// so surfaces still render, and identifiers can no longer address entries
+// while Privacy Mode is on.
+pub const PRIVACY_REDACTED_ID: str = "redacted"
+
+pub fn mask_provider_view(provider: ProviderConfig, privacy_mode: bool) -> MaskedProviderView {
+    if privacy_mode {
+        return MaskedProviderView {
+            id: PRIVACY_REDACTED_ID,
+            dialect: dialect_wire_name(provider.dialect),
+            base_url: "",
+            auth_kind: auth_kind_wire_name(provider.auth_kind),
+            default_tier: "",
+            models: [],
+            usage_path: .None,
+            quota_headers: provider.quota_headers.map { move q => quota_header_wire_name(q) },
+            has_oauth: provider.oauth.is_some(),
+        }
+    }
     MaskedProviderView {
         id: provider.id.clone(),
         dialect: dialect_wire_name(provider.dialect),
@@ -572,43 +646,43 @@ pub fn mask_provider_view(provider: ProviderConfig) -> MaskedProviderView {
 
 pub fn mask_account_view(account: UpstreamAccountConfig, privacy_mode: bool) -> MaskedAccountView {
     MaskedAccountView {
-        id: account.id.clone(),
-        provider_id: account.provider_id.clone(),
+        id: if privacy_mode { PRIVACY_REDACTED_ID } else { account.id.clone() },
+        provider_id: if privacy_mode { PRIVACY_REDACTED_ID } else { account.provider_id.clone() },
         label: account.display_label(privacy_mode),
         enabled: account.enabled,
         poll_usage: account.poll_usage,
-        tier: billing_tier_wire_name(account.tier),
-        tags: account.tags.clone(),
+        tier: if privacy_mode { "" } else { billing_tier_wire_name(account.tier) },
+        tags: if privacy_mode { [] } else { account.tags.clone() },
         monthly_budget_usd: if privacy_mode { .None } else { account.monthly_budget_usd.clone() },
-        budget_soft_warning_pct: account.budget_soft_warning_pct,
+        budget_soft_warning_pct: if privacy_mode { 0 } else { account.budget_soft_warning_pct },
         budget_hard_cap: account.budget_hard_cap,
         has_oauth: account.oauth.is_some(),
         secret_configured: !account.secret_ref.trim_view().is_empty(),
-        secret_backend: secret_backend_kind(account.secret_ref),
-        secret_masked: mask_secret_metadata(account.secret_ref),
+        secret_backend: if privacy_mode { "" } else { secret_backend_kind(account.secret_ref) },
+        secret_masked: if privacy_mode { "" } else { mask_secret_metadata(account.secret_ref) },
     }
 }
 
-pub fn route_view(route: RouteConfig) -> RouteView {
+pub fn route_view(route: RouteConfig, privacy_mode: bool) -> RouteView {
     let targets: Vec<RouteTargetView> = []
     for t in route.targets {
         targets.push(RouteTargetView {
-            account_id: t.account_id.clone(),
-            model_id: t.model_id.clone(),
+            account_id: if privacy_mode { PRIVACY_REDACTED_ID } else { t.account_id.clone() },
+            model_id: if privacy_mode { PRIVACY_REDACTED_ID } else { t.model_id.clone() },
             priority: t.priority,
             weight: t.weight,
-            is_free_tier: t.is_free_tier,
-            cost_per_million_micro_usd: t.cost_per_million_micro_usd,
+            is_free_tier: !privacy_mode && t.is_free_tier,
+            cost_per_million_micro_usd: if privacy_mode { 0 } else { t.cost_per_million_micro_usd },
         })
     }
     RouteView {
-        name: route.name.clone(),
+        name: if privacy_mode { PRIVACY_REDACTED_ID } else { route.name.clone() },
         strategy: strategy_wire_name(route.strategy),
         strict_capabilities: route.strict_capabilities,
         connect_timeout_ms: route.connect_timeout_ms,
         idle_timeout_ms: route.idle_timeout_ms,
         targets,
-        tier_pools: route.tier_policy.pools.clone(),
+        tier_pools: if privacy_mode { [] } else { route.tier_policy.pools.clone() },
         allow_paid_spillover: route.tier_policy.allow_paid_spillover,
     }
 }
@@ -617,7 +691,7 @@ pub fn budgets_view(config: GatewayConfig) -> BudgetsView {
     if config.privacy_mode {
         return BudgetsView {
             global_monthly_usd: .None,
-            soft_warning_pct: config.budgets.soft_warning_pct,
+            soft_warning_pct: 0,
         }
     }
     BudgetsView {

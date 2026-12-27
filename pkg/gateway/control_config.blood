@@ -13,13 +13,13 @@ priv fn control_config_response(path: str, view: ControlStateView) -> http.Outco
             seq, active_profile: arahkan.domain.profile_wire_name(view.profile), available_profiles: arahkan.domain.all_profile_names(),
         }))
         "/api/v1/providers" => control_response(http.Response.json(200, arahkan.domain.ProvidersResponse {
-            seq, providers: config.providers.map { provider => arahkan.domain.mask_provider_view(provider) },
+            seq, providers: config.providers.map { provider => arahkan.domain.mask_provider_view(provider, config.privacy_mode) },
         }))
         "/api/v1/accounts" => control_response(http.Response.json(200, arahkan.domain.AccountsResponse {
             seq, accounts: config.accounts.map { account => arahkan.domain.mask_account_view(account, config.privacy_mode) },
         }))
         "/api/v1/routes" => control_response(http.Response.json(200, arahkan.domain.RoutesResponse {
-            seq, routes: config.routes.map { route => arahkan.domain.route_view(route) },
+            seq, routes: config.routes.map { route => arahkan.domain.route_view(route, config.privacy_mode) },
         }))
         "/api/v1/budgets" => control_response(http.Response.json(200, arahkan.domain.BudgetsResponse {
             seq, budgets: arahkan.domain.budgets_view(config), privacy_redacted: config.privacy_mode,
@@ -27,16 +27,17 @@ priv fn control_config_response(path: str, view: ControlStateView) -> http.Outco
         _ => control_response(http.Response.json(200, arahkan.domain.MaskedConfigResponse {
             seq,
             gateway: arahkan.domain.MaskedGatewaySettingsView {
-                host: config.host.clone(), port: config.port,
+                host: if config.privacy_mode { arahkan.domain.PRIVACY_REDACTED_ID } else { config.host.clone() },
+                port: config.port,
                 default_profile: arahkan.domain.profile_wire_name(config.default_profile),
                 privacy_mode: config.privacy_mode, raw_retention_days: config.raw_retention_days,
-                cors_allow_origins: config.control_plane.cors_allow_origins.clone(),
+                cors_allow_origins: if config.privacy_mode { [] } else { config.control_plane.cors_allow_origins.clone() },
                 allow_private_network: config.control_plane.allow_private_network,
             },
             budgets: arahkan.domain.budgets_view(config),
-            providers: config.providers.map { provider => arahkan.domain.mask_provider_view(provider) },
+            providers: config.providers.map { provider => arahkan.domain.mask_provider_view(provider, config.privacy_mode) },
             accounts: config.accounts.map { account => arahkan.domain.mask_account_view(account, config.privacy_mode) },
-            routes: config.routes.map { route => arahkan.domain.route_view(route) },
+            routes: config.routes.map { route => arahkan.domain.route_view(route, config.privacy_mode) },
         }))
     }
 }
@@ -87,8 +88,41 @@ priv fn updated_account(
     item
 }
 
+// A new Target claims only capabilities its model metadata states: the
+// Limit Feed catalog first, then Provider model_metadata (whose schema has
+// no streaming/system-prompt fields, so those two chat baselines are added),
+// and nothing at all for a model no metadata describes. Claiming every
+// capability would silently defeat strict capability filtering.
+priv fn default_target_capabilities(
+    config: arahkan.domain.GatewayConfig,
+    catalog: Map<str, Vec<arahkan.domain.RoutingModel>>,
+    account_id: str,
+    model_id: str,
+) -> arahkan.domain.CapabilityMask {
+    let .Some(account) = config.find_account(account_id) else {
+        return arahkan.domain.CapabilityMask {}
+    }
+    if catalog.get_view(account.provider_id) is .Some(models) {
+        for model in models {
+            if model.id == model_id { return model.capabilities }
+        }
+    }
+    if config.find_provider(account.provider_id) is .Some(provider) {
+        for model in provider.model_metadata {
+            if model.id == model_id {
+                let caps = model.capabilities
+                caps.streaming = true
+                caps.system_prompt = true
+                return caps
+            }
+        }
+    }
+    arahkan.domain.CapabilityMask {}
+}
+
 priv fn updated_route(
     config: arahkan.domain.GatewayConfig,
+    catalog: Map<str, Vec<arahkan.domain.RoutingModel>>,
     input: arahkan.domain.RouteWriteRequest,
 ) -> arahkan.domain.RouteConfig fails { ControlEditError } {
     let item = arahkan.domain.RouteConfig { name: input.name.clone() }
@@ -107,7 +141,7 @@ priv fn updated_route(
     if input.targets is .Some(targets) {
         let previous = item.targets.clone()
         item.targets = targets.map { target =>
-            let capabilities = arahkan.domain.CapabilityMask.all()
+            let capabilities = default_target_capabilities(config, catalog, target.account_id, target.model_id)
             for old in previous {
                 if old.account_id == target.account_id && old.model_id == target.model_id {
                     capabilities = old.capabilities
@@ -176,6 +210,69 @@ priv fn allows_control_secret(req: http.Request, loopback_http: bool) -> bool {
     arahkan.domain.is_allowed_secret_origin(origin, req.header("Host"), loopback_http)
 }
 
+// Session writes are limited to the privilege matrix rows a pairing
+// session may perform: Route Profile switch, Upstream Account toggle, and
+// enabling Privacy Mode on its own. Everything else needs admin, including
+// unknown methods and paths, so new endpoints fail closed by default.
+priv fn session_may_edit(path: str, method: http.Method, body: [u8]) -> bool {
+    if path == "/api/v1/profile" {
+        return arahkan.domain.control_may(.Session, .SwitchProfile)
+    }
+    if method is .Patch && path.starts_with("/api/v1/accounts/") {
+        return arahkan.domain.control_may(.Session, .ToggleAccount)
+    }
+    if path == "/api/v1/config" && (method is .Put || method is .Post) {
+        let .Ok(input) = try std.json.decode_bytes<arahkan.domain.ConfigPatchRequest>(body) else {
+            return false
+        }
+        return input.privacy_mode == .Some(true)
+            && input.default_profile.is_none()
+            && input.raw_retention_days.is_none()
+            && input.cors_allow_origins.is_none()
+            && input.allow_private_network.is_none()
+            && arahkan.domain.control_may(.Session, .EnablePrivacyMode)
+    }
+    false
+}
+
+priv fn config_secret_refs(config: arahkan.domain.GatewayConfig) -> Vec<str> {
+    let refs: Vec<str> = []
+    if config.control_secret_ref is .Some(reference) { refs.push(reference.clone()) }
+    for account in config.accounts {
+        refs.push(account.secret_ref.clone())
+        if account.oauth is .Some(oauth) && oauth.client_secret_ref is .Some(reference) {
+            refs.push(reference.clone())
+        }
+    }
+    refs
+}
+
+// Deletes store entries the applied config no longer references (replaced
+// secrets, deleted accounts). Environment/file references are not store
+// entries and stay untouched, as does any reference still in use. A
+// missing entry already counts as cleaned; any other failure is reported
+// so an orphaned credential is never left silently.
+priv fn cleanup_orphaned_secrets(
+    previous: arahkan.domain.GatewayConfig,
+    next: arahkan.domain.GatewayConfig,
+) -> bool needs { SecretStore } {
+    let retained = config_secret_refs(next)
+    let cleaned = true
+    let seen: Vec<str> = []
+    for reference in config_secret_refs(previous) {
+        if reference.trim_view().is_empty() || seen.contains(reference) { continue }
+        seen.push(reference.clone())
+        if retained.contains(reference) { continue }
+        if arahkan.domain.secret_backend_kind(reference) != "store" { continue }
+        match try SecretStore.delete(reference) {
+            .Ok(()) => ()
+            .Err(.NotFound) => ()
+            .Err(_) => { cleaned = false }
+        }
+    }
+    cleaned
+}
+
 priv fn control_edit_response(
     path: str,
     view: ControlStateView,
@@ -183,12 +280,15 @@ priv fn control_edit_response(
     config_path: Option<str>,
     admin: bool,
     loopback_http: bool,
-) -> http.Outcome needs { ControlCrypto, QuotaRuntime } {
+) -> http.Outcome needs { ControlCrypto, QuotaRuntime, SecretStore } {
     let method = req.method()
     if method is .Get || method is .Head {
         return control_config_response(path, view)
     }
     let body = req.body_bytes()
+    if !admin && !session_may_edit(path, method, body) {
+        return control_admin_required()
+    }
     if path == "/api/v1/profile" {
         let .Ok(input) = try std.json.decode_bytes<arahkan.domain.ProfileSwitchRequest>(body) else { return invalid_control_body() }
         let .Some(profile) = arahkan.domain.parse_profile_name(input.profile) else { return invalid_control_body() }
@@ -291,7 +391,8 @@ priv fn control_edit_response(
         replace_control_entry(mut next.accounts, move item, { account => account.id == input.id })
     } else if path == "/api/v1/routes" {
         let .Ok(input) = try std.json.decode_bytes<arahkan.domain.RouteWriteRequest>(body) else { return invalid_control_body() }
-        let .Ok(item) = try updated_route(next, input) else { return invalid_control_body() }
+        let catalog = QuotaRuntime.tier_pool_catalog(view.config)
+        let .Ok(item) = try updated_route(next, catalog, input) else { return invalid_control_body() }
         replace_control_entry(mut next.routes, move item, { route => route.name == input.name })
     } else if path == "/api/v1/budgets" {
         let .Ok(input) = try std.json.decode_bytes<arahkan.domain.BudgetsWriteRequest>(body) else { return invalid_control_body() }
@@ -310,7 +411,13 @@ priv fn control_edit_response(
         return control_error(400, "invalid_config", "Configuration values or references are invalid")
     }
     match QuotaRuntime.apply_control_config(normalized, event, expected, config_path, encoded, secret_ref, secret_text) {
-        .Applied => control_config_response(section, QuotaRuntime.control_view(normalized))
+        .Applied => {
+            if !cleanup_orphaned_secrets(view.config, normalized) {
+                return control_error(503, "secret_cleanup_failed",
+                    "Configuration was applied but a replaced secret could not be removed from the credential store")
+            }
+            control_config_response(section, QuotaRuntime.control_view(normalized))
+        }
         .Conflict(latest) => control_seq_conflict(expected ?? view.seq, latest)
         .SecretUnavailable => control_error(503, "secret_unavailable", "Credential storage is unavailable")
         .ConfigUnavailable => control_error(503, "config_unavailable", "Configuration could not be saved")
@@ -330,7 +437,7 @@ priv fn provider_has_credentials(config: arahkan.domain.GatewayConfig, id: str) 
 }
 
 priv fn control_admin_required() -> http.Outcome {
-    control_error(403, "admin_required", "Changing existing credential references or destinations requires an admin bearer")
+    control_error(403, "admin_required", "This Control Plane operation requires an admin bearer token")
 }
 
 priv fn control_seq_conflict(expected: u64, latest: u64) -> http.Outcome {

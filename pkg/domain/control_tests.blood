@@ -9,6 +9,152 @@ test "Control Plane query credential detection rejects tokens and pairing codes"
     assert has_query_credential("api_key=sk-test")
     assert has_query_credential("access_token=tok")
     assert has_query_credential("authorization=bearer")
+    for key in [
+        "session", "session_token", "pairing_code", "pairing", "admin_token", "admin",
+        "refresh_token", "id_token", "client_secret", "password", "passwd", "credential",
+        "credentials", "private_key", "secret_key", "access_key", "x-api-key", "X-Api-Key",
+        "bearer_token", "auth_token", "authorization_code", "device_code", "user_code",
+        "verification_code", "cookie", "jwt", "token[]", "SESSION", "Pairing-Code",
+    ] {
+        assert has_query_credential("$key=abc")
+        assert has_query_credential("page=2&$key=abc")
+    }
+    assert has_query_credential("token")
+    assert has_query_credential("page=2;session=abc")
+    assert has_query_credential("%74oken=abc")
+    assert !has_query_credential("author=alice&page=2")
+    assert !has_query_credential("monkey=banana&keyboard=us")
+}
+
+test "Privacy Mode masked views redact identifiers and metadata but keep operational state" {
+    // Contract: account/provider/model/route identifiers become "redacted",
+    // tags/tier/base URL/usage path/model list/tier pools are emptied,
+    // budget percentages and per-million cost become 0, money stays hidden.
+    // Operational state (enabled, strategy, timeouts, privacy flag itself)
+    // remains visible so surfaces still render.
+    let config = parse_config(r#"
+[gateway]
+privacy_mode = true
+
+[budgets]
+global_monthly_usd = "100.00"
+soft_warning_pct = 65
+
+[[providers]]
+id = "acme-provider"
+dialect = "openai_chat"
+base_url = "https://api.acme.example"
+usage_path = "/v1/usage"
+default_tier = "subscription"
+models = ["acme-model-1"]
+
+[[accounts]]
+id = "alice-account"
+provider = "acme-provider"
+secret_ref = "vault:alice"
+label = "Alice Personal"
+tier = "subscription"
+tags = ["personal", "eu"]
+monthly_budget_usd = "50.00"
+budget_soft_warning_pct = 70
+
+[[tier_pools]]
+name = "free-pool"
+tier = "free"
+
+[[routes]]
+name = "alice-route"
+[[routes.targets]]
+account = "alice-account"
+model = "acme-model-1"
+is_free_tier = true
+cost_per_million_micro_usd = 123456
+
+[[routes]]
+name = "pool-route"
+tier_pools = ["free-pool"]
+"#)?
+    let provider = mask_provider_view(config.providers[0], true)
+    assert provider.id == "redacted"
+    assert provider.base_url == ""
+    assert provider.usage_path.is_none()
+    assert provider.default_tier == ""
+    assert provider.models.is_empty()
+    assert provider.dialect == "openai_chat"
+    let account = mask_account_view(config.accounts[0], true)
+    assert account.id == "redacted"
+    assert account.provider_id == "redacted"
+    assert account.label == "Upstream Account"
+    assert account.tier == ""
+    assert account.tags.is_empty()
+    assert account.monthly_budget_usd.is_none()
+    assert account.budget_soft_warning_pct == 0
+    assert account.secret_backend == ""
+    assert account.secret_masked == ""
+    assert account.enabled
+    let route = route_view(config.routes[0], true)
+    assert route.name == "redacted"
+    assert route_view(config.routes[1], true).tier_pools.is_empty()
+    assert route.targets[0].account_id == "redacted"
+    assert route.targets[0].model_id == "redacted"
+    assert !route.targets[0].is_free_tier
+    assert route.targets[0].cost_per_million_micro_usd == 0
+    let budgets = budgets_view(config)
+    assert budgets.global_monthly_usd.is_none()
+    assert budgets.soft_warning_pct == 0
+    let encoded = std.json.encode(MaskedConfigResponse {
+        seq: 1,
+        gateway: MaskedGatewaySettingsView {
+            host: "redacted", port: config.port, default_profile: "balanced",
+            privacy_mode: true, raw_retention_days: config.raw_retention_days,
+        },
+        budgets,
+        providers: [provider],
+        accounts: [account],
+        routes: [route, route_view(config.routes[1], true)],
+    })
+    for leaked in ["acme-provider", "alice-account", "acme-model-1", "alice-route",
+        "api.acme.example", "Alice Personal", "personal", "subscription", "free-pool", "123456"] {
+        if encoded.contains(leaked) { std.test.fail_msg("leaked $leaked in $encoded") }
+    }
+    // Without Privacy Mode the same views carry the real identifiers.
+    assert mask_provider_view(config.providers[0], false).id == "acme-provider"
+    assert mask_account_view(config.accounts[0], false).id == "alice-account"
+    assert route_view(config.routes[0], false).targets[0].model_id == "acme-model-1"
+}
+
+test "Control Plane privilege matrix grants sessions only read and idempotent actions" {
+    // ADR 0006 names Route Profile switching and Upstream Account toggling
+    // as idempotent session actions and is silent on destructive or
+    // credential-level writes, so those fail closed to admin. Enabling
+    // Privacy Mode only ever hides more, so sessions may do that too.
+    let session_allowed = [
+        ControlOperation.ReadState,
+        ControlOperation.SwitchProfile,
+        ControlOperation.ToggleAccount,
+        ControlOperation.EnablePrivacyMode,
+    ]
+    let admin_only = [
+        ControlOperation.IssuePairing,
+        ControlOperation.ManageOAuthLogin,
+        ControlOperation.WriteProvider,
+        ControlOperation.DeleteProvider,
+        ControlOperation.WriteAccount,
+        ControlOperation.DeleteAccount,
+        ControlOperation.WriteRoute,
+        ControlOperation.DeleteRoute,
+        ControlOperation.WriteBudgets,
+        ControlOperation.WriteGatewaySettings,
+        ControlOperation.WriteSecret,
+    ]
+    for operation in session_allowed {
+        assert control_may(.Session, operation)
+        assert control_may(.Admin, operation)
+    }
+    for operation in admin_only {
+        assert !control_may(.Session, operation)
+        assert control_may(.Admin, operation)
+    }
 }
 
 test "Control Plane secret origin guard allows loopback and HTTPS and blocks plain HTTP" {

@@ -517,7 +517,15 @@ test "SnapshotV1 privacy redaction masks labels and monetary figures while keepi
     assert redacted.needs_reauth[0].label == "Upstream Account"
     assert redacted.budget_warnings[0].spent_usd == ""
     assert redacted.budget_warnings[0].limit_usd == ""
-    assert redacted.budget_warnings[0].used_pct == 85
+    assert redacted.budget_warnings[0].used_pct == 0
+    assert redacted.accounts[0].account_id == "redacted"
+    assert redacted.accounts[0].provider_id == "redacted"
+    assert redacted.windows[0].account_id == "redacted"
+    assert redacted.windows[1].target_model == "redacted"
+    assert redacted.budget_warnings[0].account_id == "redacted"
+    assert redacted.needs_reauth[0].account_id == "redacted"
+    assert !std.json.encode(redacted).contains("acct-1")
+    assert !std.json.encode(redacted).contains("gpt-6-luna")
     assert redacted.windows[0].limit_units == 0
     assert redacted.windows[0].used_units == 0
     assert redacted.windows[0].remaining_units == 0
@@ -525,7 +533,7 @@ test "SnapshotV1 privacy redaction masks labels and monetary figures while keepi
     assert redacted.windows[1].remaining_units == 400
 }
 
-test "SnapshotV1.redact_for_privacy masks labels and monetary figures while keeping percentages" {
+test "SnapshotV1.redact_for_privacy masks identifiers, labels, money, and budget percentages" {
     let raw = SnapshotV1 {
         seq: 7,
         generated_at_ms: 1000,
@@ -589,7 +597,15 @@ test "SnapshotV1.redact_for_privacy masks labels and monetary figures while keep
     assert redacted.needs_reauth[0].label == "Upstream Account"
     assert redacted.budget_warnings[0].spent_usd == ""
     assert redacted.budget_warnings[0].limit_usd == ""
-    assert redacted.budget_warnings[0].used_pct == 85
+    assert redacted.budget_warnings[0].used_pct == 0
+    assert redacted.accounts[0].account_id == "redacted"
+    assert redacted.accounts[0].provider_id == "redacted"
+    assert redacted.windows[0].account_id == "redacted"
+    assert redacted.windows[1].target_model == "redacted"
+    assert redacted.budget_warnings[0].account_id == "redacted"
+    assert redacted.needs_reauth[0].account_id == "redacted"
+    assert !std.json.encode(redacted).contains("acct-1")
+    assert !std.json.encode(redacted).contains("gpt-6-luna")
     assert redacted.windows[0].limit_units == 0
     assert redacted.windows[0].used_units == 0
     assert redacted.windows[0].remaining_units == 0
