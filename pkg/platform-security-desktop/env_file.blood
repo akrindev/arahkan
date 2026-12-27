@@ -1,0 +1,93 @@
+namespace arahkan.platform_security_desktop
+
+priv const MAX_FILE_SECRET_BYTES: u64 = 1024 * 1024
+
+pub fn env_ref_name(secret_ref: str) -> Option<str> {
+    if !secret_ref.starts_with("env:") {
+        return .None
+    }
+    let name = secret_ref[4..]
+    if name.trim_view().is_empty() {
+        return .None
+    }
+    .Some(name.clone())
+}
+
+pub fn file_ref_path(secret_ref: str) -> Option<str> {
+    if !secret_ref.starts_with("file:") {
+        return .None
+    }
+    let path = secret_ref[5..]
+    if path.trim_view().is_empty() {
+        return .None
+    }
+    .Some(path.clone())
+}
+
+pub fn trim_trailing_newlines(mut bytes: Vec<u8>) {
+    while !bytes.is_empty() {
+        let last = bytes[bytes.len() - 1]
+        if last == '\n' || last == '\r' {
+            let _ = try { bytes.pop()? } catch { std.NotFound {} => break }
+        } else {
+            break
+        }
+    }
+}
+
+pub fn read_secret_file(path: str) -> arahkan.domain.SecretBytes needs { std.sys.Fs } fails { arahkan.gateway.SecretError } {
+    let trimmed = path.trim()
+    if trimmed.is_empty() {
+        fail .InvalidRef
+    }
+    let raw = try {
+        std.sys.Fs.read_regular_bounded_nofollow(trimmed, MAX_FILE_SECRET_BYTES)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                fail .NotFound
+            }
+            fail .AccessDenied
+        }
+    }
+    let vec = std.bytes.Bytes.into_vec(move raw)
+    trim_trailing_newlines(mut vec)
+    arahkan.domain.SecretBytes.from_bytes(move vec)
+}
+
+pub fn load_env_and_file_env_secrets(
+    config: arahkan.domain.GatewayConfig,
+) -> Vec<arahkan.gateway.SecretEntry> needs { std.sys.Env, std.sys.Fs } {
+    let entries: Vec<arahkan.gateway.SecretEntry> = []
+    let seen = Set.new()
+    for acct in config.accounts {
+        if !acct.enabled {
+            continue
+        }
+        let .Some(var_name) = env_ref_name(acct.secret_ref) else {
+            continue
+        }
+        if !seen.insert(acct.secret_ref.clone()) {
+            continue
+        }
+        if std.sys.Env.var(var_name) is .Some(val) {
+            entries.push(arahkan.gateway.SecretEntry.from_str(acct.secret_ref, val))
+            continue
+        }
+        let file_var = "${var_name}_FILE"
+        if std.sys.Env.var(file_var) is .Some(fpath) {
+            if fpath.trim_view().is_empty() {
+                continue
+            }
+            if (try read_secret_file(fpath)) is .Ok(secret) {
+                let copy = secret.as_bytes().to_vec()
+                arahkan.domain.SecretBytes.zeroize(move secret)
+                entries.push(arahkan.gateway.SecretEntry {
+                    secret_ref: acct.secret_ref.clone(),
+                    value: move copy,
+                })
+            }
+        }
+    }
+    entries
+}

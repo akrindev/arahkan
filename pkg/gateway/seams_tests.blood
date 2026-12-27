@@ -276,9 +276,15 @@ priv fn send_and_close(move fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fai
 }
 
 priv fn close_net_stream(move stream: UpstreamStream) needs { std.sys.Net } {
-    let UpstreamStream { fd, .. } = move stream
+    let UpstreamStream { fd, tls, .. } = move stream
     match move fd {
         .Some(raw) => std.sys.Net.close_quiet(move raw)
+        .None => ()
+    }
+    match move tls {
+        .Some(session) => {
+            let _ = TlsSession.take_fd_and_close(move session)
+        }
         .None => ()
     }
 }
@@ -345,5 +351,87 @@ test "UntilClose accepts EOF at exact max_body_bytes limit and rejects one byte 
         assert first_big == .Some(std.bytes.of_str("12345678"))
         let overflow_err = try read_until_close_step(mut stream_big)
         assert overflow_err == .Err(.BodyTooLarge)
+    }
+}
+
+@tag("native")
+test "TlsTransport.Memory enforces host policy, custom CA, ALPN, and streams over SimNet" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        let policy = MemoryTlsPolicy {
+            untrusted_hosts: ["untrusted.example"],
+            handshake_fail_hosts: ["broken-tls.example"],
+            custom_ca_hosts: ["corp.internal"],
+            expected_ca_bundle: .Some("/etc/corp-ca.pem"),
+            invalid_ca_bundles: ["/etc/missing-ca.pem"],
+            negotiated_alpn: .H2,
+        }
+
+        provide { TlsTransport.Memory(policy) } {
+            // Invalid CA bundle -> InvalidCaBundle
+            let (c0, s0) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move s0)
+            match (try TlsTransport.connect(move c0, "api.openai.com", TlsConfig { custom_ca_bundle: .Some("/etc/missing-ca.pem") })) {
+                .Err(.InvalidCaBundle) => ()
+                .Err(_) => assert false
+                .Ok(sess) => {
+                    TlsTransport.close(move sess)
+                    assert false
+                }
+            }
+
+            // Untrusted host -> CertVerifyFailed
+            let (c1, s1) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move s1)
+            match (try TlsTransport.connect(move c1, "untrusted.example", TlsConfig {})) {
+                .Err(.CertVerifyFailed) => ()
+                .Err(_) => assert false
+                .Ok(sess) => {
+                    TlsTransport.close(move sess)
+                    assert false
+                }
+            }
+
+            // Handshake failure host -> HandshakeFailed
+            let (c2, s2) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move s2)
+            match (try TlsTransport.connect(move c2, "broken-tls.example", TlsConfig {})) {
+                .Err(.HandshakeFailed) => ()
+                .Err(_) => assert false
+                .Ok(sess) => {
+                    TlsTransport.close(move sess)
+                    assert false
+                }
+            }
+
+            // Custom CA host without bundle -> CertVerifyFailed
+            let (c3, s3) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move s3)
+            match (try TlsTransport.connect(move c3, "corp.internal", TlsConfig {})) {
+                .Err(.CertVerifyFailed) => ()
+                .Err(_) => assert false
+                .Ok(sess) => {
+                    TlsTransport.close(move sess)
+                    assert false
+                }
+            }
+
+            // Custom CA host with expected bundle and allow_h2=true -> ALPN H2 + SimNet streaming
+            let (c4, s4) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move s4)
+            let sess = TlsTransport.connect(move c4, "corp.internal", TlsConfig { custom_ca_bundle: .Some("/etc/corp-ca.pem"), allow_h2: true })?
+            defer TlsTransport.close(move sess)
+            assert TlsTransport.alpn(sess) == .H2
+            TlsTransport.write_all(mut sess, std.bytes.of_str("ping"))?
+            let rx = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_upto(s4, mut rx, 16)?
+            assert rx.to_str()? == "ping"
+
+            // Same host with allow_h2=false clamps ALPN to Http1_1
+            let (c5, s5) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move s5)
+            let sess2 = TlsTransport.connect(move c5, "corp.internal", TlsConfig { custom_ca_bundle: .Some("/etc/corp-ca.pem"), allow_h2: false })?
+            defer TlsTransport.close(move sess2)
+            assert TlsTransport.alpn(sess2) == .Http1_1
+        }
     }
 }

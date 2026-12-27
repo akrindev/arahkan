@@ -1,0 +1,105 @@
+namespace arahkan.platform_security_desktop
+
+@derive(Copy)
+@repr(C)
+priv struct SecSizeOut {
+    pub value: u64
+}
+
+pub const OS_SEC_OK: i32 = 0
+pub const OS_SEC_NOT_FOUND: i32 = 1
+pub const OS_SEC_ACCESS_DENIED: i32 = 2
+pub const OS_SEC_UNAVAILABLE: i32 = 3
+pub const OS_SEC_BUFFER_TOO_SMALL: i32 = 4
+
+priv const MAX_SECRET_BYTES: u64 = 1024 * 1024
+
+pub shareable extern service MacosKeychainFfi {
+    fn get(
+        secret_ref: [u8],
+        mut out: [u8],
+        mut out_len: SecSizeOut,
+    ) -> i32 = "arahkan_macos_keychain_get"
+    fn put(secret_ref: [u8], value: [u8]) -> i32 = "arahkan_macos_keychain_put"
+    fn delete(secret_ref: [u8]) -> i32 = "arahkan_macos_keychain_delete"
+}
+
+priv fn map_kc_rc(rc: i32) -> arahkan.gateway.SecretError {
+    if rc == OS_SEC_NOT_FOUND {
+        .NotFound
+    } else if rc == OS_SEC_ACCESS_DENIED {
+        .AccessDenied
+    } else if rc < 0 {
+        .InvalidRef
+    } else {
+        .Unavailable
+    }
+}
+
+pub fn macos_keychain_get(secret_ref: str) -> arahkan.domain.SecretBytes needs { MacosKeychainFfi } fails { arahkan.gateway.SecretError } {
+    if !(std.os.target() is .MacOs) {
+        fail .Unavailable
+    }
+    if secret_ref.trim_view().is_empty() {
+        fail .InvalidRef
+    }
+    let cap: u64 = 4096
+    let buf: Vec<u8> = Vec.filled(cap, 0u8)
+    let out_len = SecSizeOut { value: 0 }
+    let out_slice = buf.items.slice_mut(0, cap)
+    let rc = MacosKeychainFfi.get(secret_ref, mut out_slice, mut out_len)
+    if rc == OS_SEC_BUFFER_TOO_SMALL {
+        arahkan.domain.zeroize_bytes(mut buf)
+        if out_len.value > MAX_SECRET_BYTES {
+            fail .Unavailable
+        }
+        let big: Vec<u8> = Vec.filled(out_len.value, 0u8)
+        let big_len = SecSizeOut { value: 0 }
+        let big_slice = big.items.slice_mut(0, out_len.value)
+        let rc2 = MacosKeychainFfi.get(secret_ref, mut big_slice, mut big_len)
+        if rc2 != OS_SEC_OK {
+            arahkan.domain.zeroize_bytes(mut big)
+            fail map_kc_rc(rc2)
+        }
+        let result = big.view_of()[0..big_len.value].to_vec()
+        arahkan.domain.zeroize_bytes(mut big)
+        return arahkan.domain.SecretBytes.from_bytes(move result)
+    }
+    if rc != OS_SEC_OK {
+        arahkan.domain.zeroize_bytes(mut buf)
+        fail map_kc_rc(rc)
+    }
+    let result = buf.view_of()[0..out_len.value].to_vec()
+    arahkan.domain.zeroize_bytes(mut buf)
+    arahkan.domain.SecretBytes.from_bytes(move result)
+}
+
+pub fn macos_keychain_put(
+    secret_ref: str,
+    move secret: arahkan.domain.SecretBytes,
+) needs { MacosKeychainFfi } fails { arahkan.gateway.SecretError } {
+    defer arahkan.domain.SecretBytes.zeroize(move secret)
+    if !(std.os.target() is .MacOs) {
+        fail .Unavailable
+    }
+    if secret_ref.trim_view().is_empty() {
+        fail .InvalidRef
+    }
+    let rc = MacosKeychainFfi.put(secret_ref, secret.as_bytes())
+    if rc != OS_SEC_OK {
+        fail map_kc_rc(rc)
+    }
+}
+
+pub fn macos_keychain_delete(secret_ref: str) needs { MacosKeychainFfi } fails { arahkan.gateway.SecretError } {
+    if !(std.os.target() is .MacOs) {
+        fail .Unavailable
+    }
+    if secret_ref.trim_view().is_empty() {
+        fail .InvalidRef
+    }
+    let rc = MacosKeychainFfi.delete(secret_ref)
+    if rc != OS_SEC_OK {
+        fail map_kc_rc(rc)
+    }
+}

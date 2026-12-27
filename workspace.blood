@@ -5,6 +5,8 @@ Workspace {
         "pkg/protocol"
         "pkg/router"
         "pkg/gateway"
+        "pkg/tls-ffi"
+        "pkg/platform-security-desktop"
         "apps/daemon"
     ]
     grants: [

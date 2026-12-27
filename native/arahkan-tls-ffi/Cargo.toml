@@ -1,0 +1,23 @@
+[package]
+name = "arahkan-tls-ffi"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Audited static sans-I/O rustls and aws-lc-rs C ABI shim for Arahkan"
+
+[lib]
+name = "arahkan_tls_ffi"
+crate-type = ["staticlib"]
+
+[dependencies]
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-pemfile = "2"
+rustls-pki-types = "1"
+rustls-platform-verifier = "0.5"
+
+[profile.release]
+panic = "unwind"
+opt-level = 3
+lto = false
+codegen-units = 1

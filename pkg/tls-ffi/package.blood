@@ -1,0 +1,32 @@
+Package {
+    name: "arahkan.tls_ffi"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    ffi: Ffi {
+        symbols: [
+            "arahkan_tls_*"
+            "arahkan_aead_*"
+            "arahkan_hkdf_*"
+            "arahkan_random_*"
+        ]
+        linux: Link {
+            lib_dirs: ["vendor/lib"]
+            libs: ["arahkan_tls_ffi", "dl", "pthread", "m"]
+        }
+        macos: Link {
+            lib_dirs: ["vendor/lib"]
+            libs: ["arahkan_tls_ffi"]
+            frameworks: ["Security", "CoreFoundation"]
+        }
+        windows: Link {
+            lib_dirs: ["vendor/lib"]
+            libs: ["arahkan_tls_ffi", "crypt32", "advapi32", "bcrypt", "ncrypt", "user32", "ws2_32", "userenv", "ntdll"]
+        }
+    }
+    deps: [
+        Dep { name: "arahkan.domain", caps: [] }
+        Dep { name: "arahkan.gateway", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

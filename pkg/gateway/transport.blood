@@ -5,6 +5,7 @@ pub enum TransportError {
     BadUrl
     InvalidHeader
     TlsNotConfigured
+    TlsFailed { err: TlsError }
     ConnectFailed
     ConnectTimeout
     IdleTimeout
@@ -20,6 +21,10 @@ pub linear enum UpstreamAuth {
     None
     Bearer { secret: arahkan.domain.SecretBytes }
     XApiKey { secret: arahkan.domain.SecretBytes }
+}
+
+pub fn UpstreamAuth.none() -> UpstreamAuth {
+    .None
 }
 
 pub fn UpstreamAuth.zeroize(move auth: UpstreamAuth) {
@@ -81,6 +86,7 @@ priv enum StreamFraming {
     Sized
     Chunked
     UntilClose
+    H2
 }
 
 pub linear struct UpstreamStream {
@@ -90,6 +96,10 @@ pub linear struct UpstreamStream {
     priv next_idx: u64
     priv tail_err: Option<TransportError>
     priv fd: Option<std.os.Fd>
+    priv tls: Option<TlsSession> = .None
+    priv h2: Option<http.H2Conn> = .None
+    priv h2_stream_id: u32 = 0
+    priv h2_done: bool = false
     priv pending: std.bytes.Bytes
     priv pending_off: u64
     priv remaining: u64
@@ -110,6 +120,10 @@ pub fn UpstreamStream.from_chunks(
         next_idx: 0,
         tail_err,
         fd: .None,
+        tls: .None,
+        h2: .None,
+        h2_stream_id: 0,
+        h2_done: false,
         pending: std.bytes.Bytes.new(),
         pending_off: 0,
         remaining: 0,
@@ -134,9 +148,16 @@ pub fn UpstreamStream.next_inline(mut stream: UpstreamStream) -> Option<Vec<u8>>
 }
 
 pub fn UpstreamStream.close_inline(move stream: UpstreamStream) {
-    let UpstreamStream { fd, .. } = move stream
+    let UpstreamStream { fd, tls, .. } = move stream
     match move fd {
         .Some(raw_fd) => {
+            let _ = std.os.into_raw(move raw_fd)
+        }
+        .None => ()
+    }
+    match move tls {
+        .Some(session) => {
+            let (_h, raw_fd, _alpn) = TlsSession.into_raw_parts(move session)
             let _ = std.os.into_raw(move raw_fd)
         }
         .None => ()
@@ -511,7 +532,8 @@ priv fn build_http1_request(
     wire.push_str(parsed.target)
     wire.push_str(" HTTP/1.1\r\nHost: ")
     wire.push_str(parsed.host)
-    if parsed.port != 80 {
+    let default_port: u16 = if parsed.scheme is .Https { 443 } else { 80 }
+    if parsed.port != default_port {
         wire.push_byte(':')
         wire.push_u64(parsed.port.to_u64())
     }
@@ -832,14 +854,769 @@ pub layer UpstreamTransport.CleartextHttp: UpstreamTransport needs { std.sys.Net
                 }
             }
             .UntilClose => read_until_close_step(mut stream)?
+            .H2 => fail .TlsNotConfigured
         }
     }
 
     fn close(move stream: UpstreamStream) {
-        let UpstreamStream { fd, .. } = move stream
+        let UpstreamStream { fd, tls, .. } = move stream
         match move fd {
             .Some(raw_fd) => std.sys.Net.close_quiet(move raw_fd)
             .None => ()
         }
+        match move tls {
+            .Some(session) => {
+                let (_h, raw_fd, _alpn) = TlsSession.into_raw_parts(move session)
+                std.sys.Net.close_quiet(move raw_fd)
+            }
+            .None => ()
+        }
+    }
+}
+
+priv fn ascii_lower_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push(b + 32)
+        } else {
+            out.push(b)
+        }
+    }
+    out
+}
+
+priv fn send_all_plain_fd(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { TransportError } {
+    if data.is_empty() {
+        return
+    }
+    try {
+        std.sys.Net.send(fd, data)?
+    } catch {
+        std.sys.IoError { .. } => fail .ConnectFailed
+    }
+}
+
+priv fn restore_tls(mut stream: UpstreamStream, move session: TlsSession) needs { TlsTransport } {
+    let prev = std.mem.replace(mut stream.tls, .Some(move session))
+    match move prev {
+        .None => ()
+        .Some(other) => TlsTransport.close(move other)
+    }
+}
+
+priv fn restore_h2(mut stream: UpstreamStream, move h2: http.H2Conn) {
+    let _ = std.mem.replace(mut stream.h2, .Some(move h2))
+}
+
+priv fn stream_recv_upto(
+    mut stream: UpstreamStream,
+    mut into: std.bytes.Bytes,
+    max_bytes: u64,
+) -> u64 needs { std.sys.Net, TlsTransport } fails { TransportError } {
+    let tls_opt = std.mem.replace(mut stream.tls, .None)
+    match move tls_opt {
+        .Some(session) => {
+            let n = try {
+                TlsTransport.read(mut session, mut into, max_bytes)?
+            } catch {
+                err => {
+                    restore_tls(mut stream, move session)
+                    fail .TlsFailed { err }
+                }
+            }
+            restore_tls(mut stream, move session)
+            n
+        }
+        .None => match stream.fd {
+            .Some(fd) => try {
+                std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+            } catch {
+                std.sys.IoError { .. } => fail .ReadFailed
+            }
+            .None => fail .ReadFailed
+        }
+    }
+}
+
+priv fn close_stream_handles(move stream: UpstreamStream) needs { std.sys.Net, TlsTransport } {
+    let UpstreamStream { fd, tls, .. } = move stream
+    match move tls {
+        .Some(session) => TlsTransport.close(move session)
+        .None => ()
+    }
+    match move fd {
+        .Some(raw_fd) => std.sys.Net.close_quiet(move raw_fd)
+        .None => ()
+    }
+}
+
+priv fn read_final_reply_head_tls(
+    mut session: TlsSession,
+    is_head_method: bool,
+) -> (http.ReplyHead, std.bytes.Bytes) needs { TlsTransport } fails { TransportError } {
+    let raw = std.bytes.Bytes.with_capacity(4096)
+    let total_head_bytes: u64 = 0
+    let interim_count: u64 = 0
+
+    loop {
+        loop {
+            if find_head_end(raw.view_of()).is_some() {
+                break
+            }
+            if total_head_bytes + raw.len() >= MAX_UPSTREAM_HEAD_BYTES {
+                fail .InvalidResponse
+            }
+            let budget = MAX_UPSTREAM_HEAD_BYTES - total_head_bytes - raw.len()
+            let n = try {
+                TlsTransport.read(mut session, mut raw, budget)?
+            } catch {
+                err => fail .TlsFailed { err }
+            }
+            if n == 0 {
+                fail .InvalidResponse
+            }
+        }
+
+        let parsed_head = try {
+            http.parse_reply_head(raw.view_of(), is_head_method)?
+        } catch {
+            http.BadReply { .. } => fail .InvalidResponse
+        }
+        if total_head_bytes + parsed_head.body_start > MAX_UPSTREAM_HEAD_BYTES {
+            fail .InvalidResponse
+        }
+        total_head_bytes += parsed_head.body_start
+
+        let rest = std.bytes.Bytes.new()
+        if parsed_head.body_start < raw.len() {
+            rest.push_bytes(raw.view_of()[parsed_head.body_start..raw.len()])
+        }
+
+        let is_interim = parsed_head.status >= 100 && parsed_head.status < 200 && parsed_head.status != 101
+        if is_interim {
+            interim_count += 1
+            if interim_count > MAX_INTERIM_HEADS {
+                fail .InvalidResponse
+            }
+            raw = move rest
+            continue
+        }
+
+        return (parsed_head, move rest)
+    }
+}
+
+priv fn build_h2_request_fields(
+    req: UpstreamRequest,
+    auth: UpstreamAuth,
+    parsed: http.Url,
+) -> Vec<http.H2Field> fails { TransportError } {
+    let fields: Vec<http.H2Field> = []
+    let authority = parsed.host.clone()
+    if parsed.port != 443 {
+        authority.push(":")
+        std.text.push_u64(mut authority, parsed.port.to_u64())
+    }
+    fields.push(http.H2Field { name: std.bytes.of_str(":method"), value: std.bytes.of_str(method_str(req.method)) })
+    fields.push(http.H2Field { name: std.bytes.of_str(":scheme"), value: std.bytes.of_str("https") })
+    fields.push(http.H2Field { name: std.bytes.of_str(":authority"), value: std.bytes.of_str(authority) })
+    fields.push(http.H2Field { name: std.bytes.of_str(":path"), value: std.bytes.of_str(parsed.target) })
+
+    for h in req.headers {
+        if is_transport_managed_header(h.name) {
+            continue
+        }
+        if !arahkan.domain.is_valid_header_name(h.name) || !arahkan.domain.is_valid_header_value(h.value) {
+            fail .InvalidHeader
+        }
+        fields.push(http.H2Field { name: ascii_lower_bytes(h.name), value: std.bytes.of_str(h.value) })
+    }
+    match auth {
+        .None => ()
+        .Bearer { secret } => {
+            if !secret.is_valid_header_value() {
+                fail .InvalidHeader
+            }
+            let val = std.bytes.Bytes.with_capacity(7 + secret.len())
+            val.push_str("Bearer ")
+            val.push_bytes(secret.as_bytes())
+            fields.push(http.H2Field {
+                name: std.bytes.of_str("authorization"),
+                value: std.bytes.Bytes.into_vec(move val),
+                never_index: true,
+            })
+        }
+        .XApiKey { secret } => {
+            if !secret.is_valid_header_value() {
+                fail .InvalidHeader
+            }
+            fields.push(http.H2Field {
+                name: std.bytes.of_str("x-api-key"),
+                value: secret.as_bytes().to_vec(),
+                never_index: true,
+            })
+        }
+    }
+    if req.body.len() > 0 || method_expects_content_length(req.method) {
+        let cl = ""
+        std.text.push_u64(mut cl, req.body.len())
+        fields.push(http.H2Field { name: std.bytes.of_str("content-length"), value: std.bytes.of_str(cl) })
+    }
+    fields
+}
+
+priv fn parse_h2_response_head(fields: [http.H2Field]) -> UpstreamResponseHead fails { TransportError } {
+    let status: u16 = 0
+    let content_type = ""
+    let headers: Vec<arahkan.domain.HeaderPair> = []
+    for f in fields {
+        let name = try {
+            std.text.from_utf8_slice(f.name.view_of())?
+        } catch {
+            std.Malformed {} => fail .InvalidResponse
+        }
+        let value = try {
+            std.text.from_utf8_slice(f.value.view_of())?
+        } catch {
+            std.Malformed {} => fail .InvalidResponse
+        }
+        if name == ":status" {
+            let parsed_status = try {
+                std.num.parse_u64(value)?
+            } catch {
+                std.Malformed {} => fail .InvalidResponse
+                std.Overflow {} => fail .InvalidResponse
+            }
+            if parsed_status < 100 || parsed_status > 999 {
+                fail .InvalidResponse
+            }
+            status = parsed_status.to_u16()
+            continue
+        }
+        if name.starts_with(":") {
+            continue
+        }
+        if name.eq_ignore_ascii_case("content-type") && content_type.is_empty() {
+            content_type = value.clone()
+        }
+        headers.push(arahkan.domain.HeaderPair { name, value })
+    }
+    if status == 0 {
+        fail .InvalidResponse
+    }
+    UpstreamResponseHead { status, content_type, headers }
+}
+
+priv fn compact_pending(mut pending: std.bytes.Bytes, off: u64) -> std.bytes.Bytes {
+    if off == 0 {
+        return std.mem.replace(mut pending, std.bytes.Bytes.new())
+    }
+    if off >= pending.len() {
+        return std.bytes.Bytes.new()
+    }
+    let rest = std.bytes.Bytes.with_capacity(pending.len() - off)
+    rest.push_bytes(pending.view_of()[off..pending.len()])
+    rest
+}
+
+priv fn flush_tls_out(mut session: TlsSession, mut out: std.bytes.Bytes) needs { TlsTransport } fails { TransportError } {
+    if out.len() > 0 {
+        try {
+            TlsTransport.write_all(mut session, out.view_of())?
+        } catch {
+            err => {
+                out.clear()
+                fail .TlsFailed { err }
+            }
+        }
+        out.clear()
+    }
+}
+
+priv fn stream_flush_tls_out(mut stream: UpstreamStream, mut out: std.bytes.Bytes) needs { TlsTransport } fails { TransportError } {
+    if out.is_empty() {
+        return
+    }
+    let tls_opt = std.mem.replace(mut stream.tls, .None)
+    match move tls_opt {
+        .Some(session) => {
+            try {
+                flush_tls_out(mut session, mut out)?
+            } catch {
+                err => {
+                    restore_tls(mut stream, move session)
+                    fail err
+                }
+            }
+            restore_tls(mut stream, move session)
+        }
+        .None => fail .ReadFailed
+    }
+}
+
+priv fn open_h2_stream(
+    move session: TlsSession,
+    req: UpstreamRequest,
+    auth: UpstreamAuth,
+    parsed: http.Url,
+) -> UpstreamStream needs { TlsTransport } fails { TransportError } {
+    errdefer TlsTransport.close(move session)
+    let fields = build_h2_request_fields(req, auth, parsed)?
+    let out = std.bytes.Bytes.with_capacity(4096)
+    let h2_cfg = http.H2Config {
+        mode: .Streaming,
+        max_body: MAX_UPSTREAM_BODY_BYTES,
+        initial_stream_window: 65_535,
+        connection_window: 65_535,
+    }
+    let h2 = http.H2Conn.open(.Client, h2_cfg, mut out)
+    let has_body = req.body.len() > 0
+    let stream_id = try {
+        h2.open_stream(move fields, !has_body, mut out)?
+    } catch {
+        http.H2Error { .. } => fail .InvalidResponse
+    }
+    flush_tls_out(mut session, mut out)?
+
+    let pending = std.bytes.Bytes.new()
+    let pending_off: u64 = 0
+    let body_off: u64 = 0
+    while body_off < req.body.len() {
+        let avail_credit = h2.send_credit(stream_id)
+        if avail_credit > 0 {
+            let rem = req.body.len() - body_off
+            let credit_u64 = avail_credit.to_u64()
+            let take = if rem < credit_u64 { rem } else { credit_u64 }
+            let end_stream = (body_off + take) >= req.body.len()
+            try {
+                h2.send_data(stream_id, req.body.view_of()[body_off..(body_off + take)], end_stream, mut out)?
+            } catch {
+                http.H2Error { .. } => fail .InvalidResponse
+            }
+            body_off += take
+            flush_tls_out(mut session, mut out)?
+            continue
+        }
+        let n = try {
+            TlsTransport.read(mut session, mut pending, UPSTREAM_RECV_CHUNK_BYTES)?
+        } catch {
+            err => fail .TlsFailed { err }
+        }
+        if n == 0 {
+            fail .ReadFailed
+        }
+        let at = pending_off
+        let ev_opt = try {
+            h2.receive_stream(pending.view_of(), mut at, mut out)?
+        } catch {
+            http.H2Error { .. } => fail .InvalidResponse
+        }
+        pending_off = at
+        flush_tls_out(mut session, mut out)?
+        if ev_opt is .Some(ev) {
+            match ev {
+                .Reset { stream, .. } if stream == stream_id => fail .ReadFailed
+                .GoAway { .. } => fail .ReadFailed
+                _ => ()
+            }
+        }
+    }
+
+    let interim_count: u64 = 0
+    loop {
+        if pending_off < pending.len() {
+            let at = pending_off
+            let ev_opt = try {
+                h2.receive_stream(pending.view_of(), mut at, mut out)?
+            } catch {
+                http.H2Error { .. } => fail .InvalidResponse
+            }
+            let progressed = at > pending_off
+            pending_off = at
+            flush_tls_out(mut session, mut out)?
+            if ev_opt is .Some(ev) {
+                match ev {
+                    .Headers { stream, headers, end_stream } if stream == stream_id => {
+                        let head = parse_h2_response_head(headers)?
+                        if head.status >= 100 && head.status < 200 && head.status != 101 {
+                            interim_count += 1
+                            if interim_count > MAX_INTERIM_HEADS {
+                                fail .InvalidResponse
+                            }
+                            continue
+                        }
+                        let rest = compact_pending(mut pending, pending_off)
+                        return UpstreamStream {
+                            head,
+                            framing: .H2,
+                            chunks: [],
+                            next_idx: 0,
+                            tail_err: .None,
+                            fd: .None,
+                            tls: .Some(move session),
+                            h2: .Some(move h2),
+                            h2_stream_id: stream_id,
+                            h2_done: end_stream,
+                            pending: move rest,
+                            pending_off: 0,
+                            remaining: 0,
+                            total_body: 0,
+                            max_body_bytes: MAX_UPSTREAM_BODY_BYTES,
+                            chunked: http.ChunkedDecoder.new(),
+                        }
+                    }
+                    .Informational { stream, .. } if stream == stream_id => {
+                        interim_count += 1
+                        if interim_count > MAX_INTERIM_HEADS {
+                            fail .InvalidResponse
+                        }
+                        continue
+                    }
+                    .Reset { stream, .. } if stream == stream_id => fail .ReadFailed
+                    .GoAway { .. } => fail .ReadFailed
+                    _ => continue
+                }
+            }
+            if progressed {
+                continue
+            }
+        }
+        pending = compact_pending(mut pending, pending_off)
+        pending_off = 0
+        let n = try {
+            TlsTransport.read(mut session, mut pending, UPSTREAM_RECV_CHUNK_BYTES)?
+        } catch {
+            err => fail .TlsFailed { err }
+        }
+        if n == 0 {
+            fail .InvalidResponse
+        }
+    }
+}
+
+priv fn stream_recv_into_pending(
+    mut stream: UpstreamStream,
+    max_bytes: u64,
+) -> u64 needs { std.sys.Net, TlsTransport } fails { TransportError } {
+    let pending = std.mem.replace(mut stream.pending, std.bytes.Bytes.new())
+    let n = try {
+        stream_recv_upto(mut stream, mut pending, max_bytes)?
+    } catch {
+        err => {
+            stream.pending = move pending
+            fail err
+        }
+    }
+    stream.pending = move pending
+    n
+}
+
+priv fn read_h2_step(mut stream: UpstreamStream) -> Option<Vec<u8>> needs { std.sys.Net, TlsTransport } fails { TransportError } {
+    if stream.h2_done {
+        return .None
+    }
+    let out = std.bytes.Bytes.new()
+    let target_id = stream.h2_stream_id
+    loop {
+        if stream.pending_off < stream.pending.len() {
+            let at = stream.pending_off
+            let h2_opt = std.mem.replace(mut stream.h2, .None)
+            let ev_opt = match move h2_opt {
+                .Some(h2) => {
+                    let res = try {
+                        h2.receive_stream(stream.pending.view_of(), mut at, mut out)?
+                    } catch {
+                        http.H2Error { .. } => {
+                            restore_h2(mut stream, move h2)
+                            fail .InvalidResponse
+                        }
+                    }
+                    restore_h2(mut stream, move h2)
+                    res
+                }
+                .None => fail .ReadFailed
+            }
+            let progressed = at > stream.pending_off
+            stream.pending_off = at
+            stream_flush_tls_out(mut stream, mut out)?
+            if ev_opt is .Some(ev) {
+                match ev {
+                    .Data { stream: sid, bytes, end_stream } if sid == target_id => {
+                        let dlen = bytes.len()
+                        if dlen > 0 {
+                            if stream.total_body + dlen > stream.max_body_bytes {
+                                fail .BodyTooLarge
+                            }
+                            stream.total_body += dlen
+                            let h2_opt2 = std.mem.replace(mut stream.h2, .None)
+                            match move h2_opt2 {
+                                .Some(h2) => {
+                                    let _ = try {
+                                        h2.release_stream_capacity(target_id, dlen, mut out)?
+                                    } catch {
+                                        http.H2Error { .. } => {
+                                            restore_h2(mut stream, move h2)
+                                            fail .InvalidResponse
+                                        }
+                                    }
+                                    restore_h2(mut stream, move h2)
+                                }
+                                .None => fail .ReadFailed
+                            }
+                            stream_flush_tls_out(mut stream, mut out)?
+                            if end_stream {
+                                stream.h2_done = true
+                            }
+                            return .Some(move bytes)
+                        }
+                        if end_stream {
+                            stream.h2_done = true
+                            return .None
+                        }
+                        continue
+                    }
+                    .Trailers { stream: sid, .. } if sid == target_id => {
+                        stream.h2_done = true
+                        return .None
+                    }
+                    .Reset { stream: sid, .. } if sid == target_id => fail .ReadFailed
+                    .GoAway { .. } => fail .ReadFailed
+                    _ => continue
+                }
+            }
+            if progressed {
+                continue
+            }
+        }
+        stream.pending = compact_pending(mut stream.pending, stream.pending_off)
+        stream.pending_off = 0
+        let n = stream_recv_into_pending(mut stream, UPSTREAM_RECV_CHUNK_BYTES)?
+        if n == 0 {
+            fail .ReadFailed
+        }
+    }
+}
+
+priv fn read_until_close_step_live(
+    mut stream: UpstreamStream,
+) -> Option<Vec<u8>> needs { std.sys.Net, TlsTransport } fails { TransportError } {
+    if stream.pending_off < stream.pending.len() {
+        let out = std.bytes.Bytes.with_capacity(stream.pending.len() - stream.pending_off)
+        out.push_bytes(stream.pending.view_of()[stream.pending_off..stream.pending.len()])
+        stream.pending.clear()
+        stream.pending_off = 0
+        if stream.total_body + out.len() > stream.max_body_bytes {
+            fail .BodyTooLarge
+        }
+        stream.total_body += out.len()
+        return .Some(std.bytes.Bytes.into_vec(move out))
+    }
+    if stream.total_body >= stream.max_body_bytes {
+        let probe = std.bytes.Bytes.with_capacity(1)
+        let n = stream_recv_upto(mut stream, mut probe, 1)?
+        if n == 0 {
+            return .None
+        }
+        fail .BodyTooLarge
+    }
+    let max_step = stream.max_body_bytes - stream.total_body
+    let want = if max_step < UPSTREAM_RECV_CHUNK_BYTES { max_step } else { UPSTREAM_RECV_CHUNK_BYTES }
+    let buf = std.bytes.Bytes.with_capacity(want)
+    let n = stream_recv_upto(mut stream, mut buf, want)?
+    if n == 0 {
+        return .None
+    }
+    stream.total_body += n
+    .Some(std.bytes.Bytes.into_vec(move buf))
+}
+
+priv fn framing_from_reply_head(parsed_head: http.ReplyHead) -> (StreamFraming, u64) fails { TransportError } {
+    match parsed_head.framing {
+        .Empty => (.Empty, 0)
+        .Sized { len } => {
+            if len > MAX_UPSTREAM_BODY_BYTES {
+                fail .BodyTooLarge
+            }
+            (.Sized, len)
+        }
+        .Chunked => (.Chunked, 0)
+        .UntilClose => (.UntilClose, 0)
+    }
+}
+
+// Production upstream transport supporting cleartext http:// and audited https:// (HTTP/1.1 + HTTP/2
+// streaming via pure sans-I/O pkg/http framing) behind the shareable TlsTransport seam.
+pub layer UpstreamTransport.Live(tls_cfg: TlsConfig): UpstreamTransport needs { std.sys.Net, std.sys.Dns, TlsTransport } {
+    fn open(req: UpstreamRequest, move auth: UpstreamAuth) -> UpstreamStream fails { TransportError } {
+        defer UpstreamAuth.zeroize(move auth)
+        let parsed = try {
+            http.parse_url(req.url)?
+        } catch {
+            http.BadUrl { .. } => fail .BadUrl
+        }
+
+        if parsed.scheme is .Https {
+            let fd = connect_host(parsed.host, parsed.port, req.connect_timeout_ms)?
+            let session = try {
+                TlsTransport.connect(move fd, parsed.host, tls_cfg)?
+            } catch {
+                err => fail .TlsFailed { err }
+            }
+            if TlsTransport.alpn(session) is .H2 {
+                return open_h2_stream(move session, req, auth, parsed)?
+            }
+            errdefer TlsTransport.close(move session)
+            let wire = build_http1_request(req, auth, parsed)?
+            defer zeroize_bytes_buf(mut wire)
+            try {
+                TlsTransport.write_all(mut session, wire.view_of())?
+            } catch {
+                err => fail .TlsFailed { err }
+            }
+            let (parsed_head, pending) = read_final_reply_head_tls(mut session, req.method is .Head)?
+            let (content_type, headers) = parse_header_lines(parsed_head.headers)
+            let head = UpstreamResponseHead {
+                status: parsed_head.status,
+                content_type,
+                headers,
+            }
+            let (framing, remaining) = framing_from_reply_head(parsed_head)?
+            return UpstreamStream {
+                head,
+                framing,
+                chunks: [],
+                next_idx: 0,
+                tail_err: .None,
+                fd: .None,
+                tls: .Some(move session),
+                h2: .None,
+                h2_stream_id: 0,
+                h2_done: false,
+                pending,
+                pending_off: 0,
+                remaining,
+                total_body: 0,
+                max_body_bytes: MAX_UPSTREAM_BODY_BYTES,
+                chunked: http.ChunkedDecoder.new(),
+            }
+        }
+
+        let wire = build_http1_request(req, auth, parsed)?
+        defer zeroize_bytes_buf(mut wire)
+
+        let fd = connect_host(parsed.host, parsed.port, req.connect_timeout_ms)?
+        errdefer std.sys.Net.close_quiet(move fd)
+        send_all_plain_fd(fd, wire.view_of())?
+
+        let (parsed_head, pending) = read_final_reply_head(fd, req.method is .Head)?
+        let (content_type, headers) = parse_header_lines(parsed_head.headers)
+        let head = UpstreamResponseHead {
+            status: parsed_head.status,
+            content_type,
+            headers,
+        }
+        let (framing, remaining) = framing_from_reply_head(parsed_head)?
+
+        UpstreamStream {
+            head,
+            framing,
+            chunks: [],
+            next_idx: 0,
+            tail_err: .None,
+            fd: .Some(move fd),
+            tls: .None,
+            h2: .None,
+            h2_stream_id: 0,
+            h2_done: false,
+            pending,
+            pending_off: 0,
+            remaining,
+            total_body: 0,
+            max_body_bytes: MAX_UPSTREAM_BODY_BYTES,
+            chunked: http.ChunkedDecoder.new(),
+        }
+    }
+
+    fn read_chunk(mut stream: UpstreamStream) -> Option<Vec<u8>> fails { TransportError } {
+        match stream.framing {
+            .Inline => return UpstreamStream.next_inline(mut stream)?
+            .Empty => return .None
+            .H2 => return read_h2_step(mut stream)?
+            .Sized => {
+                if stream.remaining == 0 {
+                    return .None
+                }
+                if stream.pending_off < stream.pending.len() {
+                    let avail = stream.pending.len() - stream.pending_off
+                    let take = if avail < stream.remaining { avail } else { stream.remaining }
+                    let out = std.bytes.Bytes.with_capacity(take)
+                    out.push_bytes(stream.pending.view_of()[stream.pending_off..(stream.pending_off + take)])
+                    stream.pending_off += take
+                    stream.remaining -= take
+                    if stream.pending_off >= stream.pending.len() {
+                        stream.pending.clear()
+                        stream.pending_off = 0
+                    }
+                    return .Some(std.bytes.Bytes.into_vec(move out))
+                }
+                let want = if stream.remaining < UPSTREAM_RECV_CHUNK_BYTES { stream.remaining } else { UPSTREAM_RECV_CHUNK_BYTES }
+                let buf = std.bytes.Bytes.with_capacity(want)
+                let n = stream_recv_upto(mut stream, mut buf, want)?
+                if n == 0 {
+                    fail .ReadFailed
+                }
+                stream.remaining -= n
+                .Some(std.bytes.Bytes.into_vec(move buf))
+            }
+            .Chunked => {
+                if stream.chunked.is_done() {
+                    return .None
+                }
+                loop {
+                    if stream.pending_off < stream.pending.len() {
+                        let decoded = std.bytes.Bytes.new()
+                        let cap = MAX_UPSTREAM_BODY_BYTES - stream.total_body
+                        let used = try {
+                            stream.chunked.feed_bounded(
+                                stream.pending.view_of()[stream.pending_off..stream.pending.len()],
+                                mut decoded,
+                                cap,
+                            )?
+                        } catch {
+                            http.BadReply { .. } => fail .InvalidResponse
+                            http.BodyTooLarge { .. } => fail .BodyTooLarge
+                        }
+                        stream.pending_off += used
+                        if stream.pending_off >= stream.pending.len() {
+                            stream.pending.clear()
+                            stream.pending_off = 0
+                        }
+                        if decoded.len() > 0 {
+                            stream.total_body += decoded.len()
+                            return .Some(std.bytes.Bytes.into_vec(move decoded))
+                        }
+                        if stream.chunked.is_done() {
+                            return .None
+                        }
+                    }
+                    let n = stream_recv_into_pending(mut stream, UPSTREAM_RECV_CHUNK_BYTES)?
+                    if n == 0 {
+                        try {
+                            stream.chunked.finish()?
+                        } catch {
+                            http.BadReply { .. } => fail .InvalidResponse
+                        }
+                        return .None
+                    }
+                }
+            }
+            .UntilClose => read_until_close_step_live(mut stream)?
+        }
+    }
+
+    fn close(move stream: UpstreamStream) {
+        close_stream_handles(move stream)
     }
 }

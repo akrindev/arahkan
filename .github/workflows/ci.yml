@@ -158,10 +158,10 @@ jobs:
           LC_ALL=C grep -aizvE -e '^(pkg/platform-shell-windows/|pkg/platform-android/|apps/android/|apps/web/|scripts/ci/check-(adr-guardrails\.sh|voice\.py)$|scripts/ci/test-guardrails\.sh$|\.githooks/)' -- "$CODE_FILE" > "$MACOS_FILE" 2>/dev/null || true
           LC_ALL=C grep -aizvE -e '^(pkg/platform-shell-macos/|pkg/platform-android/|apps/android/|apps/web/|scripts/ci/check-(adr-guardrails\.sh|voice\.py)$|scripts/ci/test-guardrails\.sh$|\.githooks/)' -- "$CODE_FILE" > "$WIN_FILE" 2>/dev/null || true
 
-          if match_scope "$MACOS_FILE" -e '^(workspace\.blood$|package\.lock$|pkg/|apps/|\.github/(actions/setup-blood/|workflows/ci\.yml$)|scripts/ci/smoke-daemon\.sh$)'; then
+          if match_scope "$MACOS_FILE" -e '^(workspace\.blood$|package\.lock$|pkg/|apps/|native/|scripts/build-tls-ffi\.(sh|ps1)$|\.github/(actions/setup-blood/|workflows/ci\.yml$)|scripts/ci/smoke-daemon\.sh$)'; then
             OUT_MACOS=true
           fi
-          if match_scope "$WIN_FILE" -e '^(\.gitattributes$|workspace\.blood$|package\.lock$|pkg/|apps/|\.github/(actions/setup-blood/|workflows/ci\.yml$))'; then
+          if match_scope "$WIN_FILE" -e '^(\.gitattributes$|workspace\.blood$|package\.lock$|pkg/|apps/|native/|scripts/build-tls-ffi\.(sh|ps1)$|\.github/(actions/setup-blood/|workflows/ci\.yml$))'; then
             OUT_WINDOWS=true
           fi
 
@@ -239,6 +239,24 @@ jobs:
           version: "0.0.23"
           save_caches: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
+      - name: Restore cached arahkan-tls-ffi static archive
+        id: tls-ffi-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: pkg/tls-ffi/vendor/lib/libarahkan_tls_ffi.a
+          key: tls-ffi-linux-${{ runner.arch }}-${{ hashFiles('native/arahkan-tls-ffi/Cargo.toml', 'native/arahkan-tls-ffi/Cargo.lock', 'native/arahkan-tls-ffi/src/**', 'native/arahkan-tls-ffi/include/**', 'scripts/build-tls-ffi.sh') }}
+
+      - name: Build arahkan-tls-ffi static archive
+        if: steps.tls-ffi-cache.outputs.cache-hit != 'true'
+        run: bash scripts/build-tls-ffi.sh
+
+      - name: Save arahkan-tls-ffi static archive cache (main push only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.tls-ffi-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: pkg/tls-ffi/vendor/lib/libarahkan_tls_ffi.a
+          key: ${{ steps.tls-ffi-cache.outputs.cache-primary-key }}
+
       - name: Check and lint workspace
         run: |
           set -euo pipefail
@@ -288,9 +306,50 @@ jobs:
           version: "0.0.23"
           save_caches: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
+      - name: Restore cached arahkan-tls-ffi static archive
+        id: tls-ffi-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: pkg/tls-ffi/vendor/lib/libarahkan_tls_ffi.a
+          key: tls-ffi-macos-${{ runner.arch }}-${{ hashFiles('native/arahkan-tls-ffi/Cargo.toml', 'native/arahkan-tls-ffi/Cargo.lock', 'native/arahkan-tls-ffi/src/**', 'native/arahkan-tls-ffi/include/**', 'scripts/build-tls-ffi.sh') }}
+
+      - name: Build arahkan-tls-ffi static archive
+        if: steps.tls-ffi-cache.outputs.cache-hit != 'true'
+        run: bash scripts/build-tls-ffi.sh
+
+      - name: Save arahkan-tls-ffi static archive cache (main push only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.tls-ffi-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: pkg/tls-ffi/vendor/lib/libarahkan_tls_ffi.a
+          key: ${{ steps.tls-ffi-cache.outputs.cache-primary-key }}
+
       - name: Check, lint, and run VM and native tests
         run: |
           set -euo pipefail
+          kc_path="${RUNNER_TEMP}/arahkan-ci-test.keychain-db"
+          kc_pass="$(uuidgen)"
+          prev_default="$(security default-keychain -d user | tr -d ' \"')"
+          prev_list=()
+          while IFS= read -r line; do
+            clean="$(printf '%s' "$line" | tr -d ' \"')"
+            [ -n "$clean" ] && prev_list+=("$clean")
+          done < <(security list-keychains -d user)
+          cleanup_kc() {
+            if [ "${#prev_list[@]}" -gt 0 ]; then
+              security list-keychains -d user -s "${prev_list[@]}" >/dev/null 2>&1 || true
+            fi
+            if [ -n "$prev_default" ]; then
+              security default-keychain -d user -s "$prev_default" >/dev/null 2>&1 || true
+            fi
+            security delete-keychain "$kc_path" >/dev/null 2>&1 || true
+          }
+          trap cleanup_kc EXIT
+          security create-keychain -p "$kc_pass" "$kc_path"
+          security set-keychain-settings -lut 21600 "$kc_path"
+          security unlock-keychain -p "$kc_pass" "$kc_path"
+          security list-keychains -d user -s "$kc_path" "${prev_list[@]}"
+          security default-keychain -d user -s "$kc_path"
           blood check
           blood lint
           blood test --engine vm --skip-tag native
@@ -407,6 +466,24 @@ jobs:
         with:
           version: "0.0.23"
           save_caches: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
+      - name: Restore cached arahkan-tls-ffi static archive
+        id: tls-ffi-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: pkg/tls-ffi/vendor/lib/arahkan_tls_ffi.lib
+          key: tls-ffi-windows-${{ runner.arch }}-${{ hashFiles('native/arahkan-tls-ffi/Cargo.toml', 'native/arahkan-tls-ffi/Cargo.lock', 'native/arahkan-tls-ffi/src/**', 'native/arahkan-tls-ffi/include/**', 'scripts/build-tls-ffi.ps1') }}
+
+      - name: Build arahkan-tls-ffi static archive
+        if: steps.tls-ffi-cache.outputs.cache-hit != 'true'
+        run: pwsh -File scripts/build-tls-ffi.ps1
+
+      - name: Save arahkan-tls-ffi static archive cache (main push only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.tls-ffi-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: pkg/tls-ffi/vendor/lib/arahkan_tls_ffi.lib
+          key: ${{ steps.tls-ffi-cache.outputs.cache-primary-key }}
 
       - name: Check, lint, and run VM and native tests
         run: |

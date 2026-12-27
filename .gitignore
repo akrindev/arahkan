@@ -27,6 +27,8 @@ out/
 
 # Local scratchpads and IDE metadata
 .scratch/
+native/arahkan-tls-ffi/target/
+pkg/tls-ffi/vendor/lib/
 __pycache__/
 *.py[cod]
 .DS_Store

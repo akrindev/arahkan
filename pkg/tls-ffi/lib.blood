@@ -1,0 +1,395 @@
+namespace arahkan.tls_ffi
+
+@derive(Copy)
+@repr(C)
+pub struct SizeOut {
+    pub value: u64
+}
+
+@derive(Copy)
+@repr(transparent)
+pub struct TlsClientConfigHandle {
+    priv raw: u64
+}
+
+@derive(Copy)
+@repr(transparent)
+pub struct TlsServerConfigHandle {
+    priv raw: u64
+}
+
+@derive(Copy)
+@repr(transparent)
+pub struct TlsConnHandle {
+    priv raw: u64
+}
+
+pub fn TlsClientConfigHandle.is_null(h: TlsClientConfigHandle) -> bool {
+    h.raw == 0
+}
+
+pub fn TlsServerConfigHandle.is_null(h: TlsServerConfigHandle) -> bool {
+    h.raw == 0
+}
+
+pub fn TlsConnHandle.is_null(h: TlsConnHandle) -> bool {
+    h.raw == 0
+}
+
+pub fn TlsConnHandle.raw(h: TlsConnHandle) -> u64 {
+    h.raw
+}
+
+pub fn TlsConnHandle.from_raw(raw: u64) -> TlsConnHandle {
+    TlsConnHandle { raw }
+}
+
+pub const TLS_OK: i32 = 0
+pub const TLS_WOULD_BLOCK: i32 = 1
+pub const TLS_CLEAN_EOF: i32 = 2
+pub const TLS_ERR_INVALID_ARG: i32 = -1
+pub const TLS_ERR_IO: i32 = -2
+pub const TLS_ERR_CERT_VERIFY: i32 = -3
+pub const TLS_ERR_HANDSHAKE: i32 = -4
+pub const TLS_ERR_CLOSED: i32 = -5
+pub const TLS_ERR_BUFFER_TOO_SMALL: i32 = -6
+pub const TLS_ERR_CRYPTO: i32 = -7
+pub const TLS_ERR_PANIC: i32 = -8
+
+priv const TLS_IO_CHUNK_BYTES: u64 = 16 * 1024
+priv const TLS_MAX_HANDSHAKE_STEPS: u64 = 1024
+
+pub shareable extern service TlsFfi {
+    fn last_error(mut out: [u8], mut out_len: SizeOut) -> i32 = "arahkan_tls_last_error"
+
+    fn client_config_new(ca_bundle_path: [u8], alpn_h2: u8) -> Option<TlsClientConfigHandle> = "arahkan_tls_client_config_new"
+    fn client_config_free(config: TlsClientConfigHandle) = "arahkan_tls_client_config_free"
+
+    fn server_config_new(cert_pem: [u8], key_pem: [u8], alpn_h2: u8) -> Option<TlsServerConfigHandle> = "arahkan_tls_server_config_new"
+    fn server_config_free(config: TlsServerConfigHandle) = "arahkan_tls_server_config_free"
+
+    fn conn_new_client(config: TlsClientConfigHandle, server_name: [u8]) -> Option<TlsConnHandle> = "arahkan_tls_conn_new_client"
+    fn conn_new_server(config: TlsServerConfigHandle) -> Option<TlsConnHandle> = "arahkan_tls_conn_new_server"
+    fn conn_free(conn: TlsConnHandle) = "arahkan_tls_conn_free"
+
+    fn conn_read_tls(conn: TlsConnHandle, input: [u8], mut out_consumed: SizeOut) -> i32 = "arahkan_tls_conn_read_tls"
+    fn conn_write_tls(conn: TlsConnHandle, mut output: [u8], mut out_written: SizeOut) -> i32 = "arahkan_tls_conn_write_tls"
+    fn conn_wants_write(conn: TlsConnHandle) -> i32 = "arahkan_tls_conn_wants_write"
+    fn conn_is_handshaking(conn: TlsConnHandle) -> i32 = "arahkan_tls_conn_is_handshaking"
+    fn conn_read_plain(conn: TlsConnHandle, mut output: [u8], mut out_read: SizeOut) -> i32 = "arahkan_tls_conn_read_plain"
+    fn conn_write_plain(conn: TlsConnHandle, input: [u8], mut out_written: SizeOut) -> i32 = "arahkan_tls_conn_write_plain"
+    fn conn_send_close_notify(conn: TlsConnHandle) -> i32 = "arahkan_tls_conn_send_close_notify"
+    fn conn_alpn(conn: TlsConnHandle, mut output: [u8], mut out_len: SizeOut) -> i32 = "arahkan_tls_conn_alpn"
+
+    fn aead_seal(
+        key: [u8],
+        nonce: [u8],
+        aad: [u8],
+        plaintext: [u8],
+        mut out: [u8],
+        mut out_len: SizeOut,
+    ) -> i32 = "arahkan_aead_seal"
+    fn aead_open(
+        key: [u8],
+        nonce: [u8],
+        aad: [u8],
+        ciphertext: [u8],
+        mut out: [u8],
+        mut out_len: SizeOut,
+    ) -> i32 = "arahkan_aead_open"
+    fn hkdf_sha256(
+        ikm: [u8],
+        salt: [u8],
+        info: [u8],
+        mut out: [u8],
+    ) -> i32 = "arahkan_hkdf_sha256"
+    fn random_bytes(mut out: [u8]) -> i32 = "arahkan_random_bytes"
+}
+
+// Reads the thread-local non-secret last error message from rustls-ffi.
+pub fn last_error_message() -> str needs { TlsFfi } {
+    let buf: Vec<u8> = Vec.filled(512, 0u8)
+    let out_len = SizeOut { value: 0 }
+    let slice = buf.items.slice_mut(0, buf.len())
+    let rc = TlsFfi.last_error(mut slice, mut out_len)
+    if rc != TLS_OK || out_len.value == 0 {
+        return ""
+    }
+    let n = if out_len.value < buf.len() { out_len.value } else { buf.len() }
+    std.text.from_utf8_slice(buf.view_of()[0..n]) ?? ""
+}
+
+// Resolves startup TLS configuration once from config.custom_ca_bundle, falling back to SSL_CERT_FILE.
+pub fn resolve_tls_config(config: arahkan.domain.GatewayConfig) -> arahkan.gateway.TlsConfig needs { std.sys.Env } {
+    let ca_bundle: Option<str> = match config.custom_ca_bundle {
+        .Some(path) => {
+            if !path.trim_view().is_empty() {
+                .Some(path.clone())
+            } else {
+                .None
+            }
+        }
+        .None => match std.sys.Env.var("SSL_CERT_FILE") {
+            .Some(env_path) => {
+                if !env_path.trim_view().is_empty() {
+                    .Some(env_path.trim())
+                } else {
+                    .None
+                }
+            }
+            .None => .None
+        }
+    }
+    arahkan.gateway.TlsConfig { custom_ca_bundle: ca_bundle, allow_h2: true }
+}
+
+priv fn effective_tls_config(
+    default_cfg: arahkan.gateway.TlsConfig,
+    call_cfg: arahkan.gateway.TlsConfig,
+) -> arahkan.gateway.TlsConfig {
+    let ca_bundle: Option<str> = match call_cfg.custom_ca_bundle {
+        .Some(p) => .Some(p.clone())
+        .None => match default_cfg.custom_ca_bundle {
+            .Some(p) => .Some(p.clone())
+            .None => .None
+        }
+    }
+    arahkan.gateway.TlsConfig {
+        custom_ca_bundle: ca_bundle,
+        allow_h2: call_cfg.allow_h2 && default_cfg.allow_h2,
+    }
+}
+
+priv fn map_tls_rc(rc: i32) -> arahkan.gateway.TlsError {
+    if rc == TLS_ERR_CERT_VERIFY {
+        .CertVerifyFailed
+    } else if rc == TLS_ERR_CLOSED {
+        .Closed
+    } else if rc == TLS_ERR_HANDSHAKE {
+        .HandshakeFailed
+    } else if rc == TLS_ERR_INVALID_ARG {
+        .BadServerName
+    } else {
+        .ReadFailed
+    }
+}
+
+priv fn flush_conn_tls(
+    conn: TlsConnHandle,
+    session: arahkan.gateway.TlsSession,
+) needs { std.sys.Net, TlsFfi } fails { arahkan.gateway.TlsError } {
+    let buf: Vec<u8> = Vec.filled(TLS_IO_CHUNK_BYTES, 0u8)
+    while TlsFfi.conn_wants_write(conn) != 0 {
+        let written = SizeOut { value: 0 }
+        let out_slice = buf.items.slice_mut(0, buf.len())
+        let rc = TlsFfi.conn_write_tls(conn, mut out_slice, mut written)
+        if rc != TLS_OK {
+            fail .WriteFailed
+        }
+        if written.value == 0 {
+            break
+        }
+        try {
+            arahkan.gateway.TlsSession.send(session, buf.view_of()[0..written.value])?
+        } catch {
+            std.sys.IoError { .. } => fail .WriteFailed
+        }
+    }
+}
+
+priv fn feed_all_tls(
+    conn: TlsConnHandle,
+    data: [u8],
+) needs { TlsFfi } fails { arahkan.gateway.TlsError } {
+    let off: u64 = 0
+    while off < data.len() {
+        let consumed = SizeOut { value: 0 }
+        let rc = TlsFfi.conn_read_tls(conn, data[off..data.len()], mut consumed)
+        if rc != TLS_OK {
+            fail map_tls_rc(rc)
+        }
+        if consumed.value == 0 {
+            fail .HandshakeFailed
+        }
+        off += consumed.value
+    }
+}
+
+priv fn read_negotiated_alpn(conn: TlsConnHandle) -> arahkan.gateway.TlsAlpn needs { TlsFfi } {
+    let buf: Vec<u8> = Vec.filled(32, 0u8)
+    let out_len = SizeOut { value: 0 }
+    let out_slice = buf.items.slice_mut(0, buf.len())
+    let rc = TlsFfi.conn_alpn(conn, mut out_slice, mut out_len)
+    if rc != TLS_OK || out_len.value == 0 {
+        return .None
+    }
+    let slice = buf.view_of()[0..out_len.value]
+    if slice == b"h2" {
+        .H2
+    } else if slice == b"http/1.1" {
+        .Http1_1
+    } else {
+        .None
+    }
+}
+
+priv fn free_conn_and_close_fd(move session: arahkan.gateway.TlsSession) needs { std.sys.Net, TlsFfi } {
+    let raw = arahkan.gateway.TlsSession.take_fd_and_close(move session)
+    if raw != 0 {
+        TlsFfi.conn_free(TlsConnHandle.from_raw(raw))
+    }
+}
+
+pub fn drive_handshake_blocking(
+    conn: TlsConnHandle,
+    session: arahkan.gateway.TlsSession,
+) -> arahkan.gateway.TlsAlpn needs { std.sys.Net, TlsFfi } fails { arahkan.gateway.TlsError } {
+    let rx = std.bytes.Bytes.with_capacity(TLS_IO_CHUNK_BYTES)
+    let steps: u64 = 0
+    while TlsFfi.conn_is_handshaking(conn) != 0 {
+        steps += 1
+        if steps > TLS_MAX_HANDSHAKE_STEPS {
+            fail .HandshakeFailed
+        }
+        flush_conn_tls(conn, session)?
+        if TlsFfi.conn_is_handshaking(conn) == 0 {
+            break
+        }
+        rx.clear()
+        let n = try {
+            arahkan.gateway.TlsSession.recv_upto(session, mut rx, TLS_IO_CHUNK_BYTES)?
+        } catch {
+            std.sys.IoError { .. } => fail .HandshakeFailed
+        }
+        if n == 0 {
+            fail .HandshakeFailed
+        }
+        feed_all_tls(conn, rx.view_of())?
+    }
+    flush_conn_tls(conn, session)?
+    read_negotiated_alpn(conn)
+}
+
+pub layer TlsTransport.Rustls(default_cfg: arahkan.gateway.TlsConfig): arahkan.gateway.TlsTransport needs { std.sys.Net, TlsFfi } {
+    fn connect(
+        move fd: std.os.Fd,
+        server_name: str,
+        config: arahkan.gateway.TlsConfig,
+    ) -> arahkan.gateway.TlsSession fails { arahkan.gateway.TlsError } {
+        let host = server_name.trim_view()
+        if host.is_empty() {
+            std.sys.Net.close_quiet(move fd)
+            fail .BadServerName
+        }
+        let eff = effective_tls_config(default_cfg, config)
+        let ca_str: str = match eff.custom_ca_bundle {
+            .Some(p) => p
+            .None => ""
+        }
+        let alpn_h2: u8 = if eff.allow_h2 { 1u8 } else { 0u8 }
+        let .Some(client_cfg) = TlsFfi.client_config_new(ca_str, alpn_h2) else {
+            std.sys.Net.close_quiet(move fd)
+            fail .InvalidCaBundle
+        }
+        defer TlsFfi.client_config_free(client_cfg)
+
+        let .Some(conn) = TlsFfi.conn_new_client(client_cfg, host) else {
+            std.sys.Net.close_quiet(move fd)
+            fail .BadServerName
+        }
+
+        let session = arahkan.gateway.TlsSession.from_opaque(conn.raw(), move fd, .None)
+        errdefer free_conn_and_close_fd(move session)
+
+        let negotiated = drive_handshake_blocking(conn, session)?
+        session.set_alpn(negotiated)
+        session
+    }
+
+    fn read(
+        mut session: arahkan.gateway.TlsSession,
+        mut out: std.bytes.Bytes,
+        max_bytes: u64,
+    ) -> u64 fails { arahkan.gateway.TlsError } {
+        if session.is_closed() {
+            return 0
+        }
+        if max_bytes == 0 {
+            return 0
+        }
+        let conn = TlsConnHandle.from_raw(session.handle())
+        let want = if max_bytes < TLS_IO_CHUNK_BYTES { max_bytes } else { TLS_IO_CHUNK_BYTES }
+        let plain: Vec<u8> = Vec.filled(want, 0u8)
+        let rx = std.bytes.Bytes.with_capacity(TLS_IO_CHUNK_BYTES)
+
+        loop {
+            let out_read = SizeOut { value: 0 }
+            let pslice = plain.items.slice_mut(0, want)
+            let rc = TlsFfi.conn_read_plain(conn, mut pslice, mut out_read)
+            if rc == TLS_OK {
+                if out_read.value > 0 {
+                    out.push_bytes(plain.view_of()[0..out_read.value])
+                }
+                return out_read.value
+            }
+            if rc == TLS_CLEAN_EOF {
+                session.set_closed(true)
+                return 0
+            }
+            if rc != TLS_WOULD_BLOCK {
+                fail map_tls_rc(rc)
+            }
+            // Flush any pending TLS records (e.g. KeyUpdate/alerts) before blocking on recv.
+            flush_conn_tls(conn, session)?
+            rx.clear()
+            let n = try {
+                arahkan.gateway.TlsSession.recv_upto(session, mut rx, TLS_IO_CHUNK_BYTES)?
+            } catch {
+                std.sys.IoError { .. } => fail .ReadFailed
+            }
+            if n == 0 {
+                // Unexpected TCP EOF without TLS close_notify.
+                fail .ReadFailed
+            }
+            feed_all_tls(conn, rx.view_of())?
+        }
+    }
+
+    fn write_all(mut session: arahkan.gateway.TlsSession, data: [u8]) fails { arahkan.gateway.TlsError } {
+        if session.is_closed() {
+            fail .Closed
+        }
+        let conn = TlsConnHandle.from_raw(session.handle())
+        let off: u64 = 0
+        while off < data.len() {
+            let written = SizeOut { value: 0 }
+            let rc = TlsFfi.conn_write_plain(conn, data[off..data.len()], mut written)
+            if rc != TLS_OK {
+                fail .WriteFailed
+            }
+            if written.value == 0 {
+                fail .WriteFailed
+            }
+            off += written.value
+            flush_conn_tls(conn, session)?
+        }
+    }
+
+    fn alpn(session: arahkan.gateway.TlsSession) -> arahkan.gateway.TlsAlpn {
+        session.alpn()
+    }
+
+    fn close(move session: arahkan.gateway.TlsSession) {
+        let raw = session.handle()
+        if raw != 0 && !session.is_closed() {
+            let conn = TlsConnHandle.from_raw(raw)
+            let _ = TlsFfi.conn_send_close_notify(conn)
+            let flush_ok = (try flush_conn_tls(conn, session)).is_ok()
+            if !flush_ok {
+                session.set_closed(true)
+            }
+        }
+        session.set_closed(true)
+        free_conn_and_close_fd(move session)
+    }
+}
