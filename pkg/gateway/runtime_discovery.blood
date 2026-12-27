@@ -50,10 +50,17 @@ pub enum RuntimeFileError {
     IoFailed
 }
 
+/// Owner-only runtime discovery file operations. Every operation
+/// fails explicitly on a platform or adapter that cannot honor it:
+/// load_posix and remove_posix are POSIX-only and refuse on Windows
+/// (the Windows path in load/remove_runtime_discovery handles that
+/// platform), write_owner_only dispatches per platform, and the Noop
+/// default refuses everything so a missing adapter can never look
+/// like a successful write, load, or removal.
 pub shareable service RuntimeFileAcl default RuntimeFileAcl.Noop {
     fn write_owner_only(path: str, content: [u8]) fails { RuntimeFileError }
     fn load_posix(path: str) -> arahkan.domain.RuntimeDiscoveryV1 fails { RuntimeFileError }
-    fn remove_posix(path: str, owner_token: str)
+    fn remove_posix(path: str, owner_token: str) fails { RuntimeFileError }
 }
 
 pub layer RuntimeFileAcl.Noop: RuntimeFileAcl {
@@ -61,7 +68,9 @@ pub layer RuntimeFileAcl.Noop: RuntimeFileAcl {
     fn load_posix(_path: str) -> arahkan.domain.RuntimeDiscoveryV1 fails { RuntimeFileError } {
         fail .InsecurePermissions
     }
-    fn remove_posix(_path: str, _owner_token: str) {}
+    fn remove_posix(_path: str, _owner_token: str) fails { RuntimeFileError } {
+        fail .InsecurePermissions
+    }
 }
 
 pub fn default_runtime_path() -> Option<str> needs { std.sys.Env } {
@@ -197,7 +206,9 @@ pub fn decode_runtime_discovery(bytes: [u8]) -> arahkan.domain.RuntimeDiscoveryV
 
 pub fn remove_runtime_discovery(path: str, owner_token: str) needs { std.sys.Fs, RuntimeFileAcl } {
     if !(std.os.target() is .Windows) {
-        RuntimeFileAcl.remove_posix(path, owner_token)
+        // Best-effort shutdown cleanup: the explicit error is
+        // deliberately dropped here and nowhere else.
+        RuntimeFileAcl.remove_posix(path, owner_token) ?? ()
         return
     }
     let .Ok(lock) = try std.sys.Fs.lock_path(path) else { return }

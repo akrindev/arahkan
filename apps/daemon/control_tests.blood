@@ -1,14 +1,48 @@
 namespace arahkan.daemon
 
-test "browser launcher argv carries the loopback URL without the pairing fragment" {
-    let url = "http://127.0.0.1:8787/#pair=test-code"
-    for os in [std.os.Os.Linux, std.os.Os.MacOs, std.os.Os.Windows] {
-        let cmd = pairing_browser_command(os, url)
-        if os is .Windows {
-            assert cmd.args == ["url.dll,FileProtocolHandler", "http://127.0.0.1:8787/"]
-        } else {
-            assert cmd.args == ["http://127.0.0.1:8787/"]
+priv layer TestRuntimeAcl: arahkan.gateway.RuntimeFileAcl {
+    fn write_owner_only(_path: str, _content: [u8]) fails { arahkan.gateway.RuntimeFileError } {
+        fail .InsecurePermissions
+    }
+    fn load_posix(_path: str) -> arahkan.domain.RuntimeDiscoveryV1 fails { arahkan.gateway.RuntimeFileError } {
+        arahkan.domain.RuntimeDiscoveryV1 {
+            host: "127.0.0.1",
+            port: 8787,
+            control_url: "http://127.0.0.1:8787",
+            admin_token: "admin-token",
         }
-        assert cmd.raw_win_args.is_none()
+    }
+    fn remove_posix(_path: str, _owner_token: str) fails { arahkan.gateway.RuntimeFileError } {
+        fail .InsecurePermissions
+    }
+}
+
+@tag("native")
+test "ui command refuses explicitly until the Dashboard exists and pair still issues a code" {
+    // The refusal names the missing Dashboard and the working pairing
+    // routes, and carries no URL or pairing fragment to open or print.
+    let refusal = ui_unavailable_message()
+    assert refusal.contains("Dashboard")
+    assert refusal.contains("#32")
+    assert refusal.contains("pair")
+    assert !refusal.contains("http")
+    assert !refusal.contains("#pair=")
+    provide { std.sys.Host, arahkan.gateway.UpstreamTransport.Memory(), TestRuntimeAcl } {
+        let cfg = arahkan.domain.GatewayConfig.default()
+        // No discovery read and no pairing request happen for ui: the
+        // transport stays untouched, so no browser can have been opened
+        // with a pairing URL.
+        assert run_pair_command(["ui"], cfg) == 1u8
+        assert run_pair_command(["ui", "--no-open"], cfg) == 1u8
+        assert arahkan.gateway.UpstreamTransportCtrl.recorded_requests().is_empty()
+        // Pairing through the CLI keeps working and needs no ui_url.
+        arahkan.gateway.UpstreamTransportCtrl.push_response(
+            arahkan.gateway.UpstreamResponseHead { status: 200, content_type: "application/json", headers: [] },
+            [std.bytes.of_str(r#"{"code":"pair-code-1","expires_at_ms":123,"ttl_sec":300}"#)],
+        )
+        assert run_pair_command(["pair", "--runtime-path", "runtime.json"], cfg) == 0u8
+        let recorded = arahkan.gateway.UpstreamTransportCtrl.recorded_requests()
+        assert recorded.len() == 1
+        assert recorded[0].url == "http://127.0.0.1:8787/api/v1/auth/pair"
     }
 }
