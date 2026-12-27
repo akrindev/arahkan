@@ -9,4 +9,4 @@ name = "chat"
 
 [[routes.targets]]
 account = "openai-main"
-model = "gpt-4.1-mini"
+model = "gpt-6-luna"
