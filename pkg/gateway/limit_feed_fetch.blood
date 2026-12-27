@@ -147,7 +147,7 @@ priv fn refresh_remote_limit_feed(
     let _ = metadata_endpoint(url)?
     let headers: Vec<arahkan.domain.HeaderPair> = [arahkan.domain.HeaderPair { name: "Accept", value: "application/json" }]
     if cached is .Some(previous) && !previous.etag.is_empty() {
-        headers.push(arahkan.domain.HeaderPair { name: "If-None-Match", value: previous.etag })
+        headers.push(arahkan.domain.HeaderPair { name: "If-None-Match", value: previous.etag.clone() })
     }
     let req = UpstreamRequest { method: .Get, url: url.clone(), headers, body: [] }
     let (response_headers, payload) = get_metadata(req, .None, arahkan.quota.LIMIT_FEED_MAX_BYTES)?

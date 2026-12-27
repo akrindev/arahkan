@@ -137,9 +137,9 @@ priv fn make_platform_state(
 priv fn release_platform_state(move state: std.sync.Shared<std.sync.Mutex<PlatformSecretState>>) {
     std.sync.Shared.release_mutex_with<PlatformSecretState>(move state, { move st =>
         let PlatformSecretState { env_map, backend, .. } = move st
-        for pair in env_map.into_entries() {
-            let (_k, v) = move pair
-            arahkan.domain.zeroize_bytes(mut v)
+        let values: [Vec<u8>] = env_map.values_view_mut()
+        for value in mut values {
+            arahkan.domain.zeroize_bytes(mut value)
         }
         if backend is .AeadVault { key, .. } {
             arahkan.domain.zeroize_bytes(mut key)

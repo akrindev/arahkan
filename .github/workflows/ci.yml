@@ -27,7 +27,7 @@ jobs:
       macos: ${{ steps.scope.outputs.macos }}
       windows: ${{ steps.scope.outputs.windows }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event_name == 'pull_request'
         with:
           fetch-depth: 2
@@ -181,7 +181,7 @@ jobs:
       contents: read
       pull-requests: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -209,7 +209,7 @@ jobs:
     runs-on: ubuntu-slim
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -228,20 +228,19 @@ jobs:
     env:
       BLOOD_TEST_TIMEOUT_MS: "120000"
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Setup Blood v0.0.23
+      - name: Setup pinned Blood
         id: blood
         uses: ./.github/actions/setup-blood
         with:
-          version: "0.0.23"
           save_caches: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
       - name: Restore cached arahkan-tls-ffi static archive
         id: tls-ffi-cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: pkg/tls-ffi/vendor/lib/libarahkan_tls_ffi.a
           key: tls-ffi-linux-${{ runner.arch }}-${{ hashFiles('native/arahkan-tls-ffi/Cargo.toml', 'native/arahkan-tls-ffi/Cargo.lock', 'native/arahkan-tls-ffi/src/**', 'native/arahkan-tls-ffi/include/**', 'scripts/build-tls-ffi.sh') }}
@@ -252,7 +251,7 @@ jobs:
 
       - name: Save arahkan-tls-ffi static archive cache (main push only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.tls-ffi-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: pkg/tls-ffi/vendor/lib/libarahkan_tls_ffi.a
           key: ${{ steps.tls-ffi-cache.outputs.cache-primary-key }}
@@ -278,7 +277,7 @@ jobs:
 
       - name: Save compiled objects and BLOOD_DB cache (main push only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ steps.blood.outputs.objs_path }}
@@ -295,20 +294,19 @@ jobs:
       BLOOD_JOBS: "2"
       BLOOD_TEST_TIMEOUT_MS: "180000"
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Setup Blood v0.0.23
+      - name: Setup pinned Blood
         id: blood
         uses: ./.github/actions/setup-blood
         with:
-          version: "0.0.23"
           save_caches: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
       - name: Restore cached arahkan-tls-ffi static archive
         id: tls-ffi-cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: pkg/tls-ffi/vendor/lib/libarahkan_tls_ffi.a
           key: tls-ffi-macos-${{ runner.arch }}-${{ hashFiles('native/arahkan-tls-ffi/Cargo.toml', 'native/arahkan-tls-ffi/Cargo.lock', 'native/arahkan-tls-ffi/src/**', 'native/arahkan-tls-ffi/include/**', 'scripts/build-tls-ffi.sh') }}
@@ -319,7 +317,7 @@ jobs:
 
       - name: Save arahkan-tls-ffi static archive cache (main push only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.tls-ffi-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: pkg/tls-ffi/vendor/lib/libarahkan_tls_ffi.a
           key: ${{ steps.tls-ffi-cache.outputs.cache-primary-key }}
@@ -365,7 +363,7 @@ jobs:
 
       - name: Save compiled objects and BLOOD_DB cache (main push only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ steps.blood.outputs.objs_path }}
@@ -391,7 +389,7 @@ jobs:
           git config --global core.eol lf
           git config --global core.symlinks false
 
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -461,16 +459,15 @@ jobs:
           "BLOOD_CC=$clangExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - name: Setup Blood v0.0.23
+      - name: Setup pinned Blood
         id: blood
         uses: ./.github/actions/setup-blood
         with:
-          version: "0.0.23"
           save_caches: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
       - name: Restore cached arahkan-tls-ffi static archive
         id: tls-ffi-cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: pkg/tls-ffi/vendor/lib/arahkan_tls_ffi.lib
           key: tls-ffi-windows-${{ runner.arch }}-${{ hashFiles('native/arahkan-tls-ffi/Cargo.toml', 'native/arahkan-tls-ffi/Cargo.lock', 'native/arahkan-tls-ffi/src/**', 'native/arahkan-tls-ffi/include/**', 'scripts/build-tls-ffi.ps1') }}
@@ -481,7 +478,7 @@ jobs:
 
       - name: Save arahkan-tls-ffi static archive cache (main push only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.tls-ffi-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: pkg/tls-ffi/vendor/lib/arahkan_tls_ffi.lib
           key: ${{ steps.tls-ffi-cache.outputs.cache-primary-key }}
@@ -554,7 +551,7 @@ jobs:
 
       - name: Save compiled objects and BLOOD_DB cache (main push only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ steps.blood.outputs.objs_path }}
