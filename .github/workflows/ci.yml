@@ -588,8 +588,19 @@ jobs:
               throw "Expected preview version $env:ARAHKAN_PREVIEW_VERSION, got $($resp.version)"
             }
             $runtime = Get-Content -Raw -LiteralPath $runtimePath | ConvertFrom-Json
-            if ($runtime.port -ne 8787 -or $runtime.pid -ne $proc.Id -or -not $runtime.admin_token) {
+            if ($runtime.port -le 0 -or $runtime.port -eq 8787 -or
+                $runtime.control_url -ne "http://127.0.0.1:$($runtime.port)" -or
+                $runtime.pid -ne $proc.Id -or -not $runtime.admin_token) {
               throw "Windows runtime discovery does not identify the running daemon"
+            }
+            $controlListener = Get-NetTCPConnection -LocalAddress "127.0.0.1" -LocalPort $runtime.port -State Listen -ErrorAction SilentlyContinue |
+              Where-Object { $_.OwningProcess -eq $proc.Id }
+            if (-not $controlListener) {
+              throw "Windows Control Plane listener is not owned by the daemon"
+            }
+            $controlHealth = Invoke-RestMethod -Uri "$($runtime.control_url)/api/v1/health" -Headers @{ Authorization = "Bearer $($runtime.admin_token)" } -TimeoutSec 2
+            if ($controlHealth.status -ne "ok") {
+              throw "Windows Control Plane failed to answer /api/v1/health with status ok"
             }
             $acl = Get-Acl -LiteralPath $runtimePath
             $currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
