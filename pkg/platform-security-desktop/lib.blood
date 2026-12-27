@@ -1,0 +1,241 @@
+namespace arahkan.platform_security_desktop
+
+// Startup-resolved configuration for the shareable desktop/headless SecretStore layer.
+// Intentionally omits Show so vault key material and env secret snapshots cannot leak to logs.
+pub struct PlatformSecretConfig {
+    pub env_entries: Vec<arahkan.gateway.SecretEntry> = []
+    pub vault_path: Option<str> = .None
+    pub vault_key: Option<Vec<u8>> = .None
+    pub dpapi_dir: Option<str> = .None
+    pub has_dbus_session: bool = false
+}
+
+pub fn resolve_platform_secret_config(
+    config: arahkan.domain.GatewayConfig,
+) -> PlatformSecretConfig needs { std.sys.Env, std.sys.Fs } {
+    let env_entries = load_env_and_file_env_secrets(config)
+    let vault_path: Option<str> = match std.sys.Env.var("ARAHKAN_VAULT_PATH") {
+        .Some(p) if !p.trim_view().is_empty() => .Some(p.trim())
+        _ => .None
+    }
+    let vault_key: Option<Vec<u8>> = match std.sys.Env.var("ARAHKAN_VAULT_KEY") {
+        .Some(k) if !k.is_empty() => .Some(std.bytes.of_str(k))
+        _ => match std.sys.Env.var("ARAHKAN_VAULT_KEY_FILE") {
+            .Some(kp) if !kp.trim_view().is_empty() => match (try read_secret_file(kp)) {
+                .Ok(secret) => {
+                    let key_bytes = secret.as_bytes().to_vec()
+                    arahkan.domain.SecretBytes.zeroize(move secret)
+                    if key_bytes.is_empty() { .None } else { .Some(move key_bytes) }
+                }
+                .Err(_) => .None
+            }
+            _ => .None
+        }
+    }
+    let dpapi_dir: Option<str> = match std.sys.Env.var("LOCALAPPDATA") {
+        .Some(dir) if !dir.trim_view().is_empty() => .Some(std.path.join(dir.trim(), "Arahkan/vault"))
+        _ => .None
+    }
+    let has_dbus_session = match std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") {
+        .Some(addr) => !addr.trim_view().is_empty()
+        .None => false
+    }
+    PlatformSecretConfig {
+        env_entries,
+        vault_path,
+        vault_key,
+        dpapi_dir,
+        has_dbus_session,
+    }
+}
+
+priv enum PrimaryBackend {
+    MacOsKeychain
+    WindowsDpapi { dir: str }
+    LinuxLibSecret
+    AeadVault { path: str, key: Vec<u8> }
+    Unavailable
+}
+
+priv struct PlatformSecretState {
+    priv env_map: Map<str, Vec<u8>>
+    priv backend: PrimaryBackend
+    priv has_dbus_session: bool
+}
+
+priv fn zeroize_opt_key(move key_opt: Option<Vec<u8>>) {
+    match move key_opt {
+        .Some(k) => arahkan.domain.zeroize_bytes(mut k)
+        .None => ()
+    }
+}
+
+priv fn select_primary_backend(
+    vault_path: Option<str>,
+    move vault_key: Option<Vec<u8>>,
+    dpapi_dir: Option<str>,
+    has_dbus_session: bool,
+) -> PrimaryBackend needs { LinuxLibSecretFfi } {
+    // Select backend deterministically per OS and explicit vault configuration so transient
+    // environment toggles across restarts cannot switch authoritative stores mid-lifecycle.
+    if std.os.target() is .MacOs {
+        zeroize_opt_key(move vault_key)
+        return .MacOsKeychain
+    }
+    if std.os.target() is .Windows {
+        zeroize_opt_key(move vault_key)
+        return match dpapi_dir {
+            .Some(dir) => .WindowsDpapi { dir: dir.clone() }
+            .None => .Unavailable
+        }
+    }
+    if std.os.target() is .Linux {
+        if vault_path.is_some() || vault_key.is_some() {
+            return match move vault_key {
+                .Some(k) => match vault_path {
+                    .Some(p) => .AeadVault { path: p.clone(), key: move k }
+                    .None => {
+                        arahkan.domain.zeroize_bytes(mut k)
+                        .Unavailable
+                    }
+                }
+                .None => .Unavailable
+            }
+        }
+        if has_dbus_session && probe_libsecret_available() {
+            return .LinuxLibSecret
+        }
+        return .Unavailable
+    }
+    zeroize_opt_key(move vault_key)
+    .Unavailable
+}
+
+priv fn make_platform_state(
+    move cfg: PlatformSecretConfig,
+) -> std.sync.Shared<std.sync.Mutex<PlatformSecretState>> needs { LinuxLibSecretFfi } {
+    let env_map: Map<str, Vec<u8>> = Map.new()
+    for entry in move cfg.env_entries {
+        if env_map.remove(entry.secret_ref) is .Some(old) {
+            arahkan.domain.zeroize_bytes(mut old)
+        }
+        env_map.insert(move entry.secret_ref, move entry.value)
+    }
+    let backend = select_primary_backend(
+        cfg.vault_path,
+        move cfg.vault_key,
+        cfg.dpapi_dir,
+        cfg.has_dbus_session,
+    )
+    std.sync.Shared.new_mutex(PlatformSecretState {
+        env_map: move env_map,
+        backend: move backend,
+        has_dbus_session: cfg.has_dbus_session,
+    })
+}
+
+priv fn release_platform_state(move state: std.sync.Shared<std.sync.Mutex<PlatformSecretState>>) {
+    std.sync.Shared.release_mutex_with<PlatformSecretState>(move state, { move st =>
+        let PlatformSecretState { env_map, backend, .. } = move st
+        for pair in env_map.into_entries() {
+            let (_k, v) = move pair
+            arahkan.domain.zeroize_bytes(mut v)
+        }
+        if backend is .AeadVault { key, .. } {
+            arahkan.domain.zeroize_bytes(mut key)
+        }
+    })
+}
+
+priv fn lookup_env_snapshot(
+    state: std.sync.Shared<std.sync.Mutex<PlatformSecretState>>,
+    secret_ref: str,
+) -> arahkan.domain.SecretBytes fails { arahkan.gateway.SecretError } {
+    let found = std.sync.Shared.with_mutex<PlatformSecretState, Result<Vec<u8>, arahkan.gateway.SecretError>>(state, { st =>
+        match st.env_map.get_view(secret_ref) {
+            .Some(raw) => .Ok(raw.to_owned())
+            .None => .Err(.NotFound)
+        }
+    })?
+    arahkan.domain.SecretBytes.from_bytes(move found)
+}
+
+// Shareable cross-platform SecretStore routing env:/file: first (rejecting malformed reserved
+// prefixes), then one authoritative backend selected at startup so recovery cannot hide writes,
+// roll back rotations, or resurrect deleted credentials.
+pub layer SecretStore.Platform(move config: PlatformSecretConfig): arahkan.gateway.SecretStore needs {
+    std.sys.Fs,
+    arahkan.tls_ffi.TlsFfi,
+    MacosKeychainFfi,
+    WinDpapiFfi,
+    LinuxLibSecretFfi,
+} {
+    let state: std.sync.Shared<std.sync.Mutex<PlatformSecretState>> = make_platform_state(move config)
+    defer release_platform_state(move state)
+
+    fn get(secret_ref: str) -> arahkan.domain.SecretBytes fails { arahkan.gateway.SecretError } {
+        match classify_secret_ref(secret_ref)? {
+            .Env { .. } => lookup_env_snapshot(state, secret_ref)?
+            .File { path } => read_secret_file(path)?
+            .Native => {
+                let res = std.sync.Shared.with_mutex<PlatformSecretState, Result<Vec<u8>, arahkan.gateway.SecretError>>(state, { st =>
+                    let fetched: Result<arahkan.domain.SecretBytes, arahkan.gateway.SecretError> = match st.backend {
+                        .MacOsKeychain => try macos_keychain_get(secret_ref)
+                        .WindowsDpapi { dir } => try windows_dpapi_get(dir, secret_ref)
+                        .LinuxLibSecret => try linux_libsecret_get(st.has_dbus_session, secret_ref)
+                        .AeadVault { path, key } => try aead_vault_get(path, key.view_of(), secret_ref)
+                        .Unavailable => .Err(.Unavailable)
+                    }
+                    match move fetched {
+                        .Ok(s) => {
+                            let copy = s.as_bytes().to_vec()
+                            arahkan.domain.SecretBytes.zeroize(move s)
+                            .Ok(move copy)
+                        }
+                        .Err(e) => .Err(e)
+                    }
+                })?
+                arahkan.domain.SecretBytes.from_bytes(move res)
+            }
+        }
+    }
+
+    fn put(secret_ref: str, move secret: arahkan.domain.SecretBytes) fails { arahkan.gateway.SecretError } {
+        defer arahkan.domain.SecretBytes.zeroize(move secret)
+        match classify_secret_ref(secret_ref)? {
+            .Env { .. } | .File { .. } => fail .Unavailable
+            .Native => {
+                std.sync.Shared.with_mutex<PlatformSecretState, Result<(), arahkan.gateway.SecretError>>(state, { st =>
+                    let copy = arahkan.domain.SecretBytes.from_bytes(secret.as_bytes().to_vec())
+                    match st.backend {
+                        .MacOsKeychain => try macos_keychain_put(secret_ref, move copy)
+                        .WindowsDpapi { dir } => try windows_dpapi_put(dir, secret_ref, move copy)
+                        .LinuxLibSecret => try linux_libsecret_put(st.has_dbus_session, secret_ref, move copy)
+                        .AeadVault { path, key } => try aead_vault_put(path, key.view_of(), secret_ref, move copy)
+                        .Unavailable => {
+                            arahkan.domain.SecretBytes.zeroize(move copy)
+                            .Err(.Unavailable)
+                        }
+                    }
+                })?
+            }
+        }
+    }
+
+    fn delete(secret_ref: str) fails { arahkan.gateway.SecretError } {
+        match classify_secret_ref(secret_ref)? {
+            .Env { .. } | .File { .. } => fail .Unavailable
+            .Native => {
+                std.sync.Shared.with_mutex<PlatformSecretState, Result<(), arahkan.gateway.SecretError>>(state, { st =>
+                    match st.backend {
+                        .MacOsKeychain => try macos_keychain_delete(secret_ref)
+                        .WindowsDpapi { dir } => try windows_dpapi_delete(dir, secret_ref)
+                        .LinuxLibSecret => try linux_libsecret_delete(st.has_dbus_session, secret_ref)
+                        .AeadVault { path, key } => try aead_vault_delete(path, key.view_of(), secret_ref)
+                        .Unavailable => .Err(.Unavailable)
+                    }
+                })?
+            }
+        }
+    }
+}

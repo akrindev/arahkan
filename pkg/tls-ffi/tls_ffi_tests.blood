@@ -1,0 +1,556 @@
+namespace arahkan.tls_ffi
+
+// Synthetic, non-secret self-signed test CA certificate (CN=Arahkan Test CA).
+// Used exclusively for loopback unit tests against TEST_SERVER_CERT_PEM.
+priv const TEST_CA_PEM: str = r#"-----BEGIN CERTIFICATE-----
+MIIBmzCCAUGgAwIBAgIUU3mu76hxet+maGCsXgg40Hlun0IwCgYIKoZIzj0EAwIw
+GjEYMBYGA1UEAwwPQXJhaGthbiBUZXN0IENBMCAXDTI2MTIyNzAxMDEwOFoYDzIx
+MjYxMjAzMDEwMTA4WjAaMRgwFgYDVQQDDA9BcmFoa2FuIFRlc3QgQ0EwWTATBgcq
+hkjOPQIBBggqhkjOPQMBBwNCAARoyVRUV5GsmRS6N+1G9o70PO4eLvazLu0EfwNq
+roHmJ8zG0x5Lw+kW75NMbTAUlxn75HC9dj3bLvbhmAdcVSCwo2MwYTAdBgNVHQ4E
+FgQUiqGj4e1bTZ020nWwSbR9N00XMMwwHwYDVR0jBBgwFoAUiqGj4e1bTZ020nWw
+SbR9N00XMMwwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZI
+zj0EAwIDSAAwRQIhAPzfBUYULsiJDSxUbhBq8rxhcVlZk/wyzIUKRPTCbGDcAiBX
+ls4ImD0ms6eZUH0FIumWvC6fMgGCOgxE0k2QdOIJ2g==
+-----END CERTIFICATE-----
+"#
+
+// Synthetic, non-secret unrelated test CA certificate (CN=Arahkan Untrusted CA).
+priv const TEST_UNTRUSTED_CA_PEM: str = r#"-----BEGIN CERTIFICATE-----
+MIIBpTCCAUugAwIBAgIUE7AaKjQ82PLwMhi9Xyo/hrOmB50wCgYIKoZIzj0EAwIw
+HzEdMBsGA1UEAwwUQXJhaGthbiBVbnRydXN0ZWQgQ0EwIBcNMjYxMjI3MDEwMTA4
+WhgPMjEyNjEyMDMwMTAxMDhaMB8xHTAbBgNVBAMMFEFyYWhrYW4gVW50cnVzdGVk
+IENBMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE87yCAVcIw3hYDlA5Yl4iDAbI
+V3VIduThyHWmF0xsAsPYa5bWYCaUR2GpnsNCLphBhlWuuuCFdPnCtuCGJzoJ3aNj
+MGEwHQYDVR0OBBYEFBcWvqwcjm03SmCWaantRgaJxYrgMB8GA1UdIwQYMBaAFBcW
+vqwcjm03SmCWaantRgaJxYrgMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQD
+AgEGMAoGCCqGSM49BAMCA0gAMEUCIEeqG1Kj1Wn0NhjOLeaCwnPZ43gkxhGOuu1h
+Msgdu1TMAiEA7EZ4zatl8ETqw9ghny0dPVhQnbyXEp7pqce5xi9NOQw=
+-----END CERTIFICATE-----
+"#
+
+// Synthetic, non-secret test server certificate for SAN DNS:localhost, IP:127.0.0.1.
+priv const TEST_SERVER_CERT_PEM: str = r#"-----BEGIN CERTIFICATE-----
+MIIBwzCCAWigAwIBAgIUeuhSVPRXfc2l8/kZzM+di14ZQMIwCgYIKoZIzj0EAwIw
+GjEYMBYGA1UEAwwPQXJhaGthbiBUZXN0IENBMCAXDTI2MTIyNzAxMDEwOFoYDzIx
+MjYxMjAzMDEwMTA4WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIB
+BggqhkjOPQMBBwNCAAS5IJtFXSFO4xzD+c34HlPbpj67CQAtDnTY63lIkECZJhQB
+cDYBeyzNb+bYfu68iQseP3fSs8Gx2V/yOamj+8WZo4GPMIGMMAkGA1UdEwQCMAAw
+DgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMBoGA1UdEQQTMBGC
+CWxvY2FsaG9zdIcEfwAAATAdBgNVHQ4EFgQUUpNthWRq0KHU6FaAKMDALgGDANcw
+HwYDVR0jBBgwFoAUiqGj4e1bTZ020nWwSbR9N00XMMwwCgYIKoZIzj0EAwIDSQAw
+RgIhALtud2C6aq0qRv5R0hkKe3Jv4YC4yUrbugxYUV5HfsEOAiEA2dK/R46LA4Iz
+LjaZkf//Ynz5da13ZG3nU2Db24qOA6A=
+-----END CERTIFICATE-----
+"#
+
+// Synthetic, non-secret ephemeral test private key matching TEST_SERVER_CERT_PEM.
+priv const TEST_SERVER_KEY_PEM: str = r#"-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgYZqr5qLr/CI/Aj5u
+bmtLpWHRH5kMh3uiIPufesfq4bqhRANCAAS5IJtFXSFO4xzD+c34HlPbpj67CQAt
+DnTY63lIkECZJhQBcDYBeyzNb+bYfu68iQseP3fSs8Gx2V/yOamj+8WZ
+-----END PRIVATE KEY-----
+"#
+
+priv fn open_loopback_listener() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 },
+        std.sys.ListenOptions { backlog: 4 },
+    )?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    (move listener, port)
+}
+
+priv fn open_loopback_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let (listener, port) = open_loopback_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let client = std.sys.Net.connect(
+        std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port },
+        .Some(std.os.Timespec { sec: 5, nsec: 0 }),
+    )?
+    errdefer std.sys.Net.close_quiet(move client)
+    let server = std.sys.Net.accept(listener)?
+    (move client, move server)
+}
+
+priv fn tls_server_accept_session(
+    move fd: std.os.Fd,
+    alpn_h2: u8,
+) -> arahkan.gateway.TlsSession needs { std.sys.Net, TlsFfi } fails { arahkan.gateway.TlsError } {
+    let .Some(server_cfg) = TlsFfi.server_config_new(TEST_SERVER_CERT_PEM, TEST_SERVER_KEY_PEM, alpn_h2) else {
+        std.sys.Net.close_quiet(move fd)
+        fail .HandshakeFailed
+    }
+    defer TlsFfi.server_config_free(server_cfg)
+
+    let .Some(conn) = TlsFfi.conn_new_server(server_cfg) else {
+        std.sys.Net.close_quiet(move fd)
+        fail .HandshakeFailed
+    }
+
+    let session = arahkan.gateway.TlsSession.from_opaque(conn.raw(), move fd, .None)
+    errdefer free_conn_and_close_fd(move session)
+    let negotiated = drive_handshake_blocking(conn, session)?
+    session.set_alpn(negotiated)
+    session
+}
+
+priv fn tls_server_write_all(
+    mut session: arahkan.gateway.TlsSession,
+    data: [u8],
+) needs { std.sys.Net, TlsFfi } fails { arahkan.gateway.TlsError } {
+    let conn = TlsConnHandle.from_raw(session.handle())
+    let off: u64 = 0
+    while off < data.len() {
+        let written = SizeOut { value: 0 }
+        let rc = TlsFfi.conn_write_plain(conn, data[off..data.len()], mut written)
+        if rc != TLS_OK || written.value == 0 {
+            fail .WriteFailed
+        }
+        off += written.value
+        flush_conn_tls(conn, session)?
+    }
+}
+
+priv fn tls_server_read(
+    mut session: arahkan.gateway.TlsSession,
+    mut out: std.bytes.Bytes,
+    max_bytes: u64,
+) -> u64 needs { std.sys.Net, TlsFfi } fails { arahkan.gateway.TlsError } {
+    let conn = TlsConnHandle.from_raw(session.handle())
+    let plain: Vec<u8> = Vec.filled(max_bytes, 0u8)
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        let out_read = SizeOut { value: 0 }
+        let pslice = plain.items.slice_mut(0, max_bytes)
+        let rc = TlsFfi.conn_read_plain(conn, mut pslice, mut out_read)
+        if rc == TLS_OK {
+            if out_read.value > 0 {
+                out.push_bytes(plain.view_of()[0..out_read.value])
+            }
+            return out_read.value
+        }
+        if rc == TLS_CLEAN_EOF {
+            session.set_closed(true)
+            return 0
+        }
+        if rc != TLS_WOULD_BLOCK {
+            fail .ReadFailed
+        }
+        flush_conn_tls(conn, session)?
+        rx.clear()
+        let n = try {
+            arahkan.gateway.TlsSession.recv_upto(session, mut rx, 4096)?
+        } catch {
+            std.sys.IoError { .. } => fail .ReadFailed
+        }
+        if n == 0 {
+            return 0
+        }
+        feed_all_tls(conn, rx.view_of())?
+    }
+}
+
+priv fn tls_server_close(move session: arahkan.gateway.TlsSession) needs { std.sys.Net, TlsFfi } {
+    let raw = session.handle()
+    if raw != 0 && !session.is_closed() {
+        let conn = TlsConnHandle.from_raw(raw)
+        let _ = TlsFfi.conn_send_close_notify(conn)
+        let flush_ok = (try flush_conn_tls(conn, session)).is_ok()
+        if !flush_ok {
+            session.set_closed(true)
+        }
+    }
+    session.set_closed(true)
+    free_conn_and_close_fd(move session)
+}
+
+priv fn run_h1_sse_server(move listener: std.os.Fd) -> bool needs { std.sys.Net, TlsFfi } {
+    defer std.sys.Net.close_quiet(move listener)
+    let .Ok(fd) = (try std.sys.Net.accept(listener)) else {
+        return false
+    }
+    let .Ok(session) = (try tls_server_accept_session(move fd, 0u8)) else {
+        return false
+    }
+    defer tls_server_close(move session)
+    let req_buf = std.bytes.Bytes.new()
+    let got_req = false
+    let attempts: u64 = 0
+    while attempts < 32 {
+        attempts += 1
+        let .Ok(n) = (try tls_server_read(mut session, mut req_buf, 4096)) else {
+            return false
+        }
+        if n == 0 {
+            break
+        }
+        if (req_buf.to_str() ?? "").contains("\r\n\r\n") {
+            got_req = true
+            break
+        }
+    }
+    if !got_req {
+        return false
+    }
+    let reply = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n14\r\ndata: {\"ok\":\"h1-1\"}\n\r\ne\r\ndata: [DONE]\n\n\r\n0\r\n\r\n"
+    (try tls_server_write_all(mut session, std.bytes.of_str(reply))).is_ok()
+}
+
+priv fn run_h2_sse_server(move listener: std.os.Fd) -> bool needs { std.sys.Net, TlsFfi } {
+    defer std.sys.Net.close_quiet(move listener)
+    let .Ok(fd) = (try std.sys.Net.accept(listener)) else {
+        return false
+    }
+    let .Ok(session) = (try tls_server_accept_session(move fd, 1u8)) else {
+        return false
+    }
+    defer tls_server_close(move session)
+    if !(session.alpn() is .H2) {
+        return false
+    }
+    let out = std.bytes.Bytes.with_capacity(4096)
+    let h2 = http.H2Conn.open(
+        .Server,
+        http.H2Config {
+            mode: .Streaming,
+            max_body: 1024 * 1024,
+            initial_stream_window: 65_535,
+            connection_window: 65_535,
+        },
+        mut out,
+    )
+    if (try tls_server_write_all(mut session, out.view_of())).is_err() {
+        return false
+    }
+    out.clear()
+
+    let pending = std.bytes.Bytes.new()
+    let pending_off: u64 = 0
+    let target_stream: u32 = 0
+    let req_done = false
+    let iterations: u64 = 0
+    while !req_done && iterations < 64 {
+        iterations += 1
+        if pending_off >= pending.len() {
+            pending.clear()
+            pending_off = 0
+            let .Ok(n) = (try tls_server_read(mut session, mut pending, 8192)) else {
+                return false
+            }
+            if n == 0 {
+                return false
+            }
+        }
+        let at = pending_off
+        let .Ok(ev_opt) = (try h2.receive_stream(pending.view_of(), mut at, mut out)) else {
+            return false
+        }
+        pending_off = at
+        if out.len() > 0 {
+            if (try tls_server_write_all(mut session, out.view_of())).is_err() {
+                return false
+            }
+            out.clear()
+        }
+        if ev_opt is .Some(ev) {
+            match ev {
+                .Headers { stream, end_stream, .. } => {
+                    target_stream = stream
+                    if end_stream {
+                        req_done = true
+                    }
+                }
+                .Data { stream, bytes, end_stream } => {
+                    if bytes.len() > 0 {
+                        if (try h2.release_stream_capacity(stream, bytes.len(), mut out)).is_err() {
+                            return false
+                        }
+                        if out.len() > 0 {
+                            if (try tls_server_write_all(mut session, out.view_of())).is_err() {
+                                return false
+                            }
+                            out.clear()
+                        }
+                    }
+                    if end_stream {
+                        req_done = true
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    if target_stream == 0 || !req_done {
+        return false
+    }
+
+    let resp_fields: Vec<http.H2Field> = [
+        http.H2Field { name: std.bytes.of_str(":status"), value: std.bytes.of_str("200") },
+        http.H2Field { name: std.bytes.of_str("content-type"), value: std.bytes.of_str("text/event-stream") },
+    ]
+    let send_res = try {
+        h2.send_headers(target_stream, move resp_fields, false, mut out)?
+        h2.send_data(target_stream, std.bytes.of_str("data: {\"ok\":\"h2-1\"}\n\n"), false, mut out)?
+        h2.send_data(target_stream, std.bytes.of_str("data: [DONE]\n\n"), true, mut out)?
+    }
+    if send_res.is_err() {
+        return false
+    }
+    if (try tls_server_write_all(mut session, out.view_of())).is_err() {
+        return false
+    }
+    // Keep server socket alive briefly until client reads close_notify.
+    let drain = std.bytes.Bytes.new()
+    let _ = try tls_server_read(mut session, mut drain, 128)
+    true
+}
+
+priv fn drain_stream_to_str(
+    mut stream: arahkan.gateway.UpstreamStream,
+) -> str needs { arahkan.gateway.UpstreamTransport } fails { arahkan.gateway.TransportError } {
+    let body = std.bytes.Bytes.new()
+    loop {
+        match arahkan.gateway.UpstreamTransport.read_chunk(mut stream)? {
+            .Some(chunk) => body.push_bytes(chunk.view_of())
+            .None => break
+        }
+    }
+    body.to_str() ?? ""
+}
+
+@tag("native")
+test "rustls-ffi verifies custom_ca_bundle over TLS 1.3 HTTP/1.1 SSE via UpstreamTransport.Live" {
+    provide { TlsFfi, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Net.Live, std.sys.Dns.Memory, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("arahkan-tls-h1-")?
+        defer { tmp.close() ?? () }
+        let ca_path = std.path.join(tmp.path(), "ca.pem")
+        std.sys.Fs.write(ca_path, std.bytes.of_str(TEST_CA_PEM))?
+
+        let tls_cfg = arahkan.gateway.TlsConfig { custom_ca_bundle: .Some(ca_path), allow_h2: false }
+        let (listener, port) = open_loopback_listener()?
+        let raw_listener = std.os.into_raw(move listener)
+        scope {
+            let server_task = fork { run_h1_sse_server(std.os.from_raw(raw_listener)) }
+
+            let client_res = provide { TlsTransport.Rustls(tls_cfg.clone()), arahkan.gateway.UpstreamTransport.Live(tls_cfg) } {
+                try {
+                    let req = arahkan.gateway.UpstreamRequest {
+                        method: .Post,
+                        url: "https://localhost:$port/v1/chat/completions",
+                        headers: [arahkan.domain.HeaderPair { name: "Content-Type", value: "application/json" }],
+                        body: std.bytes.of_str(r#"{"stream":true}"#),
+                    }
+                    let stream = arahkan.gateway.UpstreamTransport.open(req, arahkan.gateway.UpstreamAuth.none())?
+                    defer arahkan.gateway.UpstreamTransport.close(move stream)
+                    if stream.head.status != 200 {
+                        fail arahkan.gateway.TransportError.InvalidResponse
+                    }
+                    drain_stream_to_str(mut stream)?
+                }
+            }
+            let server_ok = std.tasks.Task.join_ok(move server_task)
+            if client_res != .Ok("data: {\"ok\":\"h1-1\"}\ndata: [DONE]\n\n") {
+                dbg(client_res)
+                assert false
+            }
+            if !server_ok {
+                dbg("h1 server failed")
+                assert false
+            }
+        }
+    }
+}
+
+@tag("native")
+test "rustls-ffi resolves SSL_CERT_FILE and streams HTTPS HTTP/2 via H2Conn and UpstreamTransport.Live" {
+    provide { TlsFfi, std.sys.Env.Test, std.sys.SystemFs, std.sys.Net.Live, std.sys.Dns.Memory, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("arahkan-tls-h2-")?
+        defer { tmp.close() ?? () }
+        let ca_path = std.path.join(tmp.path(), "ca.pem")
+        std.sys.Fs.write(ca_path, std.bytes.of_str(TEST_CA_PEM))?
+
+        std.sys.Env.TestControl.set("SSL_CERT_FILE", ca_path)
+        let tls_cfg = resolve_tls_config(arahkan.domain.GatewayConfig.default())
+        assert tls_cfg.custom_ca_bundle == .Some(ca_path)
+        assert tls_cfg.allow_h2
+
+        let (listener, port) = open_loopback_listener()?
+        let raw_listener = std.os.into_raw(move listener)
+        scope {
+            let server_task = fork { run_h2_sse_server(std.os.from_raw(raw_listener)) }
+
+            let client_res = provide { TlsTransport.Rustls(tls_cfg.clone()), arahkan.gateway.UpstreamTransport.Live(tls_cfg) } {
+                try {
+                    let req = arahkan.gateway.UpstreamRequest {
+                        method: .Post,
+                        url: "https://localhost:$port/v1/chat/completions",
+                        headers: [arahkan.domain.HeaderPair { name: "Content-Type", value: "application/json" }],
+                        body: std.bytes.of_str(r#"{"stream":true}"#),
+                    }
+                    let stream = arahkan.gateway.UpstreamTransport.open(req, arahkan.gateway.UpstreamAuth.none())?
+                    defer arahkan.gateway.UpstreamTransport.close(move stream)
+                    if stream.head.status != 200 {
+                        fail arahkan.gateway.TransportError.InvalidResponse
+                    }
+                    drain_stream_to_str(mut stream)?
+                }
+            }
+            let server_ok = std.tasks.Task.join_ok(move server_task)
+            if client_res != .Ok("data: {\"ok\":\"h2-1\"}\n\ndata: [DONE]\n\n") {
+                dbg(client_res)
+                assert false
+            }
+            if !server_ok {
+                dbg("h2 server failed")
+                assert false
+            }
+        }
+    }
+}
+
+@tag("native")
+test "rustls-ffi rejects untrusted CA, wrong SNI hostname, and missing custom_ca_bundle" {
+    provide { TlsFfi, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Net.Live, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("arahkan-tls-err-")?
+        defer { tmp.close() ?? () }
+        let untrusted_path = std.path.join(tmp.path(), "untrusted.pem")
+        let valid_path = std.path.join(tmp.path(), "ca.pem")
+        let missing_path = std.path.join(tmp.path(), "does-not-exist.pem")
+        let empty_path = std.path.join(tmp.path(), "empty.pem")
+        std.sys.Fs.write(untrusted_path, std.bytes.of_str(TEST_UNTRUSTED_CA_PEM))?
+        std.sys.Fs.write(valid_path, std.bytes.of_str(TEST_CA_PEM))?
+        std.sys.Fs.write(empty_path, std.bytes.of_str(""))?
+
+        // 1. Untrusted CA -> CertVerifyFailed
+        let (c1, s1) = open_loopback_pair()?
+        let raw_s1 = std.os.into_raw(move s1)
+        scope {
+            let srv1 = fork {
+                let res = try tls_server_accept_session(std.os.from_raw(raw_s1), 0u8)
+                match move res {
+                    .Ok(sess) => tls_server_close(move sess)
+                    .Err(_) => ()
+                }
+            }
+            let untrusted_cfg = arahkan.gateway.TlsConfig { custom_ca_bundle: .Some(untrusted_path), allow_h2: false }
+            provide { TlsTransport.Rustls(untrusted_cfg.clone()) } {
+                match (try arahkan.gateway.TlsTransport.connect(move c1, "localhost", untrusted_cfg)) {
+                    .Err(.CertVerifyFailed) => ()
+                    .Err(_) => assert false
+                    .Ok(sess) => {
+                        arahkan.gateway.TlsTransport.close(move sess)
+                        assert false
+                    }
+                }
+            }
+            std.tasks.Task.join_ok(move srv1)
+        }
+
+        // 2. Wrong SNI hostname -> CertVerifyFailed
+        let (c2, s2) = open_loopback_pair()?
+        let raw_s2 = std.os.into_raw(move s2)
+        scope {
+            let srv2 = fork {
+                let res = try tls_server_accept_session(std.os.from_raw(raw_s2), 0u8)
+                match move res {
+                    .Ok(sess) => tls_server_close(move sess)
+                    .Err(_) => ()
+                }
+            }
+            let valid_cfg = arahkan.gateway.TlsConfig { custom_ca_bundle: .Some(valid_path.clone()), allow_h2: false }
+            provide { TlsTransport.Rustls(valid_cfg.clone()) } {
+                match (try arahkan.gateway.TlsTransport.connect(move c2, "wrong.example.test", valid_cfg)) {
+                    .Err(.CertVerifyFailed) => ()
+                    .Err(_) => assert false
+                    .Ok(sess) => {
+                        arahkan.gateway.TlsTransport.close(move sess)
+                        assert false
+                    }
+                }
+            }
+            std.tasks.Task.join_ok(move srv2)
+        }
+
+        // 3. Missing CA bundle -> InvalidCaBundle
+        let (c3, s3) = open_loopback_pair()?
+        defer std.sys.Net.close_quiet(move s3)
+        let missing_cfg = arahkan.gateway.TlsConfig { custom_ca_bundle: .Some(missing_path), allow_h2: false }
+        provide { TlsTransport.Rustls(missing_cfg.clone()) } {
+            match (try arahkan.gateway.TlsTransport.connect(move c3, "localhost", missing_cfg)) {
+                .Err(.InvalidCaBundle) => ()
+                .Err(_) => assert false
+                .Ok(sess) => {
+                    arahkan.gateway.TlsTransport.close(move sess)
+                    assert false
+                }
+            }
+        }
+
+        // 4. Empty CA bundle -> InvalidCaBundle
+        let (c4, s4) = open_loopback_pair()?
+        defer std.sys.Net.close_quiet(move s4)
+        let empty_cfg = arahkan.gateway.TlsConfig { custom_ca_bundle: .Some(empty_path), allow_h2: false }
+        provide { TlsTransport.Rustls(empty_cfg.clone()) } {
+            match (try arahkan.gateway.TlsTransport.connect(move c4, "localhost", empty_cfg)) {
+                .Err(.InvalidCaBundle) => ()
+                .Err(_) => assert false
+                .Ok(sess) => {
+                    arahkan.gateway.TlsTransport.close(move sess)
+                    assert false
+                }
+            }
+        }
+
+        // 5. Explicit blank CA bundle override -> InvalidCaBundle (never falls back to platform trust)
+        let (c5, s5) = open_loopback_pair()?
+        defer std.sys.Net.close_quiet(move s5)
+        let valid_default = arahkan.gateway.TlsConfig { custom_ca_bundle: .Some(valid_path.clone()), allow_h2: false }
+        let blank_override = arahkan.gateway.TlsConfig { custom_ca_bundle: .Some("   "), allow_h2: false }
+        provide { TlsTransport.Rustls(valid_default) } {
+            match (try arahkan.gateway.TlsTransport.connect(move c5, "localhost", blank_override)) {
+                .Err(.InvalidCaBundle) => ()
+                .Err(_) => assert false
+                .Ok(sess) => {
+                    arahkan.gateway.TlsTransport.close(move sess)
+                    assert false
+                }
+            }
+        }
+        let blank_cfg_resolved = resolve_tls_config(arahkan.domain.GatewayConfig {
+            custom_ca_bundle: .Some(""),
+        })
+        assert blank_cfg_resolved.custom_ca_bundle == .Some("")
+    }
+}
+
+@tag("native")
+test "aws-lc-rs AES-256-GCM seal/open round-trips and rejects tamper and AAD mismatch" {
+    provide { TlsFfi } {
+        let key = hkdf_sha256(std.bytes.of_str("ikm-material"), std.bytes.of_str("salt-1"), std.bytes.of_str("arahkan-test"), AES_256_KEY_LEN)?
+        assert key.len() == AES_256_KEY_LEN
+        let key2 = hkdf_sha256(std.bytes.of_str("ikm-material"), std.bytes.of_str("salt-1"), std.bytes.of_str("arahkan-test"), AES_256_KEY_LEN)?
+        assert key == key2
+
+        let nonce = random_bytes(AES_256_GCM_NONCE_LEN)?
+        let nonce2 = random_bytes(AES_256_GCM_NONCE_LEN)?
+        assert nonce != nonce2
+
+        let aad = std.bytes.of_str("ARHKVAULT1")
+        let pt = std.bytes.of_str("sk-super-secret-token-payload-0123456789")
+        let ct = aead_seal(key, nonce, aad, pt)?
+        assert ct.len() == pt.len() + AES_256_GCM_TAG_LEN
+
+        let opened = aead_open(key, nonce, aad, ct)?
+        assert opened == pt
+
+        // Tamper one ciphertext byte -> AuthFailed
+        let tampered = ct.clone()
+        tampered[0] = tampered[0] ^ 0x01u8
+        assert (try aead_open(key, nonce, aad, tampered)) == .Err(.AuthFailed)
+
+        // Wrong AAD -> AuthFailed
+        assert (try aead_open(key, nonce, std.bytes.of_str("WRONG-AAD"), ct)) == .Err(.AuthFailed)
+    }
+}

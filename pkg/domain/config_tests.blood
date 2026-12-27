@@ -268,7 +268,7 @@ model = "m-e"
 
 test "parse_config rejects invalid profile, strategy, weight, negative cost, timeouts, and unknown capability keys" {
     assert (try parse_config("[gateway]\ndefault_profile = \"turbo\"\n")).is_err()
-    assert (try parse_config("[gateway]\ncustom_ca_bundle = \"/tmp/ca.pem\"\n")).is_err()
+    assert (try parse_config("[gateway]\nunknown_flag = true\n")).is_err()
 
     let base = r#"
 [[providers]]
@@ -287,4 +287,16 @@ provider = "p"
     assert (try parse_config("${base}\n[[routes]]\nname = \"r\"\n[[routes.targets]]\naccount = \"a\"\nmodel = \"m\"\nweight = 0\n")).is_err()
     assert (try parse_config("${base}\n[[routes]]\nname = \"r\"\n[[routes.targets]]\naccount = \"a\"\nmodel = \"m\"\ncost_per_million_micro_usd = -1\n")).is_err()
     assert (try parse_config("${base}\n[[routes]]\nname = \"r\"\n[[routes.targets]]\naccount = \"a\"\nmodel = \"m\"\n[routes.targets.capabilities]\naudio = true\n")).is_err()
+}
+
+test "parse_config accepts non-empty gateway.custom_ca_bundle and rejects empty or non-string values" {
+    let ok_cfg = parse_config("[gateway]\ncustom_ca_bundle = \"/etc/ssl/custom-ca.pem\"\n")?
+    assert ok_cfg.custom_ca_bundle == .Some("/etc/ssl/custom-ca.pem")
+
+    let default_cfg = parse_config("[gateway]\nport = 8787\n")?
+    assert default_cfg.custom_ca_bundle == .None
+
+    assert (try parse_config("[gateway]\ncustom_ca_bundle = \"\"\n")).is_err()
+    assert (try parse_config("[gateway]\ncustom_ca_bundle = \"   \"\n")).is_err()
+    assert (try parse_config("[gateway]\ncustom_ca_bundle = 42\n")).is_err()
 }

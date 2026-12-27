@@ -1,0 +1,357 @@
+namespace arahkan.platform_security_desktop
+
+priv const VAULT_MAGIC: str = "ARHKVAULT1"
+priv const VAULT_MAGIC_LEN: u64 = 10
+priv const VAULT_SALT_LEN: u64 = 16
+priv const VAULT_NONCE_LEN: u64 = 12
+priv const VAULT_HEADER_LEN: u64 = 38 // 10 + 16 + 12
+priv const VAULT_INFO: str = "arahkan-aead-vault-v1"
+priv const VAULT_MAX_FILE_BYTES: u64 = 4 * 1024 * 1024
+
+priv fn write_u32_le(mut out: std.bytes.Bytes, v: u64) {
+    out.push_u32_le(v.to_u32())
+}
+
+priv fn read_u32_le(data: [u8], off: u64) -> Option<u64> {
+    if off + 4 > data.len() {
+        return .None
+    }
+    let b0 = data[off].to_u64()
+    let b1 = data[off + 1].to_u64() << 8
+    let b2 = data[off + 2].to_u64() << 16
+    let b3 = data[off + 3].to_u64() << 24
+    .Some(b0 | b1 | b2 | b3)
+}
+
+priv fn zeroize_entries(mut entries: Vec<arahkan.gateway.SecretEntry>) {
+    for entry in mut entries {
+        arahkan.domain.zeroize_bytes(mut entry.value)
+    }
+}
+
+priv fn verify_vault_mode_if_posix(path: str) needs { std.sys.Fs } fails { arahkan.gateway.SecretError } {
+    if std.os.target() is .Windows {
+        return
+    }
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                return
+            }
+            fail .AccessDenied
+        }
+    }
+    // Fail closed if real POSIX mode exposes group/other permissions (0o077).
+    if st.mode != 0u16 && (st.mode & 0o077u16) != 0u16 {
+        fail .AccessDenied
+    }
+}
+
+priv fn ensure_vault_parent_dir(path: str) needs { std.sys.Fs } fails { arahkan.gateway.SecretError } {
+    let parent = try {
+        std.path.parent(path)?
+    } catch {
+        std.NotFound {} => return
+    }
+    if parent.is_empty() || parent == "." || parent == "/" {
+        return
+    }
+    let exists = try {
+        std.sys.Fs.exists(parent)?
+    } catch {
+        std.sys.IoError { .. } => fail .AccessDenied
+    }
+    if !exists {
+        try {
+            std.sys.Fs.create_dir_mode(parent, 0o700u32)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .Exists {
+                    return
+                }
+                try {
+                    std.sys.Fs.make_dir_all(parent)?
+                } catch {
+                    std.sys.IoError { .. } => fail .AccessDenied
+                }
+            }
+        }
+    }
+}
+
+priv fn encode_entries(entries: [arahkan.gateway.SecretEntry]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for entry in entries {
+        let kbytes: [u8] = entry.secret_ref
+        write_u32_le(mut out, kbytes.len())
+        out.push_bytes(kbytes)
+        write_u32_le(mut out, entry.value.len())
+        out.push_bytes(entry.value.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn decode_entries(plain: [u8]) -> Vec<arahkan.gateway.SecretEntry> fails { arahkan.gateway.SecretError } {
+    let entries: Vec<arahkan.gateway.SecretEntry> = []
+    let off: u64 = 0
+    while off < plain.len() {
+        let .Some(klen) = read_u32_le(plain, off) else {
+            zeroize_entries(mut entries)
+            fail .AccessDenied
+        }
+        off += 4
+        if off + klen > plain.len() {
+            zeroize_entries(mut entries)
+            fail .AccessDenied
+        }
+        let kstr = try {
+            std.text.from_utf8_slice(plain[off..(off + klen)])?
+        } catch {
+            std.Malformed {} => {
+                zeroize_entries(mut entries)
+                fail .AccessDenied
+            }
+        }
+        off += klen
+
+        let .Some(vlen) = read_u32_le(plain, off) else {
+            zeroize_entries(mut entries)
+            fail .AccessDenied
+        }
+        off += 4
+        if off + vlen > plain.len() {
+            zeroize_entries(mut entries)
+            fail .AccessDenied
+        }
+        let val = plain[off..(off + vlen)].to_vec()
+        off += vlen
+        entries.push(arahkan.gateway.SecretEntry { secret_ref: kstr, value: move val })
+    }
+    entries
+}
+
+priv fn load_vault_entries(
+    path: str,
+    master_key: [u8],
+) -> Vec<arahkan.gateway.SecretEntry> needs { std.sys.Fs, arahkan.tls_ffi.TlsFfi } fails { arahkan.gateway.SecretError } {
+    verify_vault_mode_if_posix(path)?
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => fail .AccessDenied
+    }
+    if !exists {
+        return []
+    }
+    let raw_buf = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, VAULT_MAX_FILE_BYTES)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                return []
+            }
+            fail .AccessDenied
+        }
+    }
+    let data = raw_buf.view_of()
+    if data.len() < VAULT_HEADER_LEN + arahkan.tls_ffi.AES_256_GCM_TAG_LEN {
+        fail .AccessDenied
+    }
+    let magic_bytes: [u8] = VAULT_MAGIC
+    if data[0..VAULT_MAGIC_LEN] != magic_bytes {
+        fail .AccessDenied
+    }
+    let salt = data[VAULT_MAGIC_LEN..(VAULT_MAGIC_LEN + VAULT_SALT_LEN)]
+    let nonce = data[(VAULT_MAGIC_LEN + VAULT_SALT_LEN)..VAULT_HEADER_LEN]
+    let ct = data[VAULT_HEADER_LEN..data.len()]
+
+    let derived = try {
+        arahkan.tls_ffi.hkdf_sha256(master_key, salt, VAULT_INFO, arahkan.tls_ffi.AES_256_KEY_LEN)?
+    } catch {
+        _ => fail .Unavailable
+    }
+    defer arahkan.domain.zeroize_bytes(mut derived)
+
+    let plain = try {
+        arahkan.tls_ffi.aead_open(derived, nonce, magic_bytes, ct)?
+    } catch {
+        _ => fail .AccessDenied
+    }
+    defer arahkan.domain.zeroize_bytes(mut plain)
+    decode_entries(plain.view_of())?
+}
+
+priv fn save_vault_entries(
+    path: str,
+    master_key: [u8],
+    entries: [arahkan.gateway.SecretEntry],
+) needs { std.sys.Fs, arahkan.tls_ffi.TlsFfi } fails { arahkan.gateway.SecretError } {
+    ensure_vault_parent_dir(path)?
+    verify_vault_mode_if_posix(path)?
+
+    let salt = try {
+        arahkan.tls_ffi.random_bytes(VAULT_SALT_LEN)?
+    } catch {
+        _ => fail .Unavailable
+    }
+    let nonce = try {
+        arahkan.tls_ffi.random_bytes(VAULT_NONCE_LEN)?
+    } catch {
+        _ => fail .Unavailable
+    }
+    let derived = try {
+        arahkan.tls_ffi.hkdf_sha256(master_key, salt, VAULT_INFO, arahkan.tls_ffi.AES_256_KEY_LEN)?
+    } catch {
+        _ => fail .Unavailable
+    }
+    defer arahkan.domain.zeroize_bytes(mut derived)
+
+    let plain = encode_entries(entries)
+    defer arahkan.domain.zeroize_bytes(mut plain)
+
+    let magic_bytes: [u8] = VAULT_MAGIC
+    let ct = try {
+        arahkan.tls_ffi.aead_seal(derived, nonce, magic_bytes, plain.view_of())?
+    } catch {
+        _ => fail .Unavailable
+    }
+    let total_len = VAULT_HEADER_LEN + ct.len()
+    if total_len > VAULT_MAX_FILE_BYTES {
+        fail .Unavailable
+    }
+    let file_buf = std.bytes.Bytes.with_capacity(total_len)
+    file_buf.push_bytes(magic_bytes)
+    file_buf.push_bytes(salt.view_of())
+    file_buf.push_bytes(nonce.view_of())
+    file_buf.push_bytes(ct.view_of())
+    let file_vec = std.bytes.Bytes.into_vec(move file_buf)
+    try {
+        std.sys.Fs.write(path, file_vec)?
+    } catch {
+        std.sys.IoError { .. } => fail .AccessDenied
+    }
+}
+
+pub fn aead_vault_get(
+    path: str,
+    master_key: [u8],
+    secret_ref: str,
+) -> arahkan.domain.SecretBytes needs { std.sys.Fs, arahkan.tls_ffi.TlsFfi } fails { arahkan.gateway.SecretError } {
+    if secret_ref.trim_view().is_empty() {
+        fail .InvalidRef
+    }
+    if master_key.is_empty() {
+        fail .Unavailable
+    }
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => fail .AccessDenied
+    }
+    if !exists {
+        fail .NotFound
+    }
+    let lock = try {
+        std.sys.Fs.lock_path("${path}.lock", .Shared)?
+    } catch {
+        std.sys.IoError { .. } => fail .AccessDenied
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    let entries = load_vault_entries(path, master_key)?
+    defer zeroize_entries(mut entries)
+    for entry in entries {
+        if entry.secret_ref == secret_ref {
+            return arahkan.domain.SecretBytes.from_bytes(entry.value.clone())
+        }
+    }
+    fail .NotFound
+}
+
+pub fn aead_vault_put(
+    path: str,
+    master_key: [u8],
+    secret_ref: str,
+    move secret: arahkan.domain.SecretBytes,
+) needs { std.sys.Fs, arahkan.tls_ffi.TlsFfi } fails { arahkan.gateway.SecretError } {
+    defer arahkan.domain.SecretBytes.zeroize(move secret)
+    if secret_ref.trim_view().is_empty() {
+        fail .InvalidRef
+    }
+    if master_key.is_empty() {
+        fail .Unavailable
+    }
+    ensure_vault_parent_dir(path)?
+    let lock = try {
+        std.sys.Fs.lock_path("${path}.lock", .Exclusive)?
+    } catch {
+        std.sys.IoError { .. } => fail .AccessDenied
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    let entries = load_vault_entries(path, master_key)?
+    defer zeroize_entries(mut entries)
+
+    let next: Vec<arahkan.gateway.SecretEntry> = []
+    defer zeroize_entries(mut next)
+    for entry in entries {
+        if entry.secret_ref != secret_ref {
+            next.push(arahkan.gateway.SecretEntry {
+                secret_ref: entry.secret_ref.clone(),
+                value: entry.value.clone(),
+            })
+        }
+    }
+    next.push(arahkan.gateway.SecretEntry {
+        secret_ref: secret_ref.clone(),
+        value: secret.as_bytes().to_vec(),
+    })
+    save_vault_entries(path, master_key, next.view_of())?
+}
+
+pub fn aead_vault_delete(
+    path: str,
+    master_key: [u8],
+    secret_ref: str,
+) needs { std.sys.Fs, arahkan.tls_ffi.TlsFfi } fails { arahkan.gateway.SecretError } {
+    if secret_ref.trim_view().is_empty() {
+        fail .InvalidRef
+    }
+    if master_key.is_empty() {
+        fail .Unavailable
+    }
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => fail .AccessDenied
+    }
+    if !exists {
+        fail .NotFound
+    }
+    let lock = try {
+        std.sys.Fs.lock_path("${path}.lock", .Exclusive)?
+    } catch {
+        std.sys.IoError { .. } => fail .AccessDenied
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    let entries = load_vault_entries(path, master_key)?
+    defer zeroize_entries(mut entries)
+
+    let next: Vec<arahkan.gateway.SecretEntry> = []
+    defer zeroize_entries(mut next)
+    let found = false
+    for entry in entries {
+        if entry.secret_ref == secret_ref {
+            found = true
+        } else {
+            next.push(arahkan.gateway.SecretEntry {
+                secret_ref: entry.secret_ref.clone(),
+                value: entry.value.clone(),
+            })
+        }
+    }
+    if !found {
+        fail .NotFound
+    }
+    save_vault_entries(path, master_key, next.view_of())?
+}

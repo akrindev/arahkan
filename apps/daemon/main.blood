@@ -86,29 +86,17 @@ pub fn main() -> u8 {
 
         let host = config.host.clone()
         let port = config.port
-        let secrets = arahkan.gateway.load_env_secrets(config)
-
-        for provider in config.providers {
-            if !provider.base_url.starts_with("https://") {
-                continue
-            }
-            let has_enabled_account = for acct in config.accounts {
-                if acct.enabled && acct.provider_id == provider.id {
-                    break true
-                }
-            } else {
-                false
-            }
-            if has_enabled_account {
-                std.sys.Stdio.eprintln(
-                    "arahkan-daemon: warning: Provider '${provider.id}' uses https://; cleartext transport rejects HTTPS until TLS transport is configured",
-                )
-            }
-        }
+        let tls_cfg = arahkan.tls_ffi.resolve_tls_config(config)
+        let secret_cfg = arahkan.platform_security_desktop.resolve_platform_secret_config(config)
 
         provide {
-            arahkan.gateway.SecretStore.Snapshot(move secrets),
-            arahkan.gateway.UpstreamTransport.CleartextHttp,
+            arahkan.tls_ffi.TlsFfi,
+            arahkan.platform_security_desktop.MacosKeychainFfi,
+            arahkan.platform_security_desktop.WinDpapiFfi,
+            arahkan.platform_security_desktop.LinuxLibSecretFfi,
+            arahkan.platform_security_desktop.SecretStore.Platform(move secret_cfg),
+            arahkan.tls_ffi.TlsTransport.Rustls(tls_cfg.clone()),
+            arahkan.gateway.UpstreamTransport.Live(tls_cfg),
             arahkan.gateway.GatewayExchange(config),
         } {
             try {

@@ -1,0 +1,97 @@
+namespace arahkan.tls_ffi
+
+pub const AES_256_KEY_LEN: u64 = 32
+pub const AES_256_GCM_NONCE_LEN: u64 = 12
+pub const AES_256_GCM_TAG_LEN: u64 = 16
+
+@derive(Copy, Eq, Show)
+pub enum CryptoError {
+    InvalidArgument
+    AuthFailed
+    CryptoFailed
+}
+
+// Seals plaintext with AES-256-GCM via aws-lc-rs, returning ciphertext || 16-byte tag.
+pub fn aead_seal(
+    key: [u8],
+    nonce: [u8],
+    aad: [u8],
+    plaintext: [u8],
+) -> Vec<u8> needs { TlsFfi } fails { CryptoError } {
+    if key.len() != AES_256_KEY_LEN || nonce.len() != AES_256_GCM_NONCE_LEN {
+        fail .InvalidArgument
+    }
+    let out_cap = plaintext.len() + AES_256_GCM_TAG_LEN
+    let out: Vec<u8> = Vec.filled(out_cap, 0u8)
+    let out_len = SizeOut { value: 0 }
+    let out_slice = out.items.slice_mut(0, out_cap)
+    let rc = TlsFfi.aead_seal(key, nonce, aad, plaintext, mut out_slice, mut out_len)
+    if rc != TLS_OK || out_len.value != out_cap {
+        arahkan.domain.zeroize_bytes(mut out)
+        if rc == TLS_ERR_INVALID_ARG {
+            fail .InvalidArgument
+        }
+        fail .CryptoFailed
+    }
+    out
+}
+
+// Opens AES-256-GCM ciphertext || 16-byte tag via aws-lc-rs, returning plaintext on success.
+pub fn aead_open(
+    key: [u8],
+    nonce: [u8],
+    aad: [u8],
+    ciphertext: [u8],
+) -> Vec<u8> needs { TlsFfi } fails { CryptoError } {
+    if key.len() != AES_256_KEY_LEN || nonce.len() != AES_256_GCM_NONCE_LEN || ciphertext.len() < AES_256_GCM_TAG_LEN {
+        fail .InvalidArgument
+    }
+    let pt_len = ciphertext.len() - AES_256_GCM_TAG_LEN
+    let out: Vec<u8> = Vec.filled(pt_len, 0u8)
+    let out_len = SizeOut { value: 0 }
+    let out_slice = out.items.slice_mut(0, pt_len)
+    let rc = TlsFfi.aead_open(key, nonce, aad, ciphertext, mut out_slice, mut out_len)
+    if rc != TLS_OK || out_len.value != pt_len {
+        arahkan.domain.zeroize_bytes(mut out)
+        if rc == TLS_ERR_INVALID_ARG {
+            fail .InvalidArgument
+        }
+        fail .AuthFailed
+    }
+    out
+}
+
+// Derives `out_len` bytes via HKDF-SHA256 (aws-lc-rs).
+pub fn hkdf_sha256(
+    ikm: [u8],
+    salt: [u8],
+    info: [u8],
+    out_len: u64,
+) -> Vec<u8> needs { TlsFfi } fails { CryptoError } {
+    if out_len == 0 || out_len > 255 * 32 {
+        fail .InvalidArgument
+    }
+    let out: Vec<u8> = Vec.filled(out_len, 0u8)
+    let out_slice = out.items.slice_mut(0, out_len)
+    let rc = TlsFfi.hkdf_sha256(ikm, salt, info, mut out_slice)
+    if rc != TLS_OK {
+        arahkan.domain.zeroize_bytes(mut out)
+        fail .CryptoFailed
+    }
+    out
+}
+
+// Generates `out_len` cryptographically secure random bytes via aws-lc-rs SystemRandom.
+pub fn random_bytes(out_len: u64) -> Vec<u8> needs { TlsFfi } fails { CryptoError } {
+    let out: Vec<u8> = Vec.filled(out_len, 0u8)
+    if out_len == 0 {
+        return out
+    }
+    let out_slice = out.items.slice_mut(0, out_len)
+    let rc = TlsFfi.random_bytes(mut out_slice)
+    if rc != TLS_OK {
+        arahkan.domain.zeroize_bytes(mut out)
+        fail .CryptoFailed
+    }
+    out
+}

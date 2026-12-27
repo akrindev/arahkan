@@ -1,0 +1,163 @@
+namespace arahkan.platform_security_desktop
+
+pub shareable extern service WinDpapiFfi {
+    fn protect(input: [u8], mut out: [u8], mut out_len: SecSizeOut) -> i32 = "arahkan_win_dpapi_protect"
+    fn unprotect(input: [u8], mut out: [u8], mut out_len: SecSizeOut) -> i32 = "arahkan_win_dpapi_unprotect"
+}
+
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
+}
+
+// Encodes secret_ref UTF-8 bytes into lowercase hex so filenames cannot traverse directories.
+pub fn dpapi_filename(secret_ref: str) -> str {
+    let raw: [u8] = secret_ref
+    let out = std.bytes.Bytes.with_capacity(raw.len() * 2 + 6)
+    for b in raw {
+        out.push_byte(hex_digit(b >> 4))
+        out.push_byte(hex_digit(b & 0x0fu8))
+    }
+    out.push_str(".dpapi")
+    out.to_str() ?? "invalid.dpapi"
+}
+
+priv fn map_dpapi_rc(rc: i32) -> arahkan.gateway.SecretError {
+    if rc == OS_SEC_ACCESS_DENIED {
+        .AccessDenied
+    } else if rc < 0 {
+        .InvalidRef
+    } else {
+        .Unavailable
+    }
+}
+
+priv fn dpapi_protect_bytes(input: [u8]) -> Vec<u8> needs { WinDpapiFfi } fails { arahkan.gateway.SecretError } {
+    let cap = input.len() + 1024
+    let buf: Vec<u8> = Vec.filled(cap, 0u8)
+    let out_len = SecSizeOut { value: 0 }
+    let out_slice = buf.items.slice_mut(0, cap)
+    let rc = WinDpapiFfi.protect(input, mut out_slice, mut out_len)
+    if rc == OS_SEC_BUFFER_TOO_SMALL {
+        if out_len.value > MAX_SECRET_BYTES + 4096 {
+            fail .Unavailable
+        }
+        let big: Vec<u8> = Vec.filled(out_len.value, 0u8)
+        let big_len = SecSizeOut { value: 0 }
+        let big_slice = big.items.slice_mut(0, out_len.value)
+        let rc2 = WinDpapiFfi.protect(input, mut big_slice, mut big_len)
+        if rc2 != OS_SEC_OK {
+            fail map_dpapi_rc(rc2)
+        }
+        return big.view_of()[0..big_len.value].to_vec()
+    }
+    if rc != OS_SEC_OK {
+        fail map_dpapi_rc(rc)
+    }
+    buf.view_of()[0..out_len.value].to_vec()
+}
+
+priv fn dpapi_unprotect_bytes(input: [u8]) -> Vec<u8> needs { WinDpapiFfi } fails { arahkan.gateway.SecretError } {
+    let cap = input.len() + 64
+    let buf: Vec<u8> = Vec.filled(cap, 0u8)
+    let out_len = SecSizeOut { value: 0 }
+    let out_slice = buf.items.slice_mut(0, cap)
+    let rc = WinDpapiFfi.unprotect(input, mut out_slice, mut out_len)
+    if rc == OS_SEC_BUFFER_TOO_SMALL {
+        arahkan.domain.zeroize_bytes(mut buf)
+        if out_len.value > MAX_SECRET_BYTES {
+            fail .Unavailable
+        }
+        let big: Vec<u8> = Vec.filled(out_len.value, 0u8)
+        let big_len = SecSizeOut { value: 0 }
+        let big_slice = big.items.slice_mut(0, out_len.value)
+        let rc2 = WinDpapiFfi.unprotect(input, mut big_slice, mut big_len)
+        if rc2 != OS_SEC_OK {
+            arahkan.domain.zeroize_bytes(mut big)
+            fail map_dpapi_rc(rc2)
+        }
+        let out = big.view_of()[0..big_len.value].to_vec()
+        arahkan.domain.zeroize_bytes(mut big)
+        return out
+    }
+    if rc != OS_SEC_OK {
+        arahkan.domain.zeroize_bytes(mut buf)
+        fail map_dpapi_rc(rc)
+    }
+    let out = buf.view_of()[0..out_len.value].to_vec()
+    arahkan.domain.zeroize_bytes(mut buf)
+    out
+}
+
+pub fn windows_dpapi_get(
+    vault_dir: str,
+    secret_ref: str,
+) -> arahkan.domain.SecretBytes needs { std.sys.Fs, WinDpapiFfi } fails { arahkan.gateway.SecretError } {
+    if !(std.os.target() is .Windows) {
+        fail .Unavailable
+    }
+    if secret_ref.trim_view().is_empty() || vault_dir.trim_view().is_empty() {
+        fail .InvalidRef
+    }
+    let path = std.path.join(vault_dir, dpapi_filename(secret_ref))
+    let blob = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, MAX_SECRET_BYTES + 4096)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                fail .NotFound
+            }
+            fail .AccessDenied
+        }
+    }
+    let pt = dpapi_unprotect_bytes(blob.view_of())?
+    arahkan.domain.SecretBytes.from_bytes(move pt)
+}
+
+pub fn windows_dpapi_put(
+    vault_dir: str,
+    secret_ref: str,
+    move secret: arahkan.domain.SecretBytes,
+) needs { std.sys.Fs, WinDpapiFfi } fails { arahkan.gateway.SecretError } {
+    defer arahkan.domain.SecretBytes.zeroize(move secret)
+    if !(std.os.target() is .Windows) {
+        fail .Unavailable
+    }
+    if secret_ref.trim_view().is_empty() || vault_dir.trim_view().is_empty() {
+        fail .InvalidRef
+    }
+    try {
+        std.sys.Fs.make_dir_all(vault_dir)?
+    } catch {
+        std.sys.IoError { .. } => fail .AccessDenied
+    }
+    let blob = dpapi_protect_bytes(secret.as_bytes())?
+    let path = std.path.join(vault_dir, dpapi_filename(secret_ref))
+    try {
+        std.sys.Fs.write(path, blob)?
+    } catch {
+        std.sys.IoError { .. } => fail .AccessDenied
+    }
+}
+
+pub fn windows_dpapi_delete(
+    vault_dir: str,
+    secret_ref: str,
+) needs { std.sys.Fs } fails { arahkan.gateway.SecretError } {
+    if !(std.os.target() is .Windows) {
+        fail .Unavailable
+    }
+    if secret_ref.trim_view().is_empty() || vault_dir.trim_view().is_empty() {
+        fail .InvalidRef
+    }
+    let path = std.path.join(vault_dir, dpapi_filename(secret_ref))
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                fail .NotFound
+            }
+            fail .AccessDenied
+        }
+    }
+}

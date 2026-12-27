@@ -103,6 +103,7 @@ pub struct GatewayConfig {
     pub host: str = DEFAULT_BIND_HOST
     pub port: u16 = DEFAULT_BIND_PORT
     pub default_profile: RouteProfile = .Balanced
+    pub custom_ca_bundle: Option<str> = .None
     pub providers: Vec<ProviderConfig> = []
     pub accounts: Vec<UpstreamAccountConfig> = []
     pub routes: Vec<RouteConfig> = []
@@ -647,8 +648,9 @@ pub fn parse_config(text: str) -> GatewayConfig fails { ConfigError } {
     let host = DEFAULT_BIND_HOST.clone()
     let port: u16 = DEFAULT_BIND_PORT
     let default_profile: RouteProfile = .Balanced
+    let custom_ca_bundle: Option<str> = .None
     if doc.get("gateway") is .Some(gw_val) {
-        reject_unknown_keys(gw_val, ["host", "port", "default_profile"], "gateway")?
+        reject_unknown_keys(gw_val, ["host", "port", "default_profile", "custom_ca_bundle"], "gateway")?
         let parsed_host = optional_str(gw_val, "host", DEFAULT_BIND_HOST, "gateway.host")?
         let _ = parse_bind_ipv4(parsed_host)?
         host = parsed_host.trim()
@@ -665,9 +667,13 @@ pub fn parse_config(text: str) -> GatewayConfig fails { ConfigError } {
         }
         let prof_raw = optional_str(gw_val, "default_profile", "balanced", "gateway.default_profile")?
         default_profile = parse_profile(prof_raw, "gateway.default_profile")?
+        if gw_val.get("custom_ca_bundle") is .Some(_) {
+            let ca_path = require_str(gw_val, "custom_ca_bundle", "gateway.custom_ca_bundle")?
+            custom_ca_bundle = .Some(ca_path.trim())
+        }
     }
     let providers = parse_providers(doc)?
     let accounts = parse_accounts(doc, providers)?
     let routes = parse_routes(doc, accounts)?
-    GatewayConfig { host, port, default_profile, providers, accounts, routes }
+    GatewayConfig { host, port, default_profile, custom_ca_bundle, providers, accounts, routes }
 }

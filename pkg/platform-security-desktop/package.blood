@@ -1,0 +1,30 @@
+Package {
+    name: "arahkan.platform_security_desktop"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    ffi: Ffi {
+        symbols: [
+            "arahkan_macos_keychain_*"
+            "arahkan_win_dpapi_*"
+            "arahkan_linux_libsecret_*"
+        ]
+        macos: Link {
+            c_sources: ["c/macos_keychain.c"]
+            frameworks: ["Security", "CoreFoundation"]
+        }
+        windows: Link {
+            c_sources: ["c/windows_dpapi.c"]
+            libs: ["crypt32", "advapi32"]
+        }
+        linux: Link {
+            c_sources: ["c/linux_libsecret.c"]
+            libs: ["dl"]
+        }
+    }
+    deps: [
+        Dep { name: "arahkan.domain", caps: [] }
+        Dep { name: "arahkan.gateway", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "arahkan.tls_ffi", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

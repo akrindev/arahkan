@@ -1,0 +1,363 @@
+namespace arahkan.platform_security_desktop
+
+priv fn make_large_secret(len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len {
+        out.push(('a' + (i % 26).to_u8()))
+    }
+    out
+}
+
+@tag("native")
+test "AeadFileVault round-trips, overwrites, deletes, handles >4KiB, and rejects tamper and wrong key" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, arahkan.tls_ffi.TlsFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("arahkan-vault-")?
+        defer { tmp.close() ?? () }
+        let vault_path = std.path.join(tmp.path(), "secrets.vault")
+        let key1 = std.bytes.of_str("master-key-alpha-0123456789abcdef")
+        let key2 = std.bytes.of_str("master-key-wrong-0123456789abcdef")
+
+        aead_vault_put(vault_path, key1, "openai:primary", arahkan.domain.SecretBytes.from_str("sk-v1"))?
+        {
+            let got = aead_vault_get(vault_path, key1, "openai:primary")?
+            defer arahkan.domain.SecretBytes.zeroize(move got)
+            assert got.to_str()? == "sk-v1"
+        }
+
+        // Overwrite with > 4 KiB payload (exceeds Windows CredWriteW 2,560-byte limit too).
+        let big = make_large_secret(4096)
+        aead_vault_put(vault_path, key1, "openai:primary", arahkan.domain.SecretBytes.from_bytes(big.clone()))?
+        {
+            let got = aead_vault_get(vault_path, key1, "openai:primary")?
+            defer arahkan.domain.SecretBytes.zeroize(move got)
+            assert got.as_bytes() == big.view_of()
+        }
+
+        // Wrong master key fails closed with AccessDenied.
+        match (try aead_vault_get(vault_path, key2, "openai:primary")) {
+            .Err(.AccessDenied) => ()
+            .Err(_) => assert false
+            .Ok(s) => {
+                arahkan.domain.SecretBytes.zeroize(move s)
+                assert false
+            }
+        }
+
+        // Delete removes entry; second delete returns NotFound.
+        aead_vault_delete(vault_path, key1, "openai:primary")?
+        match (try aead_vault_get(vault_path, key1, "openai:primary")) {
+            .Err(.NotFound) => ()
+            .Err(_) => assert false
+            .Ok(s) => {
+                arahkan.domain.SecretBytes.zeroize(move s)
+                assert false
+            }
+        }
+        assert (try aead_vault_delete(vault_path, key1, "openai:primary")) == .Err(.NotFound)
+
+        // Tamper ciphertext byte -> AccessDenied.
+        aead_vault_put(vault_path, key1, "openai:tamper", arahkan.domain.SecretBytes.from_str("sk-intact"))?
+        let raw = std.sys.Fs.read(vault_path)?
+        assert raw.len() > 40
+        raw[raw.len() - 1] = raw[raw.len() - 1] ^ 0x40u8
+        std.sys.Fs.write(vault_path, raw)?
+        match (try aead_vault_get(vault_path, key1, "openai:tamper")) {
+            .Err(.AccessDenied) => ()
+            .Err(_) => assert false
+            .Ok(s) => {
+                arahkan.domain.SecretBytes.zeroize(move s)
+                assert false
+            }
+        }
+
+        // Oversized vault update fails cleanly without overwriting existing entries.
+        let bounded_path = std.path.join(tmp.path(), "bounded.vault")
+        aead_vault_put(bounded_path, key1, "keep", arahkan.domain.SecretBytes.from_str("sk-keep"))?
+        let huge = make_large_secret(4 * 1024 * 1024)
+        match (try aead_vault_put(bounded_path, key1, "huge", arahkan.domain.SecretBytes.from_bytes(move huge))) {
+            .Err(.Unavailable) => ()
+            _ => assert false
+        }
+        {
+            let kept = aead_vault_get(bounded_path, key1, "keep")?
+            defer arahkan.domain.SecretBytes.zeroize(move kept)
+            assert kept.to_str()? == "sk-keep"
+        }
+    }
+}
+
+@target(os: "linux") @tag("native")
+test "AeadFileVault enforces POSIX 0o600 permissions and rejects 0o644 fail-closed" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, arahkan.tls_ffi.TlsFfi, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("arahkan-vault-mode-")?
+        defer { tmp.close() ?? () }
+        let vault_path = std.path.join(tmp.path(), "mode.vault")
+        let key = std.bytes.of_str("master-key-mode-0123456789abcdef")
+
+        aead_vault_put(vault_path, key, "acct:1", arahkan.domain.SecretBytes.from_str("sk-mode"))?
+        let st = std.sys.Fs.stat(vault_path)?
+        assert (st.mode & 0o077u16) == 0u16
+
+        let fd = std.sys.Fs.open(vault_path, .ReadWrite)?
+        let raw_fd = fd.borrow().raw_fd()
+        let chmod_res = try std.os.fchmod(raw_fd, 0o644u32)
+        std.sys.Fs.close_quiet(move fd)
+        chmod_res?
+
+        match (try aead_vault_get(vault_path, key, "acct:1")) {
+            .Err(.AccessDenied) => ()
+            .Err(_) => assert false
+            .Ok(s) => {
+                arahkan.domain.SecretBytes.zeroize(move s)
+                assert false
+            }
+        }
+    }
+}
+
+@tag("native")
+test "SecretStore.Platform resolves env:, *_FILE, file: fail-closed and zeroizes SecretBytes" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, arahkan.tls_ffi.TlsFfi, MacosKeychainFfi, WinDpapiFfi, LinuxLibSecretFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("arahkan-sec-env-")?
+        defer { tmp.close() ?? () }
+        let env_file_path = std.path.join(tmp.path(), "env_secret.txt")
+        let direct_file_path = std.path.join(tmp.path(), "direct.txt")
+        let missing_file_path = std.path.join(tmp.path(), "missing.txt")
+        std.sys.Fs.write(env_file_path, std.bytes.of_str("sk-from-var-file\n"))?
+        std.sys.Fs.write(direct_file_path, std.bytes.of_str("sk-from-direct-file\r\n"))?
+
+        let toml_doc = r#"
+[[providers]]
+id = "openai"
+dialect = "openai_chat"
+base_url = "https://api.openai.com"
+auth_kind = "bearer"
+
+[[accounts]]
+id = "a1"
+provider = "openai"
+secret_ref = "env:ARAHKAN_DIRECT_ENV"
+
+[[accounts]]
+id = "a2"
+provider = "openai"
+secret_ref = "env:ARAHKAN_FILE_ENV"
+"#
+        let cfg = arahkan.domain.parse_config(toml_doc)?
+        std.sys.Env.TestControl.set("ARAHKAN_DIRECT_ENV", "sk-direct-env")
+        std.sys.Env.TestControl.set("ARAHKAN_FILE_ENV_FILE", env_file_path)
+
+        let sec_cfg = resolve_platform_secret_config(cfg)
+        provide { SecretStore.Platform(move sec_cfg) } {
+            {
+                let s1 = arahkan.gateway.SecretStore.get("env:ARAHKAN_DIRECT_ENV")?
+                defer arahkan.domain.SecretBytes.zeroize(move s1)
+                assert s1.to_str()? == "sk-direct-env"
+            }
+            {
+                let s2 = arahkan.gateway.SecretStore.get("env:ARAHKAN_FILE_ENV")?
+                defer arahkan.domain.SecretBytes.zeroize(move s2)
+                assert s2.to_str()? == "sk-from-var-file"
+            }
+            {
+                let s3 = arahkan.gateway.SecretStore.get("file:$direct_file_path")?
+                defer arahkan.domain.SecretBytes.zeroize(move s3)
+                assert s3.to_str()? == "sk-from-direct-file"
+            }
+            match (try arahkan.gateway.SecretStore.get("file:$missing_file_path")) {
+                .Err(.NotFound) => ()
+                .Err(_) => assert false
+                .Ok(s) => {
+                    arahkan.domain.SecretBytes.zeroize(move s)
+                    assert false
+                }
+            }
+            match (try arahkan.gateway.SecretStore.put("env:ARAHKAN_DIRECT_ENV", arahkan.domain.SecretBytes.from_str("nope"))) {
+                .Err(.Unavailable) => ()
+                _ => assert false
+            }
+            for bad_ref in ["env:", "env:   ", "file:", "file:   "] {
+                match (try arahkan.gateway.SecretStore.get(bad_ref)) {
+                    .Err(.InvalidRef) => ()
+                    .Err(_) => assert false
+                    .Ok(s) => {
+                        arahkan.domain.SecretBytes.zeroize(move s)
+                        assert false
+                    }
+                }
+                match (try arahkan.gateway.SecretStore.put(bad_ref, arahkan.domain.SecretBytes.from_str("x"))) {
+                    .Err(.InvalidRef) => ()
+                    _ => assert false
+                }
+                match (try arahkan.gateway.SecretStore.delete(bad_ref)) {
+                    .Err(.InvalidRef) => ()
+                    _ => assert false
+                }
+            }
+        }
+    }
+}
+
+@target(os: "linux") @tag("native")
+test "Linux SecretStore.Platform probes libsecret via dlopen and falls back headless to AEAD vault or Unavailable" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, arahkan.tls_ffi.TlsFfi, MacosKeychainFfi, WinDpapiFfi, LinuxLibSecretFfi } {
+        let _ = probe_libsecret_available()
+
+        // Invalid refs fail closed at the C/dlopen boundary without touching a keyring daemon.
+        let nul_ref: [u8; 3] = ['a', 0u8, 'b']
+        let scratch: Vec<u8> = Vec.filled(16, 0u8)
+        let out_slice = scratch.items.slice_mut(0, 16)
+        let out_len = SecSizeOut { value: 0 }
+        assert LinuxLibSecretFfi.get("", mut out_slice, mut out_len) < 0
+        assert LinuxLibSecretFfi.get(nul_ref, mut out_slice, mut out_len) < 0
+        assert LinuxLibSecretFfi.put("", b"val") < 0
+        assert LinuxLibSecretFfi.put(nul_ref, b"val") < 0
+        assert LinuxLibSecretFfi.delete("") < 0
+        assert LinuxLibSecretFfi.delete(nul_ref) < 0
+
+        // Headless calls (no DBus session) fail closed with Unavailable.
+        match (try linux_libsecret_get(false, "acct:1")) {
+            .Err(.Unavailable) => ()
+            .Err(_) => assert false
+            .Ok(s) => {
+                arahkan.domain.SecretBytes.zeroize(move s)
+                assert false
+            }
+        }
+        assert (try linux_libsecret_put(false, "acct:1", arahkan.domain.SecretBytes.from_str("v"))) is .Err(.Unavailable)
+        assert (try linux_libsecret_delete(false, "acct:1")) is .Err(.Unavailable)
+
+        // Without DBus or vault -> fail closed Unavailable.
+        let bare = PlatformSecretConfig { has_dbus_session: false }
+        provide { SecretStore.Platform(move bare) } {
+            match (try arahkan.gateway.SecretStore.get("openai:headless")) {
+                .Err(.Unavailable) => ()
+                .Err(_) => assert false
+                .Ok(s) => {
+                    arahkan.domain.SecretBytes.zeroize(move s)
+                    assert false
+                }
+            }
+        }
+
+        // Partial vault config fails closed instead of switching backends.
+        let partial = PlatformSecretConfig {
+            vault_path: .Some("/tmp/unused-partial.vault"),
+            vault_key: .None,
+            has_dbus_session: true,
+        }
+        provide { SecretStore.Platform(move partial) } {
+            match (try arahkan.gateway.SecretStore.get("openai:partial")) {
+                .Err(.Unavailable) => ()
+                .Err(_) => assert false
+                .Ok(s) => {
+                    arahkan.domain.SecretBytes.zeroize(move s)
+                    assert false
+                }
+            }
+        }
+
+        // Explicit vault stays authoritative across restarts even if DBus availability toggles.
+        let tmp = std.r#test.TempDir.with_prefix("arahkan-headless-")?
+        defer { tmp.close() ?? () }
+        let vault_path = std.path.join(tmp.path(), "headless.vault")
+        let master = std.bytes.of_str("headless-vault-key-0123456789abc")
+
+        let inst1 = PlatformSecretConfig {
+            vault_path: .Some(vault_path.clone()),
+            vault_key: .Some(master.clone()),
+            has_dbus_session: false,
+        }
+        provide { SecretStore.Platform(move inst1) } {
+            arahkan.gateway.SecretStore.put("openai:headless", arahkan.domain.SecretBytes.from_str("v1"))?
+            arahkan.gateway.SecretStore.put("openai:headless", arahkan.domain.SecretBytes.from_str("v2"))?
+        }
+
+        let inst2 = PlatformSecretConfig {
+            vault_path: .Some(vault_path.clone()),
+            vault_key: .Some(master.clone()),
+            has_dbus_session: true,
+        }
+        provide { SecretStore.Platform(move inst2) } {
+            let got = arahkan.gateway.SecretStore.get("openai:headless")?
+            defer arahkan.domain.SecretBytes.zeroize(move got)
+            assert got.to_str()? == "v2"
+            arahkan.gateway.SecretStore.delete("openai:headless")?
+        }
+
+        let inst3 = PlatformSecretConfig {
+            vault_path: .Some(vault_path),
+            vault_key: .Some(master),
+            has_dbus_session: false,
+        }
+        provide { SecretStore.Platform(move inst3) } {
+            match (try arahkan.gateway.SecretStore.get("openai:headless")) {
+                .Err(.NotFound) => ()
+                .Err(_) => assert false
+                .Ok(s) => {
+                    arahkan.domain.SecretBytes.zeroize(move s)
+                    assert false
+                }
+            }
+        }
+    }
+}
+
+@target(os: "windows") @tag("native")
+test "Windows DPAPI stores and restores 4096-byte secret across CredWriteW ceiling" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, WinDpapiFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("arahkan-dpapi-")?
+        defer { tmp.close() ?? () }
+        let big = make_large_secret(4096)
+        windows_dpapi_put(tmp.path(), "oauth:large-bundle", arahkan.domain.SecretBytes.from_bytes(big.clone()))?
+        {
+            let got = windows_dpapi_get(tmp.path(), "oauth:large-bundle")?
+            defer arahkan.domain.SecretBytes.zeroize(move got)
+            assert got.as_bytes() == big.view_of()
+        }
+        windows_dpapi_delete(tmp.path(), "oauth:large-bundle")?
+        match (try windows_dpapi_get(tmp.path(), "oauth:large-bundle")) {
+            .Err(.NotFound) => ()
+            .Err(_) => assert false
+            .Ok(s) => {
+                arahkan.domain.SecretBytes.zeroize(move s)
+                assert false
+            }
+        }
+    }
+}
+
+@target(os: "macos") @tag("native")
+test "macOS Keychain put/get/delete round-trips with entitlement fallback" {
+    provide { MacosKeychainFfi } {
+        // Deterministic FFI input validation executes unconditionally before Security.framework.
+        let nul_ref: [u8; 3] = ['a', 0u8, 'b']
+        let scratch: Vec<u8> = Vec.filled(16, 0u8)
+        let out_slice = scratch.items.slice_mut(0, 16)
+        let out_len = SecSizeOut { value: 0 }
+        assert MacosKeychainFfi.get("", mut out_slice, mut out_len) < 0
+        assert MacosKeychainFfi.get(nul_ref, mut out_slice, mut out_len) < 0
+        assert MacosKeychainFfi.put("", b"val") < 0
+        assert MacosKeychainFfi.put(nul_ref, b"val") < 0
+        assert MacosKeychainFfi.delete("") < 0
+        assert MacosKeychainFfi.delete(nul_ref) < 0
+
+        let ref_name = "arahkan-test-kc-${std.perf.now_ns()}"
+        macos_keychain_put(ref_name, arahkan.domain.SecretBytes.from_str("sk-macos-test"))?
+        defer { let _ = try macos_keychain_delete(ref_name) }
+        {
+            let got = macos_keychain_get(ref_name)?
+            defer arahkan.domain.SecretBytes.zeroize(move got)
+            assert got.to_str()? == "sk-macos-test"
+        }
+        macos_keychain_delete(ref_name)?
+        match (try macos_keychain_get(ref_name)) {
+            .Err(.NotFound) => ()
+            .Err(_) => assert false
+            .Ok(s) => {
+                arahkan.domain.SecretBytes.zeroize(move s)
+                assert false
+            }
+        }
+    }
+}

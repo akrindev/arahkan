@@ -1,0 +1,216 @@
+namespace arahkan.gateway
+
+@derive(Copy, Eq, Show)
+pub enum TlsAlpn {
+    None
+    Http1_1
+    H2
+}
+
+@derive(Copy, Eq, Show)
+pub enum TlsError {
+    BadServerName
+    InvalidCaBundle
+    HandshakeFailed
+    CertVerifyFailed
+    ReadFailed
+    WriteFailed
+    Closed
+    NotConfigured
+}
+
+@derive(Eq, Show)
+pub struct TlsConfig {
+    pub custom_ca_bundle: Option<str> = .None
+    pub allow_h2: bool = true
+}
+
+// Linear TLS connection handle wrapping an opaque native handle (0 for in-memory test doubles)
+// alongside the owned underlying transport socket descriptor.
+pub linear struct TlsSession {
+    priv handle: u64
+    priv fd: std.os.Fd
+    priv negotiated: TlsAlpn
+    priv closed: bool
+}
+
+pub fn TlsSession.from_opaque(handle: u64, move fd: std.os.Fd, negotiated: TlsAlpn) -> TlsSession {
+    TlsSession { handle, fd, negotiated, closed: false }
+}
+
+pub fn TlsSession.handle(session: TlsSession) -> u64 {
+    session.handle
+}
+
+pub fn TlsSession.alpn(session: TlsSession) -> TlsAlpn {
+    session.negotiated
+}
+
+pub fn TlsSession.is_closed(session: TlsSession) -> bool {
+    session.closed
+}
+
+pub fn TlsSession.set_alpn(mut session: TlsSession, negotiated: TlsAlpn) {
+    session.negotiated = negotiated
+}
+
+pub fn TlsSession.set_closed(mut session: TlsSession, closed: bool) {
+    session.closed = closed
+}
+
+pub fn TlsSession.recv_upto(
+    session: TlsSession,
+    mut into: std.bytes.Bytes,
+    max_bytes: u64,
+) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.recv_upto(session.fd, mut into, max_bytes)?
+}
+
+pub fn TlsSession.send(
+    session: TlsSession,
+    data: [u8],
+) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(session.fd, data)?
+}
+
+pub fn TlsSession.into_raw_parts(move session: TlsSession) -> (u64, std.os.Fd, TlsAlpn) {
+    let TlsSession { handle, fd, negotiated, .. } = move session
+    (handle, move fd, negotiated)
+}
+
+pub fn TlsSession.take_fd_and_close(move session: TlsSession) -> u64 needs { std.sys.Net } {
+    let TlsSession { handle, fd, .. } = move session
+    std.sys.Net.close_quiet(move fd)
+    handle
+}
+
+pub shareable service TlsTransport {
+    fn connect(move fd: std.os.Fd, server_name: str, config: TlsConfig) -> TlsSession fails { TlsError }
+    fn read(mut session: TlsSession, mut out: std.bytes.Bytes, max_bytes: u64) -> u64 fails { TlsError }
+    fn write_all(mut session: TlsSession, data: [u8]) fails { TlsError }
+    fn alpn(session: TlsSession) -> TlsAlpn
+    fn close(move session: TlsSession)
+}
+
+pub layer TlsTransport.Disabled: TlsTransport needs { std.sys.Net } {
+    fn connect(move fd: std.os.Fd, _server_name: str, _config: TlsConfig) -> TlsSession fails { TlsError } {
+        std.sys.Net.close_quiet(move fd)
+        fail .NotConfigured
+    }
+
+    fn read(mut _session: TlsSession, mut _out: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { TlsError } {
+        fail .NotConfigured
+    }
+
+    fn write_all(mut _session: TlsSession, _data: [u8]) fails { TlsError } {
+        fail .NotConfigured
+    }
+
+    fn alpn(session: TlsSession) -> TlsAlpn {
+        session.alpn()
+    }
+
+    fn close(move session: TlsSession) {
+        let _ = TlsSession.take_fd_and_close(move session)
+    }
+}
+
+@derive(Eq, Show)
+pub struct MemoryTlsPolicy {
+    pub untrusted_hosts: Vec<str> = []
+    pub handshake_fail_hosts: Vec<str> = []
+    pub custom_ca_hosts: Vec<str> = []
+    pub expected_ca_bundle: Option<str> = .None
+    pub invalid_ca_bundles: Vec<str> = []
+    pub negotiated_alpn: TlsAlpn = .Http1_1
+}
+
+priv fn contains_host(hosts: [str], target: str) -> bool {
+    for h in hosts {
+        if h.eq_ignore_ascii_case(target) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn contains_exact(items: [str], target: str) -> bool {
+    for item in items {
+        if item == target {
+            return true
+        }
+    }
+    false
+}
+
+// Deterministic in-memory TLS test double over std.sys.Net / std.sim.SimNet sockets.
+// Models SNI validation, CA bundle policy checks, ALPN negotiation, and byte streaming.
+pub layer TlsTransport.Memory(policy: MemoryTlsPolicy): TlsTransport needs { std.sys.Net } {
+    fn connect(move fd: std.os.Fd, server_name: str, config: TlsConfig) -> TlsSession fails { TlsError } {
+        errdefer std.sys.Net.close_quiet(move fd)
+        let host = server_name.trim_view()
+        if host.is_empty() {
+            fail .BadServerName
+        }
+        if config.custom_ca_bundle is .Some(bundle) {
+            if bundle.trim_view().is_empty() || contains_exact(policy.invalid_ca_bundles, bundle) {
+                fail .InvalidCaBundle
+            }
+        }
+        if contains_host(policy.handshake_fail_hosts, host) {
+            fail .HandshakeFailed
+        }
+        if contains_host(policy.untrusted_hosts, host) {
+            fail .CertVerifyFailed
+        }
+        if contains_host(policy.custom_ca_hosts, host) {
+            let ca_ok = match (config.custom_ca_bundle, policy.expected_ca_bundle) {
+                (.Some(got), .Some(want)) => got == want
+                (.Some(got), .None) => !got.trim_view().is_empty()
+                (.None, _) => false
+            }
+            if !ca_ok {
+                fail .CertVerifyFailed
+            }
+        }
+        let alpn: TlsAlpn = match policy.negotiated_alpn {
+            .H2 => if config.allow_h2 { .H2 } else { .Http1_1 }
+            other => other
+        }
+        TlsSession.from_opaque(0, move fd, alpn)
+    }
+
+    fn read(mut session: TlsSession, mut out: std.bytes.Bytes, max_bytes: u64) -> u64 fails { TlsError } {
+        if session.is_closed() {
+            fail .Closed
+        }
+        try {
+            TlsSession.recv_upto(session, mut out, max_bytes)?
+        } catch {
+            std.sys.IoError { .. } => fail .ReadFailed
+        }
+    }
+
+    fn write_all(mut session: TlsSession, data: [u8]) fails { TlsError } {
+        if session.is_closed() {
+            fail .Closed
+        }
+        if data.is_empty() {
+            return
+        }
+        try {
+            TlsSession.send(session, data)?
+        } catch {
+            std.sys.IoError { .. } => fail .WriteFailed
+        }
+    }
+
+    fn alpn(session: TlsSession) -> TlsAlpn {
+        session.alpn()
+    }
+
+    fn close(move session: TlsSession) {
+        session.set_closed(true)
+        let _ = TlsSession.take_fd_and_close(move session)
+    }
+}
