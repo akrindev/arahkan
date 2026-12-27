@@ -14,7 +14,8 @@ pub enum BudgetGateDecision {
 
 /// Per-Gateway hot state. The HTTP exchange, polling task and timer share one
 /// view. Background network, ledger, widget, and reactor I/O run outside the state lock.
-/// Control Plane edits hold the lock through their durable write and sequence commit.
+/// Control Plane edits claim the config generation under the lock, run secret,
+/// file, router, and OAuth I/O outside it, then commit under the lock.
 pub shareable service QuotaRuntime default QuotaRuntime.Off {
     fn control(meta: http.RequestMeta, req: http.Request) -> http.Outcome
     fn control_read(_meta: http.RequestMeta, _req: http.Request) -> http.Outcome {
@@ -119,6 +120,8 @@ priv struct HeadroomSync {
 
 priv struct QuotaState {
     priv config: arahkan.domain.GatewayConfig
+    priv config_gen: u64 = 0
+    priv config_pending: bool = false
     priv catalog: Map<str, Vec<arahkan.domain.RoutingModel>>
     priv engine: arahkan.quota.EngineState
     priv poll_scheduler: arahkan.quota.PollSchedulerState
@@ -846,6 +849,10 @@ priv fn quota_control_read(
     .Reply(response)
 }
 
+priv fn release_config_claim(state: std.sync.Mutex<QuotaState>) {
+    std.sync.Mutex.with(state, { mut st => st.config_pending = false })
+}
+
 pub layer QuotaRuntime.Live(
     config: arahkan.domain.GatewayConfig,
     move router: RouterRuntime,
@@ -1116,31 +1123,57 @@ pub layer QuotaRuntime.Live(
     ) -> ControlConfigResult {
         // Fail closed: an edit that cannot be persisted must not apply
         // live and silently vanish on restart.
-        if path.is_none() { return .NotPersistent }
+        let .Some(file) = path else { return .NotPersistent }
         let now = wall_ms()
-        let result: Result<ObsCommit, ControlConfigResult> = std.sync.Mutex.with(state, { mut st =>
-            let latest = st.ring.latest_seq()
-            if expected is .Some(seq) && seq != latest { return .Err(.Conflict(latest)) }
-            if !secret_ref.is_empty() {
-                if (try SecretStore.put(secret_ref, arahkan.domain.SecretBytes.from_str(secret_text))).is_err() {
-                    return .Err(.SecretUnavailable)
-                }
+        // Claim the current config generation under the state lock. While a
+        // claim is held, readers proceed but a concurrent edit conflicts
+        // instead of overwriting this edit or its persisted file.
+        let claim: Result<(arahkan.domain.GatewayConfig, u64), ControlConfigResult> =
+            std.sync.Mutex.with(state, { mut st =>
+                let latest = st.ring.latest_seq()
+                if expected is .Some(seq) && seq != latest { return .Err(.Conflict(latest)) }
+                if st.config_pending { return .Err(.Conflict(latest)) }
+                st.config_pending = true
+                .Ok((st.config.clone(), st.config_gen))
+            })
+        let (base, gen) = match move claim {
+            .Err(error) => return error
+            .Ok(claimed) => claimed
+        }
+        // Secret and file I/O run outside the state lock.
+        if !secret_ref.is_empty() {
+            if (try SecretStore.put(secret_ref, arahkan.domain.SecretBytes.from_str(secret_text))).is_err() {
+                release_config_claim(state)
+                return .SecretUnavailable
             }
-            if path is .Some(file) {
-                if (try persist_config_toml(file, toml)).is_err() {
-                    if !secret_ref.is_empty() { SecretStore.delete(secret_ref) ?? () }
-                    return .Err(.ConfigUnavailable)
-                }
+        }
+        if (try persist_config_toml(file, toml)).is_err() {
+            if !secret_ref.is_empty() { SecretStore.delete(secret_ref) ?? () }
+            release_config_claim(state)
+            return .ConfigUnavailable
+        }
+        let catalog: Option<Map<str, Vec<arahkan.domain.RoutingModel>>> =
+            if base.providers != next.providers {
+                .Some(arahkan.quota.routing_catalog(feed, next))
+            } else {
+                .None
+            }
+        let profile_changed = base.default_profile != next.default_profile
+        let oauth_changed = base.accounts != next.accounts || base.providers != next.providers
+        // Commit under the lock, guarded by the claimed generation so a
+        // superseded edit can never overwrite a newer live config.
+        let commit: Result<ObsCommit, ControlConfigResult> = std.sync.Mutex.with(state, { mut st =>
+            if st.config_gen != gen || !st.config_pending {
+                return .Err(.Conflict(st.ring.latest_seq()))
             }
             if st.config.privacy_mode != next.privacy_mode {
                 st.ring.discard_replay()
             }
-            if st.config.default_profile != next.default_profile {
+            if profile_changed {
                 st.profile = next.default_profile
-                std.sync.Mutex.with(router_slot, { rt => rt.set_profile(next.default_profile) })
             }
-            if st.config.providers != next.providers {
-                st.catalog = arahkan.quota.routing_catalog(feed, next)
+            if catalog is .Some(next_catalog) {
+                st.catalog = next_catalog.clone()
             }
             if st.config.accounts != next.accounts {
                 for old in st.config.accounts {
@@ -1160,19 +1193,29 @@ pub layer QuotaRuntime.Live(
             if st.config.accounts != next.accounts || st.config.routes != next.routes || st.config.tier_pools != next.tier_pools {
                 seed_config_windows(mut st.engine, next, feed, st.catalog, now)
             }
-            if st.config.accounts != next.accounts || st.config.providers != next.providers {
-                OAuthRuntime.configure(next)
-            }
             st.config = next.clone()
+            st.config_gen += 1
             .Ok(control_snapshot_commit(mut st, now, event))
         })
-        match move result {
-            .Err(error) => error
-            .Ok(commit) => {
-                publish_quota_outputs(state, output, commit.widget_bytes, commit.sse_record)
-                .Applied
+        let commit = match move commit {
+            .Err(error) => {
+                release_config_claim(state)
+                return error
             }
+            .Ok(obs) => obs
         }
+        // Router and OAuth updates run outside the state lock but before the
+        // claim is released, so a later edit cannot configure them first and
+        // then be overwritten by this edit's older view.
+        if profile_changed {
+            std.sync.Mutex.with(router_slot, { rt => rt.set_profile(next.default_profile) })
+        }
+        if oauth_changed {
+            OAuthRuntime.configure(next)
+        }
+        release_config_claim(state)
+        publish_quota_outputs(state, output, commit.widget_bytes, commit.sse_record)
+        .Applied
     }
 
     fn switch_profile(profile: arahkan.domain.RouteProfile) {

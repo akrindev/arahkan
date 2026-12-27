@@ -330,3 +330,79 @@ test "QuotaRuntime.Live subscribes to active http.SseHub without holding mutex a
         }
     }
 }
+
+@tag("native")
+test "QuotaRuntime config apply does not hold the state lock across SecretStore I/O" {
+    let cfg = quota_test_config()?
+    let first = cfg.clone()
+    first.privacy_mode = true
+    let second = cfg.clone()
+    second.budgets.global_monthly_usd = .Some("10.00")
+    let gate: std.sync.Shared<std.sync.Mutex<BlockingFlags>> = std.sync.Shared.new_mutex(BlockingFlags {})
+    defer std.sync.Shared.release_mutex<BlockingFlags>(move gate)
+    let reader_ch: std.sync.Channel<u64> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move reader_ch)
+    let reader_sink = reader_ch.sink()
+    defer std.sync.Sink.release(move reader_sink)
+    let second_ch: std.sync.Channel<ControlConfigResult> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move second_ch)
+    let second_sink = second_ch.sink()
+    defer std.sync.Sink.release(move second_sink)
+    let rt = RouterRuntime.from_config(cfg)
+    provide {
+        std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.MemFs,
+        SecretStore.Blocking(gate.share()),
+        UpstreamTransport.Memory(), OAuthRuntime.Off, OAuthLogin.Off,
+        arahkan.ledger.QuotaStore.Memory(), WidgetSnapshotSink.Memory(), http.SseHub.None,
+        QuotaRuntime.Live(cfg, move rt, arahkan.quota.compiled_in_limit_feed()),
+    } {
+            scope {
+                let apply_task = fork {
+                    QuotaRuntime.apply_control_config(
+                        first, .ConfigChanged, .None, .Some("arahkan.toml"),
+                        arahkan.domain.serialize_config_toml(first), "vault:new", "secret-value",
+                    )
+                }
+                let entered = false
+                for _ in 0..2_000_000 {
+                    if std.sync.Shared.with_mutex<BlockingFlags, bool>(gate, { flags => flags.entered }) {
+                        entered = true
+                        break
+                    }
+                }
+                let reader_task = fork {
+                    let view = QuotaRuntime.control_view(cfg)
+                    let _ = QuotaRuntime.routing_headroom("first", "gpt-4.1", wall_ms())
+                    let _ = QuotaRuntime.check_budget_before_dispatch("first", wall_ms())
+                    let sink = reader_sink.share()
+                    let _ = sink.send(view.seq)
+                    std.sync.Sink.release(move sink)
+                    view.seq
+                }
+                let reader_done = reader_ch.recv_timeout(5_000_000_000)
+                let second_task = fork {
+                    let result = QuotaRuntime.apply_control_config(
+                        second, .ConfigChanged, .None, .Some("arahkan.toml"),
+                        arahkan.domain.serialize_config_toml(second), "", "",
+                    )
+                    let sink = second_sink.share()
+                    let _ = sink.send(result)
+                    std.sync.Sink.release(move sink)
+                    result
+                }
+                let second_done = second_ch.recv_timeout(5_000_000_000)
+                std.sync.Shared.with_mutex<BlockingFlags, ()>(gate, { mut flags => flags.released = true })
+                let applied = std.tasks.Task.join_ok(move apply_task)
+                let _ = std.tasks.Task.join_ok(move reader_task)
+                let _ = std.tasks.Task.join_ok(move second_task)
+                assert entered
+                assert reader_done.is_ok()
+                assert second_done is .Ok(.Conflict(_))
+                assert applied == .Applied
+                let view = QuotaRuntime.control_view(cfg)
+                assert view.config.privacy_mode
+                assert view.config.budgets.global_monthly_usd.is_none()
+                assert arahkan.domain.parse_config(std.sys.Fs.read_text("arahkan.toml")?)?.privacy_mode
+            }
+    }
+}

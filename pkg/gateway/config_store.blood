@@ -114,3 +114,39 @@ pub fn persist_config_toml(path: str, toml: str) needs { std.sys.Fs } fails { st
     }
     fail std.sys.io(.Exists, target)
 }
+
+// Test seam: a SecretStore whose put blocks until the test releases the
+// gate, proving config apply holds no state lock across secret I/O.
+@derive(Copy)
+pub struct BlockingFlags {
+    pub entered: bool = false
+    pub released: bool = false
+}
+
+priv fn release_blocking_gate(move gate: std.sync.Shared<std.sync.Mutex<BlockingFlags>>) {
+    std.sync.Shared.release_mutex<BlockingFlags>(move gate)
+}
+
+pub layer SecretStore.Blocking(
+    move gate: std.sync.Shared<std.sync.Mutex<BlockingFlags>>,
+): SecretStore {
+    let gate: std.sync.Shared<std.sync.Mutex<BlockingFlags>> = move gate
+    defer release_blocking_gate(move gate)
+
+    fn get(_secret_ref: str) -> arahkan.domain.SecretBytes fails { SecretError } {
+        fail .NotFound
+    }
+    fn put(_secret_ref: str, move secret: arahkan.domain.SecretBytes) fails { SecretError } {
+        defer arahkan.domain.SecretBytes.zeroize(move secret)
+        std.sync.Shared.with_mutex<BlockingFlags, ()>(gate, { mut flags => flags.entered = true })
+        loop {
+            let released = std.sync.Shared.with_mutex<BlockingFlags, bool>(gate, { flags => flags.released })
+            if released {
+                break
+            }
+        }
+    }
+    fn delete(_secret_ref: str) fails { SecretError } {
+    }
+}
+
