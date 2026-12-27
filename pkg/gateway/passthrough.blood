@@ -1,0 +1,757 @@
+namespace arahkan.gateway
+
+pub struct DispatchResult {
+    pub response: http.Response
+    pub observation: Option<arahkan.domain.PassThroughObservation>
+}
+
+@derive(Copy)
+priv struct SseTailTracker {
+    priv b0: u8 = 0
+    priv b1: u8 = 0
+    priv b2: u8 = 0
+    priv b3: u8 = 0
+    priv len: u8 = 0
+}
+
+priv fn SseTailTracker.observe(mut t: SseTailTracker, chunk: [u8]) {
+    for b in chunk {
+        t.b0 = t.b1
+        t.b1 = t.b2
+        t.b2 = t.b3
+        t.b3 = b
+        if t.len < 4u8 {
+            t.len += 1u8
+        }
+    }
+}
+
+priv fn SseTailTracker.push_boundary(t: SseTailTracker, mut out: std.bytes.Bytes) {
+    if t.len == 0u8 {
+        return
+    }
+    let ends_blank = (t.len >= 2u8 && t.b2 == '\n' && t.b3 == '\n')
+        || (t.len >= 4u8 && t.b0 == '\r' && t.b1 == '\n' && t.b2 == '\r' && t.b3 == '\n')
+    if ends_blank {
+        return
+    }
+    if t.b3 == '\n' {
+        out.push_byte('\n')
+    } else {
+        out.push_str("\n\n")
+    }
+}
+
+pub linear struct ActiveSseStream {
+    pub route_name: str
+    pub provider_id: str
+    pub account_id: str
+    pub model_id: str
+    pub status: u16
+    pub content_type: str
+    pub response_headers: Vec<arahkan.domain.HeaderPair>
+    pub client_headers: Vec<arahkan.domain.HeaderPair>
+    priv stream: UpstreamStream
+    priv pending_first: Option<Vec<u8>>
+    priv sse_parser: http.SseParser
+    priv usage: arahkan.domain.TokenUsage
+    priv chunk_count: u64
+    priv tail: SseTailTracker
+    priv finished: bool
+}
+
+pub linear enum Decision {
+    Buffered(DispatchResult)
+    Streaming(ActiveSseStream)
+}
+
+priv fn openai_error_response(status: u16, err_type: str, code: str, message: str) -> http.Response {
+    http.Response {
+        status,
+        content_type: "application/json",
+        headers: "",
+        body: .Text(arahkan.protocol.encode_openai_error(err_type, code, message)),
+    }
+}
+
+priv fn is_sse_content_type(ct: str) -> bool {
+    let trimmed = ct.trim_view()
+    let prefix = "text/event-stream"
+    if trimmed.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        let a = trimmed.byte(i)
+        let b = prefix.byte(i)
+        let la = if a >= 'A' && a <= 'Z' { a + 32 } else { a }
+        if la != b {
+            return false
+        }
+    }
+    if trimmed.len() == prefix.len() {
+        return true
+    }
+    let next = trimmed.byte(prefix.len())
+    next == ';' || next == ' ' || next == '\t'
+}
+
+priv fn is_hop_by_hop_or_sensitive(name: str, connection_tokens: [str]) -> bool {
+    if name.eq_ignore_ascii_case("connection")
+        || name.eq_ignore_ascii_case("keep-alive")
+        || name.eq_ignore_ascii_case("proxy-authenticate")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("te")
+        || name.eq_ignore_ascii_case("trailer")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+        || name.eq_ignore_ascii_case("upgrade")
+        || name.eq_ignore_ascii_case("content-length")
+        || name.eq_ignore_ascii_case("content-type")
+        || name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("set-cookie")
+    {
+        return true
+    }
+    for tok in connection_tokens {
+        if name.eq_ignore_ascii_case(tok) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn collect_connection_tokens(upstream_headers: [arahkan.domain.HeaderPair]) -> Vec<str> {
+    let tokens: Vec<str> = []
+    for h in upstream_headers {
+        if !h.name.eq_ignore_ascii_case("connection") {
+            continue
+        }
+        for part in h.value.split(",") {
+            let tok = part.trim_view()
+            if !tok.is_empty() {
+                tokens.push(tok.to_owned())
+            }
+        }
+    }
+    tokens
+}
+
+priv fn build_client_header_pairs(
+    upstream_headers: [arahkan.domain.HeaderPair],
+    is_sse: bool,
+) -> Vec<arahkan.domain.HeaderPair> {
+    let conn_tokens = collect_connection_tokens(upstream_headers)
+    let pairs: Vec<arahkan.domain.HeaderPair> = []
+    let has_cache_control = false
+    let has_accel_buffering = false
+    for h in upstream_headers {
+        if is_hop_by_hop_or_sensitive(h.name, conn_tokens) {
+            continue
+        }
+        if !arahkan.domain.is_valid_header_name(h.name) || !arahkan.domain.is_valid_header_value(h.value) {
+            continue
+        }
+        if h.name.eq_ignore_ascii_case("cache-control") {
+            has_cache_control = true
+        }
+        if h.name.eq_ignore_ascii_case("x-accel-buffering") {
+            has_accel_buffering = true
+        }
+        pairs.push(h.clone())
+    }
+    if is_sse && !has_cache_control {
+        pairs.push(arahkan.domain.HeaderPair { name: "Cache-Control", value: "no-cache" })
+    }
+    if is_sse && !has_accel_buffering {
+        pairs.push(arahkan.domain.HeaderPair { name: "X-Accel-Buffering", value: "no" })
+    }
+    pairs
+}
+
+priv fn format_header_lines(pairs: [arahkan.domain.HeaderPair]) -> str {
+    let out = std.bytes.Bytes.new()
+    for h in pairs {
+        out.push_str(h.name)
+        out.push_str(": ")
+        out.push_str(h.value)
+        out.push_str("\r\n")
+    }
+    out.to_str() ?? ""
+}
+
+pub fn build_streaming_response_head(active: ActiveSseStream) -> http.ResponseHead {
+    let base = http.ResponseHead.new(active.status)
+    let head = try {
+        base.with_content_type(active.content_type)?
+    } catch {
+        http.InvalidHeader.EmptyName
+            | http.InvalidHeader.BadNameByte { .. }
+            | http.InvalidHeader.BadValueByte { .. }
+            | http.InvalidHeader.EmptyBearerToken => {
+            let fallback = http.ResponseHead.new(active.status)
+            try {
+                fallback.with_content_type("text/event-stream")?
+            } catch {
+                http.InvalidHeader.EmptyName
+                    | http.InvalidHeader.BadNameByte { .. }
+                    | http.InvalidHeader.BadValueByte { .. }
+                    | http.InvalidHeader.EmptyBearerToken => http.ResponseHead.new(active.status)
+            }
+        }
+    }
+    for h in active.client_headers {
+        let candidate = head.clone()
+        head = try {
+            candidate.with_added_header(h.name, h.value)?
+        } catch {
+            http.InvalidHeader.EmptyName
+                | http.InvalidHeader.BadNameByte { .. }
+                | http.InvalidHeader.BadValueByte { .. }
+                | http.InvalidHeader.EmptyBearerToken => head
+        }
+    }
+    head
+}
+
+priv fn is_gateway_managed_request_header(name: str) -> bool {
+    name.eq_ignore_ascii_case("host")
+        || name.eq_ignore_ascii_case("connection")
+        || name.eq_ignore_ascii_case("content-length")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+        || name.eq_ignore_ascii_case("content-type")
+        || name.eq_ignore_ascii_case("accept")
+        || name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("x-api-key")
+}
+
+priv fn build_upstream_headers(
+    target: arahkan.router.ResolvedTarget,
+    want_stream: bool,
+) -> Vec<arahkan.domain.HeaderPair> {
+    let headers: Vec<arahkan.domain.HeaderPair> = [
+        arahkan.domain.HeaderPair { name: "Content-Type", value: "application/json" },
+    ]
+    if want_stream {
+        headers.push(arahkan.domain.HeaderPair { name: "Accept", value: "text/event-stream" })
+    }
+    for h in target.extra_headers {
+        if is_gateway_managed_request_header(h.name) {
+            continue
+        }
+        headers.push(h.clone())
+    }
+    headers
+}
+
+priv fn resolve_target_auth(
+    target: arahkan.router.ResolvedTarget,
+) -> UpstreamAuth needs { SecretStore } fails { SecretError } {
+    match target.auth_kind {
+        .None => .None
+        .Bearer => {
+            let secret = SecretStore.get(target.secret_ref)?
+            if !secret.is_valid_header_value() {
+                arahkan.domain.SecretBytes.zeroize(move secret)
+                fail .InvalidRef
+            }
+            .Bearer { secret: move secret }
+        }
+        .XApiKey => {
+            let secret = SecretStore.get(target.secret_ref)?
+            if !secret.is_valid_header_value() {
+                arahkan.domain.SecretBytes.zeroize(move secret)
+                fail .InvalidRef
+            }
+            .XApiKey { secret: move secret }
+        }
+    }
+}
+
+priv fn scan_sse_chunk(
+    mut parser: http.SseParser,
+    mut usage: arahkan.domain.TokenUsage,
+    chunk: [u8],
+) {
+    let at: u64 = 0
+    loop {
+        if at >= chunk.len() {
+            break
+        }
+        let prev_at = at
+        let ev_opt = try {
+            parser.step(chunk, mut at)?
+        } catch {
+            http.BadReply { .. } => {
+                if at <= prev_at {
+                    break
+                }
+                continue
+            }
+        }
+        let .Some(ev) = ev_opt else {
+            break
+        }
+        arahkan.protocol.tap_sse_usage(mut usage, ev.data)
+    }
+}
+
+pub fn ActiveSseStream.next_chunk(mut s: ActiveSseStream) -> Option<Vec<u8>> needs { UpstreamTransport } {
+    if s.finished {
+        return .None
+    }
+    let first_opt = std.mem.replace(mut s.pending_first, .None)
+    if first_opt is .Some(chunk) {
+        s.chunk_count += 1
+        s.tail.observe(chunk.view_of())
+        scan_sse_chunk(mut s.sse_parser, mut s.usage, chunk.view_of())
+        return .Some(move chunk)
+    }
+    loop {
+        let next_opt = try {
+            UpstreamTransport.read_chunk(mut s.stream)?
+        } catch {
+            err => {
+                s.finished = true
+                let out = std.bytes.Bytes.new()
+                s.tail.push_boundary(mut out)
+                let err_json = arahkan.protocol.encode_openai_error(
+                    "server_error",
+                    "upstream_stream_error",
+                    "Upstream stream terminated before completion ($err)",
+                )
+                http.sse_event(mut out, "error", "", err_json)
+                return .Some(std.bytes.Bytes.into_vec(move out))
+            }
+        }
+        let .Some(chunk) = next_opt else {
+            s.finished = true
+            return .None
+        }
+        if chunk.is_empty() {
+            continue
+        }
+        s.chunk_count += 1
+        s.tail.observe(chunk.view_of())
+        scan_sse_chunk(mut s.sse_parser, mut s.usage, chunk.view_of())
+        return .Some(move chunk)
+    }
+}
+
+pub fn ActiveSseStream.into_observation_and_close(
+    move s: ActiveSseStream,
+) -> arahkan.domain.PassThroughObservation needs { UpstreamTransport } {
+    let ActiveSseStream {
+        route_name,
+        provider_id,
+        account_id,
+        model_id,
+        status,
+        response_headers,
+        stream,
+        usage,
+        chunk_count,
+        ..
+    } = move s
+    UpstreamTransport.close(move stream)
+    arahkan.domain.PassThroughObservation {
+        route_name,
+        provider_id,
+        account_id,
+        model_id,
+        status,
+        streamed: true,
+        response_headers,
+        usage,
+        chunk_count,
+    }
+}
+
+pub fn ActiveSseStream.close(move s: ActiveSseStream) needs { UpstreamTransport } {
+    let ActiveSseStream { stream, .. } = move s
+    UpstreamTransport.close(move stream)
+}
+
+priv enum FirstChunkOutcome {
+    Chunk(Vec<u8>)
+    CleanEof
+    Failed(TransportError)
+}
+
+// Reads past any empty chunks until the first non-empty body byte arrives, EOF occurs, or an
+// upstream error is raised. Empty chunks never mark the response as committed, preserving
+// pre-first-byte failover to subsequent priority Targets.
+priv fn read_first_non_empty_chunk(mut stream: UpstreamStream) -> FirstChunkOutcome needs { UpstreamTransport } {
+    loop {
+        let next_opt = try {
+            UpstreamTransport.read_chunk(mut stream)?
+        } catch {
+            err => return .Failed(err)
+        }
+        match move next_opt {
+            .None => return .CleanEof
+            .Some(chunk) => {
+                if chunk.is_empty() {
+                    continue
+                }
+                return .Chunk(move chunk)
+            }
+        }
+    }
+}
+
+priv struct NonSseDrain {
+    priv body: Vec<u8>
+    priv chunk_count: u64
+    priv failed: Option<TransportError>
+}
+
+priv fn drain_non_sse_rest(
+    mut stream: UpstreamStream,
+    move first_chunk: Vec<u8>,
+) -> NonSseDrain needs { UpstreamTransport } {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(first_chunk.view_of())
+    let chunk_count: u64 = 1
+    loop {
+        let next_opt = try {
+            UpstreamTransport.read_chunk(mut stream)?
+        } catch {
+            err => return NonSseDrain {
+                body: [],
+                chunk_count,
+                failed: .Some(err),
+            }
+        }
+        let .Some(chunk) = next_opt else {
+            break
+        }
+        if chunk.is_empty() {
+            continue
+        }
+        chunk_count += 1
+        out.push_bytes(chunk.view_of())
+    }
+    NonSseDrain {
+        body: std.bytes.Bytes.into_vec(move out),
+        chunk_count,
+        failed: .None,
+    }
+}
+
+priv fn handle_openai_models(config: arahkan.domain.GatewayConfig, method: http.Method) -> DispatchResult {
+    match method {
+        .Get | .Head => {
+            let names: Vec<str> = []
+            for r in config.routes {
+                names.push(r.name.clone())
+            }
+            let body = arahkan.protocol.encode_openai_models_list(names)
+            DispatchResult {
+                response: http.Response {
+                    status: 200,
+                    content_type: "application/json",
+                    headers: "",
+                    body: .Text(move body),
+                },
+                observation: .None,
+            }
+        }
+        _ => DispatchResult {
+            response: http.Response.wrong_method_json("GET, HEAD"),
+            observation: .None,
+        }
+    }
+}
+
+priv linear enum TargetAttempt {
+    Buffered(DispatchResult)
+    Streaming(ActiveSseStream)
+    PreFirstByteFailure(http.Response)
+}
+
+priv fn sanitized_content_type(upstream_ct: str, is_sse: bool) -> str {
+    if !upstream_ct.is_empty() && arahkan.domain.is_valid_header_value(upstream_ct) {
+        upstream_ct.clone()
+    } else if is_sse {
+        "text/event-stream"
+    } else {
+        "application/json"
+    }
+}
+
+priv fn attempt_target_passthrough(
+    move target: arahkan.router.ResolvedTarget,
+    meta: arahkan.protocol.OpenAiRequestMeta,
+    clean_path: str,
+    body: [u8],
+) -> TargetAttempt needs { UpstreamTransport, SecretStore } {
+    if !arahkan.router.is_same_dialect(.OpenAiChat, target) {
+        return .PreFirstByteFailure(openai_error_response(
+            501,
+            "invalid_request_error",
+            "unsupported_cross_dialect",
+            "Target '${target.provider_id}/${target.model_id}' requires cross-dialect translation",
+        ))
+    }
+
+    let rewritten_body = try {
+        arahkan.protocol.rewrite_openai_model_with_meta(body, meta, target.model_id)?
+    } catch {
+        arahkan.protocol.Error { status, code, message } => {
+            return .Buffered(DispatchResult {
+                response: openai_error_response(status, "invalid_request_error", code, message),
+                observation: .None,
+            })
+        }
+    }
+
+    let auth = try {
+        resolve_target_auth(target)?
+    } catch {
+        err => {
+            return .PreFirstByteFailure(openai_error_response(
+                503,
+                "server_error",
+                "credential_unavailable",
+                "Upstream Account '${target.account_id}' credential could not be resolved ($err)",
+            ))
+        }
+    }
+
+    let upstream_req = UpstreamRequest {
+        method: .Post,
+        url: arahkan.protocol.join_upstream_url(target.base_url, clean_path),
+        headers: build_upstream_headers(target, meta.stream),
+        body: move rewritten_body,
+    }
+
+    let stream = try {
+        UpstreamTransport.open(upstream_req, move auth)?
+    } catch {
+        err => {
+            return .PreFirstByteFailure(openai_error_response(
+                502,
+                "server_error",
+                "upstream_transport_error",
+                "Upstream request to Provider '${target.provider_id}' failed ($err)",
+            ))
+        }
+    }
+
+    let status = stream.head.status
+    let upstream_ct = stream.head.content_type.clone()
+    let resp_headers = stream.head.headers.clone()
+    let is_sse = is_sse_content_type(upstream_ct)
+    let content_type = sanitized_content_type(upstream_ct, is_sse)
+    let client_header_pairs = build_client_header_pairs(resp_headers, is_sse)
+
+    match read_first_non_empty_chunk(mut stream) {
+        .Failed(err) => {
+            UpstreamTransport.close(move stream)
+            .PreFirstByteFailure(openai_error_response(
+                502,
+                "server_error",
+                "upstream_transport_error",
+                "Upstream read from Provider '${target.provider_id}' failed ($err)",
+            ))
+        }
+        .CleanEof => {
+            UpstreamTransport.close(move stream)
+            .Buffered(DispatchResult {
+                response: http.Response {
+                    status,
+                    content_type,
+                    headers: format_header_lines(client_header_pairs),
+                    body: .Bytes([]),
+                },
+                observation: .Some(arahkan.domain.PassThroughObservation {
+                    route_name: target.route_name,
+                    provider_id: target.provider_id,
+                    account_id: target.account_id,
+                    model_id: target.model_id,
+                    status,
+                    streamed: is_sse,
+                    response_headers: resp_headers,
+                    usage: arahkan.domain.TokenUsage {},
+                    chunk_count: 0,
+                }),
+            })
+        }
+        .Chunk(first_chunk) => {
+            if is_sse {
+                .Streaming(ActiveSseStream {
+                    route_name: target.route_name,
+                    provider_id: target.provider_id,
+                    account_id: target.account_id,
+                    model_id: target.model_id,
+                    status,
+                    content_type,
+                    response_headers: resp_headers,
+                    client_headers: client_header_pairs,
+                    stream: move stream,
+                    pending_first: .Some(move first_chunk),
+                    sse_parser: http.SseParser.new(),
+                    usage: arahkan.domain.TokenUsage {},
+                    chunk_count: 0,
+                    tail: SseTailTracker {},
+                    finished: false,
+                })
+            } else {
+                let drained = drain_non_sse_rest(mut stream, move first_chunk)
+                UpstreamTransport.close(move stream)
+                if drained.failed is .Some(err) {
+                    return .Buffered(DispatchResult {
+                        response: openai_error_response(
+                            502,
+                            "server_error",
+                            "upstream_transport_error",
+                            "Upstream body from Provider '${target.provider_id}' was truncated ($err)",
+                        ),
+                        observation: .None,
+                    })
+                }
+                let usage = arahkan.protocol.extract_openai_usage(drained.body.view_of())
+                .Buffered(DispatchResult {
+                    response: http.Response {
+                        status,
+                        content_type,
+                        headers: format_header_lines(client_header_pairs),
+                        body: .Bytes(move drained.body),
+                    },
+                    observation: .Some(arahkan.domain.PassThroughObservation {
+                        route_name: target.route_name,
+                        provider_id: target.provider_id,
+                        account_id: target.account_id,
+                        model_id: target.model_id,
+                        status,
+                        streamed: false,
+                        response_headers: resp_headers,
+                        usage,
+                        chunk_count: drained.chunk_count,
+                    }),
+                })
+            }
+        }
+    }
+}
+
+priv fn handle_openai_passthrough(
+    config: arahkan.domain.GatewayConfig,
+    method: http.Method,
+    clean_path: str,
+    body: [u8],
+) -> Decision needs { UpstreamTransport, SecretStore } {
+    if !(method is .Post) {
+        return .Buffered(DispatchResult {
+            response: http.Response.wrong_method_json("POST"),
+            observation: .None,
+        })
+    }
+    let meta = try {
+        arahkan.protocol.parse_openai_request_meta(body)?
+    } catch {
+        arahkan.protocol.Error { status, code, message } => {
+            return .Buffered(DispatchResult {
+                response: openai_error_response(status, "invalid_request_error", code, message),
+                observation: .None,
+            })
+        }
+    }
+
+    let targets = try {
+        arahkan.router.resolve_route_targets(config, meta.model)?
+    } catch {
+        arahkan.router.RouteError.UnknownRoute { route_name } => {
+            return .Buffered(DispatchResult {
+                response: openai_error_response(404, "invalid_request_error", "model_not_found", "Unknown Route '$route_name'"),
+                observation: .None,
+            })
+        }
+        arahkan.router.RouteError.NoAvailableTargets { route_name } => {
+            return .Buffered(DispatchResult {
+                response: openai_error_response(503, "server_error", "no_available_targets", "No enabled Targets available for Route '$route_name'"),
+                observation: .None,
+            })
+        }
+    }
+
+    let last_failure: Option<http.Response> = .None
+    for target in move targets {
+        match attempt_target_passthrough(move target, meta, clean_path, body) {
+            .Buffered(result) => return .Buffered(result)
+            .Streaming(active) => return .Streaming(move active)
+            .PreFirstByteFailure(resp) => {
+                last_failure = .Some(move resp)
+            }
+        }
+    }
+
+    match move last_failure {
+        .Some(resp) => .Buffered(DispatchResult { response: move resp, observation: .None })
+        .None => .Buffered(DispatchResult {
+            response: openai_error_response(503, "server_error", "no_available_targets", "No Targets succeeded for Route"),
+            observation: .None,
+        })
+    }
+}
+
+pub fn begin_request(
+    config: arahkan.domain.GatewayConfig,
+    method: http.Method,
+    request_path: str,
+    body: [u8],
+) -> Decision needs { UpstreamTransport, SecretStore } {
+    let clean_path = arahkan.protocol.strip_query(request_path).to_owned()
+    match arahkan.protocol.classify_path(clean_path) {
+        .Health => match method {
+            .Get | .Head => .Buffered(DispatchResult {
+                response: http.Response.json(200, arahkan.domain.HealthReport.ready()),
+                observation: .None,
+            })
+            _ => .Buffered(DispatchResult {
+                response: http.Response.wrong_method_json("GET, HEAD"),
+                observation: .None,
+            })
+        }
+        .OpenAiModels => .Buffered(handle_openai_models(config, method))
+        .OpenAiChat | .OpenAiEmbeddings => handle_openai_passthrough(config, method, clean_path, body)
+        _ => .Buffered(DispatchResult {
+            response: http.Response.status_json(404),
+            observation: .None,
+        })
+    }
+}
+
+priv fn collect_sse_stream(move active: ActiveSseStream) -> DispatchResult needs { UpstreamTransport } {
+    let status = active.status
+    let content_type = active.content_type.clone()
+    let headers = format_header_lines(active.client_headers)
+    let out = std.bytes.Bytes.new()
+    loop {
+        let .Some(chunk) = ActiveSseStream.next_chunk(mut active) else {
+            break
+        }
+        out.push_bytes(chunk.view_of())
+    }
+    let observation = ActiveSseStream.into_observation_and_close(move active)
+    DispatchResult {
+        response: http.Response {
+            status,
+            content_type,
+            headers,
+            body: .Bytes(std.bytes.Bytes.into_vec(move out)),
+        },
+        observation: .Some(observation),
+    }
+}
+
+pub fn dispatch_request(
+    config: arahkan.domain.GatewayConfig,
+    method: http.Method,
+    request_path: str,
+    body: [u8],
+) -> DispatchResult needs { UpstreamTransport, SecretStore } {
+    match begin_request(config, method, request_path, body) {
+        .Buffered(result) => result
+        .Streaming(active) => collect_sse_stream(move active)
+    }
+}

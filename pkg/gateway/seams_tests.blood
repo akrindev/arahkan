@@ -1,0 +1,349 @@
+namespace arahkan.gateway
+
+@derive(Copy)
+priv enum SeamFixture {
+    Normal
+    SecretFault
+}
+
+priv layer VmSecretFixture(mode: SeamFixture): SecretStore {
+    fn get(secret_ref: str) -> arahkan.domain.SecretBytes fails { SecretError } {
+        let fault: Option<SecretError> = match mode {
+            .Normal => .None
+            .SecretFault => .Some(.Unavailable)
+        }
+        memory_secret_lookup([SecretEntry.from_str("openai:primary", "sk-vm-secret")], fault, secret_ref)?
+    }
+
+    fn put(_secret_ref: str, move secret: arahkan.domain.SecretBytes) fails { SecretError } {
+        arahkan.domain.SecretBytes.zeroize(move secret)
+    }
+
+    fn delete(_secret_ref: str) fails { SecretError } {
+    }
+}
+
+priv layer VmTransportFixture: UpstreamTransport {
+    fn open(req: UpstreamRequest, move auth: UpstreamAuth) -> UpstreamStream fails { TransportError } {
+        let ex = MemoryExchange {
+            match_url: "https://api.openai.com/v1/chat/completions",
+            require_auth_kind: .Some(.Bearer),
+            require_auth_secret: .Some("sk-vm-secret"),
+            response_head: UpstreamResponseHead {
+                status: 200,
+                content_type: "text/event-stream",
+                headers: [
+                    arahkan.domain.HeaderPair { name: "x-ratelimit-remaining-requests", value: "99" },
+                ],
+            },
+            chunks: [
+                std.bytes.of_str("data: {\"id\":\"1\"}\n\n"),
+                std.bytes.of_str("data: [DONE]\n\n"),
+            ],
+        }
+        memory_transport_open([ex], req, move auth)?
+    }
+
+    fn read_chunk(mut stream: UpstreamStream) -> Option<Vec<u8>> fails { TransportError } {
+        UpstreamStream.next_inline(mut stream)?
+    }
+
+    fn close(move stream: UpstreamStream) {
+        UpstreamStream.close_inline(move stream)
+    }
+}
+
+test "shareable SecretStore and UpstreamTransport seams execute cleanly under VM engine" {
+    provide { VmSecretFixture(.Normal), VmTransportFixture } {
+        let secret = SecretStore.get("openai:primary")?
+        let auth = UpstreamAuth.Bearer { secret: move secret }
+
+        let req = UpstreamRequest {
+            method: .Post,
+            url: "https://api.openai.com/v1/chat/completions",
+            headers: [
+                arahkan.domain.HeaderPair { name: "Content-Type", value: "application/json" },
+            ],
+            body: std.bytes.of_str(r#"{"model":"gpt-4.1"}"#),
+        }
+        let stream = UpstreamTransport.open(req, move auth)?
+        defer UpstreamTransport.close(move stream)
+        assert stream.head.status == 200
+        assert UpstreamTransport.read_chunk(mut stream)? == .Some(std.bytes.of_str("data: {\"id\":\"1\"}\n\n"))
+        assert UpstreamTransport.read_chunk(mut stream)? == .Some(std.bytes.of_str("data: [DONE]\n\n"))
+        assert UpstreamTransport.read_chunk(mut stream)? == .None
+    }
+
+    provide { VmSecretFixture(.SecretFault) } {
+        match (try SecretStore.get("openai:primary")) {
+            .Err(.Unavailable) => ()
+            .Err(_) => assert false
+            .Ok(s) => {
+                arahkan.domain.SecretBytes.zeroize(move s)
+                assert false
+            }
+        }
+    }
+}
+
+@tag("native")
+test "SecretStore.Memory stores, retrieves, deletes, and injects faults" {
+    provide { SecretStore.Memory() } {
+        SecretStore.put("openai:primary", arahkan.domain.SecretBytes.from_str("sk-live-secret"))?
+        {
+            let fetched = SecretStore.get("openai:primary")?
+            defer arahkan.domain.SecretBytes.zeroize(move fetched)
+            assert fetched.to_str()? == "sk-live-secret"
+        }
+
+        SecretStoreCtrl.fail_next(.Unavailable)
+        match (try SecretStore.get("openai:primary")) {
+            .Err(.Unavailable) => ()
+            .Err(_) => assert false
+            .Ok(s) => {
+                arahkan.domain.SecretBytes.zeroize(move s)
+                assert false
+            }
+        }
+
+        SecretStore.delete("openai:primary")?
+        match (try SecretStore.get("openai:primary")) {
+            .Err(.NotFound) => ()
+            .Err(_) => assert false
+            .Ok(s) => {
+                arahkan.domain.SecretBytes.zeroize(move s)
+                assert false
+            }
+        }
+    }
+}
+
+@tag("native")
+test "load_config_file, load_env_secrets, and SecretStore.Snapshot ignore bare env refs and disabled accounts" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let toml_doc = r#"
+[[providers]]
+id = "openai"
+dialect = "openai_chat"
+base_url = "https://api.openai.com"
+auth_kind = "bearer"
+
+[[accounts]]
+id = "acct-env"
+provider = "openai"
+secret_ref = "env:ARAHKAN_UNIT_KEY"
+
+[[accounts]]
+id = "acct-bare"
+provider = "openai"
+secret_ref = "HOME"
+
+[[accounts]]
+id = "acct-disabled"
+provider = "openai"
+secret_ref = "env:ARAHKAN_DISABLED_KEY"
+enabled = false
+"#
+        std.sys.Fs.write("arahkan.toml", std.bytes.of_str(toml_doc))?
+        let cfg = load_config_file("arahkan.toml")?
+        assert cfg.accounts.len() == 3
+
+        std.sys.Env.TestControl.set("ARAHKAN_UNIT_KEY", "sk-from-env")
+        std.sys.Env.TestControl.set("HOME", "/should/not/be/read")
+        std.sys.Env.TestControl.set("ARAHKAN_DISABLED_KEY", "sk-disabled")
+
+        let entries = load_env_secrets(cfg)
+        assert entries.len() == 1
+        assert entries[0].secret_ref == "env:ARAHKAN_UNIT_KEY"
+
+        provide { SecretStore.Snapshot(move entries) } {
+            let s = SecretStore.get("env:ARAHKAN_UNIT_KEY")?
+            defer arahkan.domain.SecretBytes.zeroize(move s)
+            assert s.to_str()? == "sk-from-env"
+
+            match (try SecretStore.get("HOME")) {
+                .Err(.NotFound) => ()
+                .Err(_) => assert false
+                .Ok(leak) => {
+                    arahkan.domain.SecretBytes.zeroize(move leak)
+                    assert false
+                }
+            }
+        }
+    }
+}
+
+@tag("native")
+test "UpstreamTransport.Memory verifies linear auth and records sanitized requests without raw secrets" {
+    provide { UpstreamTransport.Memory() } {
+        let head = UpstreamResponseHead {
+            status: 200,
+            content_type: "text/event-stream",
+            headers: [
+                arahkan.domain.HeaderPair { name: "x-ratelimit-remaining-requests", value: "99" },
+            ],
+        }
+        UpstreamTransportCtrl.push_auth_response(
+            .Bearer,
+            "sk-auth-only-in-linear",
+            head,
+            [
+                std.bytes.of_str("data: {\"id\":\"1\"}\n\n"),
+                std.bytes.of_str("data: [DONE]\n\n"),
+            ],
+        )
+
+        let req = UpstreamRequest {
+            method: .Post,
+            url: "https://api.openai.com/v1/chat/completions",
+            headers: [
+                arahkan.domain.HeaderPair { name: "Content-Type", value: "application/json" },
+            ],
+            body: std.bytes.of_str(r#"{"model":"gpt-4.1"}"#),
+        }
+        let auth = UpstreamAuth.Bearer { secret: arahkan.domain.SecretBytes.from_str("sk-auth-only-in-linear") }
+        let stream = UpstreamTransport.open(req, move auth)?
+        defer UpstreamTransport.close(move stream)
+        assert stream.head.status == 200
+        assert UpstreamTransport.read_chunk(mut stream)? == .Some(std.bytes.of_str("data: {\"id\":\"1\"}\n\n"))
+        assert UpstreamTransport.read_chunk(mut stream)? == .Some(std.bytes.of_str("data: [DONE]\n\n"))
+        assert UpstreamTransport.read_chunk(mut stream)? == .None
+
+        let recorded = UpstreamTransportCtrl.recorded_requests()
+        assert recorded.len() == 1
+        assert recorded[0].url == "https://api.openai.com/v1/chat/completions"
+        assert recorded[0].auth_kind == .Bearer
+        assert recorded[0].auth_matched
+    }
+}
+
+@tag("native")
+test "UpstreamTransport.CleartextHttp rejects https URLs with TlsNotConfigured and rejects bad URLs" {
+    provide { std.sys.Net.Live, std.sys.Dns.Memory, UpstreamTransport.CleartextHttp } {
+        let https_req = UpstreamRequest {
+            method: .Post,
+            url: "https://api.openai.com/v1/chat/completions",
+            headers: [],
+            body: [],
+        }
+        let https_rejected = match (try UpstreamTransport.open(https_req, .None)) {
+            .Err(.TlsNotConfigured) => true
+            .Err(_) => false
+            .Ok(s) => {
+                UpstreamTransport.close(move s)
+                false
+            }
+        }
+        assert https_rejected
+
+        let bad_req = UpstreamRequest {
+            method: .Post,
+            url: "not-a-valid-url",
+            headers: [],
+            body: [],
+        }
+        let bad_rejected = match (try UpstreamTransport.open(bad_req, .None)) {
+            .Err(.BadUrl) => true
+            .Err(_) => false
+            .Ok(s) => {
+                UpstreamTransport.close(move s)
+                false
+            }
+        }
+        assert bad_rejected
+    }
+}
+
+priv fn open_loopback_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 },
+        std.sys.ListenOptions {},
+    )?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let client = std.sys.Net.connect(
+        std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port },
+        .Some(std.os.Timespec { sec: 5, nsec: 0 }),
+    )?
+    errdefer std.sys.Net.close_quiet(move client)
+    let server = std.sys.Net.accept(listener)?
+    (move client, move server)
+}
+
+priv fn send_and_close(move fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = std.sys.Net.send(fd, data)?
+}
+
+priv fn close_net_stream(move stream: UpstreamStream) needs { std.sys.Net } {
+    let UpstreamStream { fd, .. } = move stream
+    match move fd {
+        .Some(raw) => std.sys.Net.close_quiet(move raw)
+        .None => ()
+    }
+}
+
+@tag("native")
+test "read_final_reply_head skips 103 Early Hints and preserves buffered body bytes" {
+    provide { std.sys.Net.Live } {
+        let (client, server) = open_loopback_pair()?
+        defer std.sys.Net.close_quiet(move client)
+        let wire = "HTTP/1.1 103 Early Hints\r\nLink: </preload.js>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}"
+        send_and_close(move server, std.bytes.of_str(wire))?
+
+        let (head, pending) = read_final_reply_head(client, false)?
+        assert head.status == 200
+        assert pending.to_str()? == "{\"ok\":true}"
+    }
+}
+
+@tag("native")
+test "UntilClose accepts EOF at exact max_body_bytes limit and rejects one byte past limit" {
+    provide { std.sys.Net.Live } {
+        // Exact boundary (8 bytes == max_body_bytes 8): EOF returns .None, not BodyTooLarge.
+        let (client_ok, server_ok) = open_loopback_pair()?
+        let stream_ok = UpstreamStream {
+            head: UpstreamResponseHead { status: 200, content_type: "text/plain", headers: [] },
+            framing: .UntilClose,
+            chunks: [],
+            next_idx: 0,
+            tail_err: .None,
+            fd: .Some(move client_ok),
+            pending: std.bytes.Bytes.new(),
+            pending_off: 0,
+            remaining: 0,
+            total_body: 0,
+            max_body_bytes: 8,
+            chunked: http.ChunkedDecoder.new(),
+        }
+        defer close_net_stream(move stream_ok)
+        send_and_close(move server_ok, std.bytes.of_str("12345678"))?
+        let first_ok = read_until_close_step(mut stream_ok)?
+        assert first_ok == .Some(std.bytes.of_str("12345678"))
+        let eof_ok = read_until_close_step(mut stream_ok)?
+        assert eof_ok == .None
+
+        // One byte past boundary (9 bytes > max_body_bytes 8): probe detects extra byte -> BodyTooLarge.
+        let (client_big, server_big) = open_loopback_pair()?
+        let stream_big = UpstreamStream {
+            head: UpstreamResponseHead { status: 200, content_type: "text/plain", headers: [] },
+            framing: .UntilClose,
+            chunks: [],
+            next_idx: 0,
+            tail_err: .None,
+            fd: .Some(move client_big),
+            pending: std.bytes.Bytes.new(),
+            pending_off: 0,
+            remaining: 0,
+            total_body: 0,
+            max_body_bytes: 8,
+            chunked: http.ChunkedDecoder.new(),
+        }
+        defer close_net_stream(move stream_big)
+        send_and_close(move server_big, std.bytes.of_str("123456789"))?
+        let first_big = read_until_close_step(mut stream_big)?
+        assert first_big == .Some(std.bytes.of_str("12345678"))
+        let overflow_err = try read_until_close_step(mut stream_big)
+        assert overflow_err == .Err(.BodyTooLarge)
+    }
+}

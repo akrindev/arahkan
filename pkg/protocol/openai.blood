@@ -1,0 +1,309 @@
+namespace arahkan.protocol
+
+@derive(Eq, Show)
+pub struct Error {
+    pub status: u16
+    pub code: str
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct OpenAiRequestMeta {
+    pub model: str
+    pub stream: bool
+    pub model_span_start: u64 = 0
+    pub model_span_end: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OpenAiModelItem {
+    pub id: str
+    pub object: str
+    pub created: u64
+    pub owned_by: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OpenAiModelsList {
+    pub object: str
+    pub data: Vec<OpenAiModelItem>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OpenAiErrorBody {
+    pub message: str
+    pub r#type: str
+    pub code: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OpenAiErrorEnvelope {
+    pub error: OpenAiErrorBody
+}
+
+priv fn bad_request(code: str, message: str) -> Error {
+    Error { status: 400, code: code.clone(), message: message.clone() }
+}
+
+// Single-pass full-document JSON validator and OpenAI request metadata extractor.
+// Rejects malformed JSON, trailing non-whitespace bytes, duplicate "model" or "stream" keys,
+// non-string/empty "model", and non-boolean/non-null "stream" values.
+pub fn parse_openai_request_meta(body: [u8]) -> OpenAiRequestMeta fails { Error } {
+    let cur = std.json.Cursor.new(body)
+    let kind = try {
+        cur.kind()?
+    } catch {
+        err => fail bad_request("invalid_json", "malformed JSON request body: ${err.format_in(body)}")
+    }
+    if !(kind is .Object) {
+        fail bad_request("invalid_request", "request body must be a JSON object")
+    }
+
+    let model: Option<str> = .None
+    let model_start: u64 = 0
+    let model_end: u64 = 0
+    let seen_stream = false
+    let stream = false
+
+    loop {
+        let field_opt = try {
+            cur.next_field()?
+        } catch {
+            err => fail bad_request("invalid_json", "malformed JSON request body: ${err.format_in(body)}")
+        }
+        let .Some(field) = field_opt else {
+            break
+        }
+        if field.key_eq("model") {
+            if model.is_some() {
+                fail bad_request("duplicate_model_field", "request body must not contain duplicate 'model' keys")
+            }
+            let vkind = try {
+                field.value.kind()?
+            } catch {
+                err => fail bad_request("invalid_json", "malformed JSON value for 'model': ${err.format_in(body)}")
+            }
+            if !(vkind is .Str) {
+                fail bad_request("missing_model", "request body 'model' field must be a non-empty JSON string")
+            }
+            let decoded = try {
+                field.value.as_str()?
+            } catch {
+                err => fail bad_request("invalid_json", "malformed JSON string for 'model': ${err.format_in(body)}")
+            }
+            if decoded.trim_view().is_empty() {
+                fail bad_request("missing_model", "request body must include a non-empty string 'model' field")
+            }
+            let raw_len = try {
+                field.value.raw()?.len()
+            } catch {
+                err => fail bad_request("invalid_json", "malformed JSON value for 'model': ${err.format_in(body)}")
+            }
+            let end = cur.offset()
+            if raw_len > end || end > body.len() {
+                fail bad_request("invalid_json", "unable to locate 'model' value span in JSON body")
+            }
+            let start = end - raw_len
+            model = .Some(move decoded)
+            model_start = start
+            model_end = end
+        } else if field.key_eq("stream") {
+            if seen_stream {
+                fail bad_request("invalid_stream_flag", "request body must not contain duplicate 'stream' keys")
+            }
+            seen_stream = true
+            let skind = try {
+                field.value.kind()?
+            } catch {
+                err => fail bad_request("invalid_json", "malformed JSON value for 'stream': ${err.format_in(body)}")
+            }
+            match skind {
+                .Bool => {
+                    stream = try {
+                        field.value.as_bool()?
+                    } catch {
+                        err => fail bad_request("invalid_json", "malformed JSON boolean for 'stream': ${err.format_in(body)}")
+                    }
+                }
+                .Null => {
+                    try {
+                        field.value.as_null()?
+                    } catch {
+                        err => fail bad_request("invalid_json", "malformed JSON null for 'stream': ${err.format_in(body)}")
+                    }
+                    stream = false
+                }
+                _ => fail bad_request("invalid_stream_flag", "'stream' field must be a JSON boolean or null")
+            }
+        } else {
+            let vcur = field.value
+            try {
+                vcur.skip_value()?
+            } catch {
+                err => fail bad_request("invalid_json", "malformed JSON request body: ${err.format_in(body)}")
+            }
+        }
+    }
+
+    if !cur.at_end() {
+        fail bad_request("invalid_json", "request body contains trailing non-JSON data")
+    }
+
+    let .Some(found_model) = model else {
+        fail bad_request("missing_model", "request body must include a non-empty string 'model' field")
+    }
+    OpenAiRequestMeta {
+        model: move found_model,
+        stream,
+        model_span_start: model_start,
+        model_span_end: model_end,
+    }
+}
+
+// Rewrites only the validated top-level "model" byte span using metadata from parse_openai_request_meta.
+pub fn rewrite_openai_model_with_meta(
+    body: [u8],
+    meta: OpenAiRequestMeta,
+    new_model: str,
+) -> Vec<u8> fails { Error } {
+    if meta.model_span_end <= meta.model_span_start || meta.model_span_end > body.len() {
+        fail bad_request("invalid_json", "unable to locate 'model' value span in JSON body")
+    }
+    let span_len = meta.model_span_end - meta.model_span_start
+    let encoded_model = std.json.encode(new_model)
+    let out = std.bytes.Bytes.with_capacity(body.len() - span_len + encoded_model.len())
+    out.push_bytes(body[0..meta.model_span_start])
+    out.push_str(encoded_model)
+    out.push_bytes(body[meta.model_span_end..body.len()])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Convenience single-call lossless rewrite performing full-document and duplicate-key validation.
+pub fn rewrite_openai_model_lossless(body: [u8], new_model: str) -> Vec<u8> fails { Error } {
+    let meta = parse_openai_request_meta(body)?
+    rewrite_openai_model_with_meta(body, meta, new_model)?
+}
+
+priv fn read_opt_u64_field(cur: std.json.Cursor, key: str) -> Option<u64> {
+    let field_opt = try {
+        cur.get_field(key)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    let .Some(val_cur) = field_opt else {
+        return .None
+    }
+    let kind = try {
+        val_cur.kind()?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    if !(kind is .Number) {
+        return .None
+    }
+    try {
+        .Some(val_cur.as_u64()?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+pub fn extract_openai_usage(body: [u8]) -> arahkan.domain.TokenUsage {
+    let empty = arahkan.domain.TokenUsage {}
+    let cur = std.json.Cursor.new(body)
+    let usage_opt = try {
+        cur.get_field("usage")?
+    } catch {
+        std.json.Bad { .. } => return empty
+    }
+    let .Some(usage_cur) = usage_opt else {
+        return empty
+    }
+    let usage_kind = try {
+        usage_cur.kind()?
+    } catch {
+        std.json.Bad { .. } => return empty
+    }
+    if !(usage_kind is .Object) {
+        return empty
+    }
+
+    let prompt_opt = read_opt_u64_field(usage_cur, "prompt_tokens")
+    let completion_opt = read_opt_u64_field(usage_cur, "completion_tokens")
+    let total_opt = read_opt_u64_field(usage_cur, "total_tokens")
+
+    let details_cached: Option<u64> = try {
+        match usage_cur.get_field("prompt_tokens_details")? {
+            .Some(details) => {
+                if details.kind()? is .Object {
+                    read_opt_u64_field(details, "cached_tokens")
+                } else {
+                    .None
+                }
+            }
+            .None => .None
+        }
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let cached_opt: Option<u64> = match details_cached {
+        .Some(v) => .Some(v)
+        .None => read_opt_u64_field(usage_cur, "cached_tokens")
+    }
+
+    if prompt_opt.is_none() && completion_opt.is_none() && total_opt.is_none() && cached_opt.is_none() {
+        return empty
+    }
+
+    let prompt_tokens = prompt_opt ?? 0
+    let completion_tokens = completion_opt ?? 0
+    let fallback_total = if std.u64.MAX - prompt_tokens >= completion_tokens {
+        prompt_tokens + completion_tokens
+    } else {
+        std.u64.MAX
+    }
+    let total_tokens = total_opt ?? fallback_total
+    let cached_tokens = cached_opt ?? 0
+
+    arahkan.domain.TokenUsage {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens,
+        cached_tokens,
+        observed: true,
+    }
+}
+
+pub fn tap_sse_usage(mut usage: arahkan.domain.TokenUsage, data: str) {
+    let trimmed = data.trim_view()
+    if trimmed.is_empty() || trimmed == "[DONE]" {
+        return
+    }
+    let tapped = extract_openai_usage(trimmed)
+    if tapped.observed {
+        usage = tapped
+    }
+}
+
+pub fn encode_openai_models_list(route_names: [str]) -> str {
+    let data: Vec<OpenAiModelItem> = []
+    for name in route_names {
+        data.push(OpenAiModelItem {
+            id: name.clone(),
+            object: "model",
+            created: 0,
+            owned_by: "arahkan",
+        })
+    }
+    std.json.encode(OpenAiModelsList { object: "list", data })
+}
+
+pub fn encode_openai_error(err_type: str, code: str, message: str) -> str {
+    std.json.encode(OpenAiErrorEnvelope {
+        error: OpenAiErrorBody {
+            message: message.clone(),
+            r#type: err_type.clone(),
+            code: code.clone(),
+        },
+    })
+}

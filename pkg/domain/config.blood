@@ -1,0 +1,501 @@
+namespace arahkan.domain
+
+@derive(Copy, Eq, Show)
+pub enum AuthKind {
+    Bearer
+    XApiKey
+    None
+}
+
+@derive(Copy, Eq, Show)
+pub enum RouteStrategy {
+    PriorityFallback
+}
+
+@derive(Eq, Show)
+pub struct ProviderConfig {
+    pub id: str
+    pub dialect: Dialect
+    pub base_url: str
+    pub auth_kind: AuthKind = .Bearer
+    pub extra_headers: Vec<HeaderPair> = []
+}
+
+@derive(Eq, Show)
+pub struct UpstreamAccountConfig {
+    pub id: str
+    pub provider_id: str
+    pub secret_ref: str = ""
+    pub label: str = ""
+    pub enabled: bool = true
+}
+
+@derive(Eq, Show)
+pub struct RouteTargetConfig {
+    pub account_id: str
+    pub model_id: str
+    pub priority: u32 = std.u32.MAX
+}
+
+@derive(Eq, Show)
+pub struct RouteConfig {
+    pub name: str
+    pub strategy: RouteStrategy = .PriorityFallback
+    pub targets: Vec<RouteTargetConfig>
+}
+
+@derive(Eq, Show)
+pub struct GatewayConfig {
+    pub host: str = DEFAULT_BIND_HOST
+    pub port: u16 = DEFAULT_BIND_PORT
+    pub providers: Vec<ProviderConfig> = []
+    pub accounts: Vec<UpstreamAccountConfig> = []
+    pub routes: Vec<RouteConfig> = []
+}
+
+@derive(Eq, Show)
+pub struct ConfigError {
+    pub path: str
+    pub message: str
+    pub line: u64 = 0
+    pub col: u64 = 0
+}
+
+pub fn GatewayConfig.default() -> GatewayConfig {
+    GatewayConfig {}
+}
+
+pub fn GatewayConfig.find_provider(config: GatewayConfig, id: str) -> Option<view ProviderConfig> from { config } {
+    for i in 0..config.providers.len() {
+        if config.providers[i].id == id {
+            return config.providers.get_view(i)
+        }
+    }
+    .None
+}
+
+pub fn GatewayConfig.find_account(config: GatewayConfig, id: str) -> Option<view UpstreamAccountConfig> from { config } {
+    for i in 0..config.accounts.len() {
+        if config.accounts[i].id == id {
+            return config.accounts.get_view(i)
+        }
+    }
+    .None
+}
+
+pub fn GatewayConfig.find_route(config: GatewayConfig, name: str) -> Option<view RouteConfig> from { config } {
+    for i in 0..config.routes.len() {
+        if config.routes[i].name == name {
+            return config.routes.get_view(i)
+        }
+    }
+    .None
+}
+
+priv fn config_error(path: str, message: str) -> ConfigError {
+    ConfigError { path: path.clone(), message: message.clone() }
+}
+
+priv fn is_tchar(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '!'
+        || b == '#'
+        || b == '$'
+        || b == '%'
+        || b == '&'
+        || b == '\''
+        || b == '*'
+        || b == '+'
+        || b == '-'
+        || b == '.'
+        || b == '^'
+        || b == '_'
+        || b == '`'
+        || b == '|'
+        || b == '~'
+}
+
+// Strict RFC 9110 HTTP field-name (token = 1*tchar) validation.
+pub fn is_valid_header_name(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    for i in 0..name.len() {
+        if !is_tchar(name.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+// Strict RFC 9110 HTTP field-value validation over raw bytes (permits HTAB, VCHAR, SP, obs-text; rejects CTLs).
+pub fn is_valid_header_value_bytes(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b == '\t' || (b >= 32 && b != 127) {
+            continue
+        }
+        return false
+    }
+    true
+}
+
+pub fn is_valid_header_value(value: str) -> bool {
+    is_valid_header_value_bytes(value)
+}
+
+// Parses a Gateway bind host ("localhost" or dotted-quad IPv4) into host-byte-order u32 bits.
+pub fn parse_bind_ipv4(host: str) -> u32 fails { ConfigError } {
+    let trimmed = host.trim()
+    if trimmed.is_empty() {
+        fail config_error("gateway.host", "host must not be empty")
+    }
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return 0x7f00_0001u32
+    }
+    let parts = trimmed.split(".")
+    if parts.len() != 4 {
+        fail config_error("gateway.host", "host '$trimmed' must be 'localhost' or a valid IPv4 address")
+    }
+    let bits: u32 = 0
+    for seg in parts {
+        if seg.is_empty() || seg.len() > 3 {
+            fail config_error("gateway.host", "host '$trimmed' must be 'localhost' or a valid IPv4 address")
+        }
+        if seg.len() > 1 && seg.byte(0) == '0' {
+            fail config_error("gateway.host", "IPv4 octet must not have leading zeros in '$trimmed'")
+        }
+        let octet: u64 = 0
+        for j in 0..seg.len() {
+            let b = seg.byte(j)
+            if b < '0' || b > '9' {
+                fail config_error("gateway.host", "host '$trimmed' must be 'localhost' or a valid IPv4 address")
+            }
+            octet = octet * 10 + (b - '0').to_u64()
+        }
+        if octet > 255 {
+            fail config_error("gateway.host", "IPv4 octet out of range in '$trimmed'")
+        }
+        bits = (bits << 8) | octet.to_u32()
+    }
+    bits
+}
+
+priv fn reject_unknown_keys(table: toml.Value, allowed: [str], path: str) fails { ConfigError } {
+    match table {
+        .Table { entries } => {
+            for entry in entries {
+                let known = for ok in allowed {
+                    if entry.key == ok {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !known {
+                    let kpath = if path.is_empty() { entry.key.clone() } else { "${path}.${entry.key}" }
+                    fail config_error(kpath, "unknown configuration key '${entry.key}'")
+                }
+            }
+        }
+        _ => fail config_error(path, "expected TOML table")
+    }
+}
+
+priv fn require_str(table: toml.Value, key: str, path: str) -> str fails { ConfigError } {
+    let .Some(val) = table.get(key) else {
+        fail config_error(path, "missing required string field")
+    }
+    match val {
+        .Str { v } => {
+            if v.trim_view().is_empty() {
+                fail config_error(path, "field must not be empty")
+            }
+            v
+        }
+        _ => fail config_error(path, "expected string value")
+    }
+}
+
+priv fn optional_str(table: toml.Value, key: str, default_val: str, path: str) -> str fails { ConfigError } {
+    let .Some(val) = table.get(key) else {
+        return default_val.clone()
+    }
+    match val {
+        .Str { v } => v
+        _ => fail config_error(path, "expected string value")
+    }
+}
+
+priv fn optional_bool(table: toml.Value, key: str, default_val: bool, path: str) -> bool fails { ConfigError } {
+    let .Some(val) = table.get(key) else {
+        return default_val
+    }
+    match val {
+        .Bool { v } => v
+        _ => fail config_error(path, "expected boolean value")
+    }
+}
+
+priv fn parse_dialect(raw: str, path: str) -> Dialect fails { ConfigError } {
+    match raw {
+        "openai_chat" => .OpenAiChat
+        "openai_responses" => .OpenAiResponses
+        "anthropic_messages" => .AnthropicMessages
+        "gemini" => .Gemini
+        _ => fail config_error(path, "unsupported dialect '$raw' (expected openai_chat, openai_responses, anthropic_messages, or gemini)")
+    }
+}
+
+priv fn parse_auth_kind(raw: str, path: str) -> AuthKind fails { ConfigError } {
+    match raw {
+        "bearer" => .Bearer
+        "x_api_key" => .XApiKey
+        "none" => .None
+        _ => fail config_error(path, "unsupported auth_kind '$raw' (expected bearer, x_api_key, or none)")
+    }
+}
+
+priv fn parse_strategy(raw: str, path: str) -> RouteStrategy fails { ConfigError } {
+    match raw {
+        "priority-fallback" => .PriorityFallback
+        _ => fail config_error(path, "unsupported route strategy '$raw' (expected priority-fallback)")
+    }
+}
+
+priv fn normalize_base_url(raw: str, path: str) -> str fails { ConfigError } {
+    let trimmed = raw.trim_view()
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b <= 32 || b >= 127 {
+            fail config_error(path, "base_url must contain printable ASCII characters without whitespace")
+        }
+        if b == '?' || b == '#' || b == '@' {
+            fail config_error(path, "base_url must not contain userinfo, query parameters, or fragments")
+        }
+    }
+    let scheme_len: u64 = if trimmed.starts_with("https://") {
+        8
+    } else if trimmed.starts_with("http://") {
+        7
+    } else {
+        fail config_error(path, "base_url must start with http:// or https://")
+    }
+    let end = loop (n: u64 = trimmed.len()) {
+        if n > scheme_len && trimmed.byte(n - 1) == '/' {
+            continue(n - 1)
+        }
+        break n
+    }
+    if end <= scheme_len {
+        fail config_error(path, "base_url must include a host")
+    }
+    let first_host_byte = trimmed.byte(scheme_len)
+    if first_host_byte == '/' || first_host_byte == ':' {
+        fail config_error(path, "base_url must include a non-empty host before port or path")
+    }
+    trimmed[0..end].clone()
+}
+
+priv fn parse_extra_headers(table: toml.Value, path: str) -> Vec<HeaderPair> fails { ConfigError } {
+    let headers: Vec<HeaderPair> = []
+    let .Some(val) = table.get("extra_headers") else {
+        return headers
+    }
+    match val {
+        .Table { entries } => {
+            for entry in entries {
+                let hpath = "${path}.${entry.key}"
+                if !is_valid_header_name(entry.key) {
+                    fail config_error(hpath, "invalid RFC 9110 HTTP header name")
+                }
+                match entry.value {
+                    .Str { v } => {
+                        if !is_valid_header_value(v) {
+                            fail config_error(hpath, "HTTP header value contains forbidden control characters")
+                        }
+                        headers.push(HeaderPair { name: entry.key.clone(), value: v.clone() })
+                    }
+                    _ => fail config_error(hpath, "expected string header value")
+                }
+            }
+        }
+        _ => fail config_error(path, "extra_headers must be a TOML table")
+    }
+    headers
+}
+
+priv fn parse_providers(doc: toml.Value) -> Vec<ProviderConfig> fails { ConfigError } {
+    let providers: Vec<ProviderConfig> = []
+    let seen = Set.new()
+    let .Some(val) = doc.get("providers") else {
+        return providers
+    }
+    let items = match val {
+        .Array { items } => items
+        _ => fail config_error("providers", "expected array of tables [[providers]]")
+    }
+    for i in 0..items.len() {
+        let prefix = "providers[$i]"
+        reject_unknown_keys(items[i], ["id", "dialect", "base_url", "auth_kind", "extra_headers"], prefix)?
+        let id = require_str(items[i], "id", "$prefix.id")?
+        if !seen.insert(id.clone()) {
+            fail config_error("$prefix.id", "duplicate Provider id '$id'")
+        }
+        let dialect_raw = require_str(items[i], "dialect", "$prefix.dialect")?
+        let dialect = parse_dialect(dialect_raw, "$prefix.dialect")?
+        let base_url_raw = require_str(items[i], "base_url", "$prefix.base_url")?
+        let base_url = normalize_base_url(base_url_raw, "$prefix.base_url")?
+        let auth_raw = optional_str(items[i], "auth_kind", "bearer", "$prefix.auth_kind")?
+        let auth_kind = parse_auth_kind(auth_raw, "$prefix.auth_kind")?
+        let extra_headers = parse_extra_headers(items[i], "$prefix.extra_headers")?
+        providers.push(ProviderConfig { id, dialect, base_url, auth_kind, extra_headers })
+    }
+    providers
+}
+
+priv fn find_provider_auth(providers: [ProviderConfig], id: str) -> Option<AuthKind> {
+    for p in providers {
+        if p.id == id {
+            return .Some(p.auth_kind)
+        }
+    }
+    .None
+}
+
+priv fn parse_accounts(doc: toml.Value, providers: [ProviderConfig]) -> Vec<UpstreamAccountConfig> fails { ConfigError } {
+    let accounts: Vec<UpstreamAccountConfig> = []
+    let seen = Set.new()
+    let .Some(val) = doc.get("accounts") else {
+        return accounts
+    }
+    let items = match val {
+        .Array { items } => items
+        _ => fail config_error("accounts", "expected array of tables [[accounts]]")
+    }
+    for i in 0..items.len() {
+        let prefix = "accounts[$i]"
+        reject_unknown_keys(items[i], ["id", "provider", "secret_ref", "label", "enabled"], prefix)?
+        let id = require_str(items[i], "id", "$prefix.id")?
+        if !seen.insert(id.clone()) {
+            fail config_error("$prefix.id", "duplicate Upstream Account id '$id'")
+        }
+        let provider_id = require_str(items[i], "provider", "$prefix.provider")?
+        let .Some(auth_kind) = find_provider_auth(providers, provider_id) else {
+            fail config_error("$prefix.provider", "references unknown Provider '$provider_id'")
+        }
+        let secret_ref = optional_str(items[i], "secret_ref", "", "$prefix.secret_ref")?
+        if !(auth_kind is .None) && secret_ref.trim_view().is_empty() {
+            fail config_error("$prefix.secret_ref", "Upstream Account '$id' requires secret_ref for Provider '$provider_id'")
+        }
+        let label = optional_str(items[i], "label", "", "$prefix.label")?
+        let enabled = optional_bool(items[i], "enabled", true, "$prefix.enabled")?
+        accounts.push(UpstreamAccountConfig { id, provider_id, secret_ref, label, enabled })
+    }
+    accounts
+}
+
+priv fn has_account(accounts: [UpstreamAccountConfig], id: str) -> bool {
+    for a in accounts {
+        if a.id == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_priority(table: toml.Value, path: str) -> u32 fails { ConfigError } {
+    let .Some(val) = table.get("priority") else {
+        return std.u32.MAX
+    }
+    match val {
+        .Int { v } => {
+            if v < 0 || v > 4_294_967_295 {
+                fail config_error(path, "priority must be between 0 and 4294967295")
+            }
+            v.to_u32()
+        }
+        _ => fail config_error(path, "expected non-negative integer priority")
+    }
+}
+
+priv fn parse_routes(doc: toml.Value, accounts: [UpstreamAccountConfig]) -> Vec<RouteConfig> fails { ConfigError } {
+    let routes: Vec<RouteConfig> = []
+    let seen = Set.new()
+    let .Some(val) = doc.get("routes") else {
+        return routes
+    }
+    let items = match val {
+        .Array { items } => items
+        _ => fail config_error("routes", "expected array of tables [[routes]]")
+    }
+    for i in 0..items.len() {
+        let prefix = "routes[$i]"
+        reject_unknown_keys(items[i], ["name", "strategy", "targets"], prefix)?
+        let name = require_str(items[i], "name", "$prefix.name")?
+        if !seen.insert(name.clone()) {
+            fail config_error("$prefix.name", "duplicate Route name '$name'")
+        }
+        let strat_raw = optional_str(items[i], "strategy", "priority-fallback", "$prefix.strategy")?
+        let strategy = parse_strategy(strat_raw, "$prefix.strategy")?
+        let .Some(targets_val) = items[i].get("targets") else {
+            fail config_error("$prefix.targets", "Route '$name' must declare at least one Target")
+        }
+        let target_items = match targets_val {
+            .Array { items: ts } => ts
+            _ => fail config_error("$prefix.targets", "expected array of tables [[routes.targets]]")
+        }
+        if target_items.is_empty() {
+            fail config_error("$prefix.targets", "Route '$name' must declare at least one Target")
+        }
+        let targets: Vec<RouteTargetConfig> = []
+        for j in 0..target_items.len() {
+            let tprefix = "$prefix.targets[$j]"
+            reject_unknown_keys(target_items[j], ["account", "model", "priority"], tprefix)?
+            let account_id = require_str(target_items[j], "account", "$tprefix.account")?
+            if !has_account(accounts, account_id) {
+                fail config_error("$tprefix.account", "references unknown Upstream Account '$account_id'")
+            }
+            let model_id = require_str(target_items[j], "model", "$tprefix.model")?
+            let priority = parse_priority(target_items[j], "$tprefix.priority")?
+            targets.push(RouteTargetConfig { account_id, model_id, priority })
+        }
+        routes.push(RouteConfig { name, strategy, targets })
+    }
+    routes
+}
+
+pub fn parse_config(text: str) -> GatewayConfig fails { ConfigError } {
+    let doc = try {
+        toml.parse(text)?
+    } catch {
+        toml.Error { line, col, msg, .. } => {
+            fail ConfigError { path: "arahkan.toml", message: msg, line, col }
+        }
+    }
+    reject_unknown_keys(doc, ["gateway", "providers", "accounts", "routes"], "")?
+    let host = DEFAULT_BIND_HOST.clone()
+    let port: u16 = DEFAULT_BIND_PORT
+    if doc.get("gateway") is .Some(gw_val) {
+        reject_unknown_keys(gw_val, ["host", "port"], "gateway")?
+        let parsed_host = optional_str(gw_val, "host", DEFAULT_BIND_HOST, "gateway.host")?
+        let _ = parse_bind_ipv4(parsed_host)?
+        host = parsed_host.trim()
+        if gw_val.get("port") is .Some(port_val) {
+            match port_val {
+                .Int { v } => {
+                    if v < 1 || v > 65535 {
+                        fail config_error("gateway.port", "port must be between 1 and 65535")
+                    }
+                    port = v.to_u16()
+                }
+                _ => fail config_error("gateway.port", "expected integer port between 1 and 65535")
+            }
+        }
+    }
+    let providers = parse_providers(doc)?
+    let accounts = parse_accounts(doc, providers)?
+    let routes = parse_routes(doc, accounts)?
+    GatewayConfig { host, port, providers, accounts, routes }
+}

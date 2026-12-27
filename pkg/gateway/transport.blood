@@ -1,0 +1,834 @@
+namespace arahkan.gateway
+
+@derive(Copy, Eq, Show)
+pub enum TransportError {
+    BadUrl
+    InvalidHeader
+    TlsNotConfigured
+    ConnectFailed
+    ReadFailed
+    InvalidResponse
+    BodyTooLarge
+    RequestMismatch
+}
+
+// Linear credential carrier injected at the transport wire boundary.
+// Intentionally omits Show so credentials cannot leak into logs, recordings, or error messages.
+pub linear enum UpstreamAuth {
+    None
+    Bearer { secret: arahkan.domain.SecretBytes }
+    XApiKey { secret: arahkan.domain.SecretBytes }
+}
+
+pub fn UpstreamAuth.zeroize(move auth: UpstreamAuth) {
+    match move auth {
+        .None => ()
+        .Bearer { secret } => arahkan.domain.SecretBytes.zeroize(move secret)
+        .XApiKey { secret } => arahkan.domain.SecretBytes.zeroize(move secret)
+    }
+}
+
+pub fn UpstreamAuth.kind(auth: UpstreamAuth) -> arahkan.domain.AuthKind {
+    match auth {
+        .None => .None
+        .Bearer { .. } => .Bearer
+        .XApiKey { .. } => .XApiKey
+    }
+}
+
+pub fn UpstreamAuth.matches_bytes(auth: UpstreamAuth, expected_kind: arahkan.domain.AuthKind, expected_secret: [u8]) -> bool {
+    match auth {
+        .None => expected_kind is .None && expected_secret.is_empty()
+        .Bearer { secret } => expected_kind is .Bearer && secret.as_bytes() == expected_secret
+        .XApiKey { secret } => expected_kind is .XApiKey && secret.as_bytes() == expected_secret
+    }
+}
+
+// Non-secret outgoing upstream request metadata (safe to inspect and record in tests).
+@derive(Eq)
+pub struct UpstreamRequest {
+    pub method: http.Method
+    pub url: str
+    pub headers: Vec<arahkan.domain.HeaderPair>
+    pub body: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub struct RecordedUpstreamRequest {
+    pub method: http.Method
+    pub url: str
+    pub headers: Vec<arahkan.domain.HeaderPair>
+    pub body: Vec<u8>
+    pub auth_kind: arahkan.domain.AuthKind
+    pub auth_matched: bool
+}
+
+@derive(Eq, Show)
+pub struct UpstreamResponseHead {
+    pub status: u16
+    pub content_type: str
+    pub headers: Vec<arahkan.domain.HeaderPair>
+}
+
+@derive(Copy, Eq)
+priv enum StreamFraming {
+    Inline
+    Empty
+    Sized
+    Chunked
+    UntilClose
+}
+
+pub linear struct UpstreamStream {
+    pub head: UpstreamResponseHead
+    priv framing: StreamFraming
+    priv chunks: Vec<Vec<u8>>
+    priv next_idx: u64
+    priv tail_err: Option<TransportError>
+    priv fd: Option<std.os.Fd>
+    priv pending: std.bytes.Bytes
+    priv pending_off: u64
+    priv remaining: u64
+    priv total_body: u64
+    priv max_body_bytes: u64
+    priv chunked: http.ChunkedDecoder
+}
+
+pub fn UpstreamStream.from_chunks(
+    move head: UpstreamResponseHead,
+    move chunks: Vec<Vec<u8>>,
+    tail_err: Option<TransportError> = .None,
+) -> UpstreamStream {
+    UpstreamStream {
+        head,
+        framing: .Inline,
+        chunks,
+        next_idx: 0,
+        tail_err,
+        fd: .None,
+        pending: std.bytes.Bytes.new(),
+        pending_off: 0,
+        remaining: 0,
+        total_body: 0,
+        max_body_bytes: MAX_UPSTREAM_BODY_BYTES,
+        chunked: http.ChunkedDecoder.new(),
+    }
+}
+
+pub fn UpstreamStream.next_inline(mut stream: UpstreamStream) -> Option<Vec<u8>> fails { TransportError } {
+    if stream.next_idx < stream.chunks.len() {
+        let idx = stream.next_idx
+        stream.next_idx = idx + 1
+        let chunk = std.mem.replace(mut stream.chunks[idx], [])
+        return .Some(move chunk)
+    }
+    if stream.tail_err is .Some(err) {
+        stream.tail_err = .None
+        fail err
+    }
+    .None
+}
+
+pub fn UpstreamStream.close_inline(move stream: UpstreamStream) {
+    let UpstreamStream { fd, .. } = move stream
+    match move fd {
+        .Some(raw_fd) => {
+            let _ = std.os.into_raw(move raw_fd)
+        }
+        .None => ()
+    }
+}
+
+pub shareable service UpstreamTransport {
+    fn open(req: UpstreamRequest, move auth: UpstreamAuth) -> UpstreamStream fails { TransportError }
+    fn read_chunk(mut stream: UpstreamStream) -> Option<Vec<u8>> fails { TransportError }
+    fn close(move stream: UpstreamStream)
+}
+
+pub shareable service UpstreamTransportCtrl {
+    fn push_response(head: UpstreamResponseHead, chunks: Vec<Vec<u8>>)
+    fn push_auth_response(
+        expected_auth_kind: arahkan.domain.AuthKind,
+        expected_secret: str,
+        head: UpstreamResponseHead,
+        chunks: Vec<Vec<u8>>,
+    )
+    fn push_error(err: TransportError)
+    fn push_stream_error(head: UpstreamResponseHead, chunks: Vec<Vec<u8>>, err: TransportError)
+    fn recorded_requests() -> Vec<RecordedUpstreamRequest>
+}
+
+@derive(Eq)
+pub struct MemoryExchange {
+    pub match_url: str = ""
+    pub require_headers: Vec<arahkan.domain.HeaderPair> = []
+    pub require_auth_kind: Option<arahkan.domain.AuthKind> = .None
+    pub require_auth_secret: Option<str> = .None
+    pub require_body_exact: Option<str> = .None
+    pub response_head: UpstreamResponseHead
+    pub chunks: Vec<Vec<u8>>
+    pub open_err: Option<TransportError> = .None
+    pub tail_err: Option<TransportError> = .None
+}
+
+priv fn has_header_exact(headers: [arahkan.domain.HeaderPair], want: arahkan.domain.HeaderPair) -> bool {
+    for h in headers {
+        if h.name.eq_ignore_ascii_case(want.name) && h.value == want.value {
+            return true
+        }
+    }
+    false
+}
+
+pub fn memory_exchange_matches(ex: MemoryExchange, req: UpstreamRequest, auth: UpstreamAuth) -> bool {
+    if !ex.match_url.is_empty() && req.url != ex.match_url {
+        return false
+    }
+    for want in ex.require_headers {
+        if !has_header_exact(req.headers, want) {
+            return false
+        }
+    }
+    if ex.require_auth_kind is .Some(expected_kind) {
+        let expected_secret: [u8] = match ex.require_auth_secret {
+            .Some(s) => s
+            .None => b""
+        }
+        if !auth.matches_bytes(expected_kind, expected_secret) {
+            return false
+        }
+    }
+    if ex.require_body_exact is .Some(expected) {
+        let expected_bytes: [u8] = expected
+        if req.body.view_of() != expected_bytes {
+            return false
+        }
+    }
+    true
+}
+
+// Pure scripted exchange matcher shared by zero-capture VM test layers.
+pub fn memory_transport_open(
+    exchanges: [MemoryExchange],
+    req: UpstreamRequest,
+    move auth: UpstreamAuth,
+) -> UpstreamStream fails { TransportError } {
+    defer UpstreamAuth.zeroize(move auth)
+    for ex in exchanges {
+        if memory_exchange_matches(ex, req, auth) {
+            if ex.open_err is .Some(err) {
+                fail err
+            }
+            return UpstreamStream.from_chunks(
+                ex.response_head.clone(),
+                ex.chunks.clone(),
+                ex.tail_err,
+            )
+        }
+    }
+    fail .RequestMismatch
+}
+
+priv enum ScriptedReply {
+    Ok {
+        head: UpstreamResponseHead
+        chunks: Vec<Vec<u8>>
+        tail_err: Option<TransportError>
+        expected_auth: Option<(arahkan.domain.AuthKind, Vec<u8>)>
+    }
+    Err { err: TransportError }
+}
+
+priv struct MemoryTransportState {
+    priv queue: Vec<ScriptedReply>
+    priv queue_idx: u64
+    priv recorded: Vec<RecordedUpstreamRequest>
+}
+
+priv fn release_memory_transport(move store: std.sync.Shared<std.sync.Mutex<MemoryTransportState>>) {
+    std.sync.Shared.release_mutex_with<MemoryTransportState>(move store, { move st =>
+        let MemoryTransportState { queue, .. } = move st
+        for item in move queue {
+            if item is .Ok { expected_auth: .Some((_, secret_bytes)), .. } {
+                arahkan.domain.zeroize_bytes(mut secret_bytes)
+            }
+        }
+    })
+}
+
+// Stateful in-memory UpstreamTransport test double recording sanitized requests and streaming chunks.
+pub layer UpstreamTransport.Memory(): UpstreamTransport, UpstreamTransportCtrl {
+    let store: std.sync.Shared<std.sync.Mutex<MemoryTransportState>> = std.sync.Shared.new_mutex(
+        MemoryTransportState {
+            queue: [],
+            queue_idx: 0,
+            recorded: [],
+        },
+    )
+    defer release_memory_transport(move store)
+
+    fn open(req: UpstreamRequest, move auth: UpstreamAuth) -> UpstreamStream fails { TransportError } {
+        defer UpstreamAuth.zeroize(move auth)
+        let auth_kind = auth.kind()
+        let selected = std.sync.Shared.with_mutex<MemoryTransportState, Result<ScriptedReply, TransportError>>(store, { mut st =>
+            if st.queue_idx >= st.queue.len() {
+                st.recorded.push(RecordedUpstreamRequest {
+                    method: req.method,
+                    url: req.url.clone(),
+                    headers: req.headers.clone(),
+                    body: req.body.clone(),
+                    auth_kind,
+                    auth_matched: false,
+                })
+                return .Err(.ConnectFailed)
+            }
+            let idx = st.queue_idx
+            st.queue_idx += 1
+            let item = st.queue[idx].clone()
+            let matched = match item {
+                .Ok { expected_auth: .Some((ekind, esec)), .. } => auth.matches_bytes(ekind, esec.view_of())
+                _ => true
+            }
+            st.recorded.push(RecordedUpstreamRequest {
+                method: req.method,
+                url: req.url.clone(),
+                headers: req.headers.clone(),
+                body: req.body.clone(),
+                auth_kind,
+                auth_matched: matched,
+            })
+            if !matched {
+                return .Err(.RequestMismatch)
+            }
+            .Ok(move item)
+        })?
+        match selected {
+            .Err { err } => fail err
+            .Ok { head, chunks, tail_err, .. } => UpstreamStream.from_chunks(move head, move chunks, tail_err)
+        }
+    }
+
+    fn read_chunk(mut stream: UpstreamStream) -> Option<Vec<u8>> fails { TransportError } {
+        UpstreamStream.next_inline(mut stream)?
+    }
+
+    fn close(move stream: UpstreamStream) {
+        UpstreamStream.close_inline(move stream)
+    }
+
+    fn push_response(head: UpstreamResponseHead, chunks: Vec<Vec<u8>>) {
+        std.sync.Shared.with_mutex<MemoryTransportState, ()>(store, { mut st =>
+            st.queue.push(.Ok {
+                head: head.clone(),
+                chunks: chunks.clone(),
+                tail_err: .None,
+                expected_auth: .None,
+            })
+        })
+    }
+
+    fn push_auth_response(
+        expected_auth_kind: arahkan.domain.AuthKind,
+        expected_secret: str,
+        head: UpstreamResponseHead,
+        chunks: Vec<Vec<u8>>,
+    ) {
+        std.sync.Shared.with_mutex<MemoryTransportState, ()>(store, { mut st =>
+            st.queue.push(.Ok {
+                head: head.clone(),
+                chunks: chunks.clone(),
+                tail_err: .None,
+                expected_auth: .Some((expected_auth_kind, std.bytes.of_str(expected_secret))),
+            })
+        })
+    }
+
+    fn push_error(err: TransportError) {
+        std.sync.Shared.with_mutex<MemoryTransportState, ()>(store, { mut st =>
+            st.queue.push(.Err { err })
+        })
+    }
+
+    fn push_stream_error(head: UpstreamResponseHead, chunks: Vec<Vec<u8>>, err: TransportError) {
+        std.sync.Shared.with_mutex<MemoryTransportState, ()>(store, { mut st =>
+            st.queue.push(.Ok {
+                head: head.clone(),
+                chunks: chunks.clone(),
+                tail_err: .Some(err),
+                expected_auth: .None,
+            })
+        })
+    }
+
+    fn recorded_requests() -> Vec<RecordedUpstreamRequest> {
+        std.sync.Shared.with_mutex<MemoryTransportState, Vec<RecordedUpstreamRequest>>(store, { st =>
+            st.recorded.clone()
+        })
+    }
+}
+
+priv fn zeroize_bytes_buf(mut buf: std.bytes.Bytes) {
+    let n = buf.len()
+    if n > 0 {
+        let slice = buf.slice_mut(0, n)
+        std.mem.volatile_zero(mut slice)
+    }
+}
+
+priv fn method_str(m: http.Method) -> str {
+    match m {
+        .Get => "GET"
+        .Head => "HEAD"
+        .Post => "POST"
+        .Put => "PUT"
+        .Delete => "DELETE"
+        .Patch => "PATCH"
+        .Options => "OPTIONS"
+        .Connect => "CONNECT"
+        .Trace => "TRACE"
+        .Query => "QUERY"
+    }
+}
+
+priv fn method_expects_content_length(m: http.Method) -> bool {
+    m is .Post | .Put | .Patch
+}
+
+priv fn parse_header_lines(raw: str) -> (str, Vec<arahkan.domain.HeaderPair>) {
+    let content_type = ""
+    let headers: Vec<arahkan.domain.HeaderPair> = []
+    for line in raw.lines() {
+        let trimmed = line.trim_view()
+        if trimmed.is_empty() {
+            continue
+        }
+        let colon = try {
+            trimmed.find(":")?
+        } catch {
+            NotFound {} => continue
+        }
+        let name_trimmed = trimmed[0..colon].trim_view().to_owned()
+        let val_trimmed = trimmed[colon + 1..].trim_view().to_owned()
+        if name_trimmed.eq_ignore_ascii_case("content-type") && content_type.is_empty() {
+            content_type = val_trimmed.clone()
+        }
+        headers.push(arahkan.domain.HeaderPair { name: name_trimmed, value: val_trimmed })
+    }
+    (content_type, headers)
+}
+
+priv fn parse_socket_addr_str(addr_str: str, port: u16) -> Option<std.sys.SocketAddr> {
+    let trimmed = addr_str.trim()
+    let bare = if trimmed.starts_with("[") && trimmed.ends_with("]") && trimmed.len() >= 2 {
+        trimmed[1..trimmed.len() - 1].clone()
+    } else {
+        trimmed
+    }
+    try {
+        let ip4 = std.sys.Ipv4Addr.parse_bytes(bare)?
+        .Some(std.sys.SocketAddr.V4 { ip: ip4, port })
+    } catch {
+        std.Malformed {} => try {
+            let ip6 = std.sys.Ipv6Addr.parse_bytes(bare)?
+            .Some(std.sys.SocketAddr.V6 { ip: ip6, port })
+        } catch {
+            std.Malformed {} => .None
+        }
+    }
+}
+
+priv fn connect_host(host: str, port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { TransportError } {
+    let timeout = Option.Some(std.os.Timespec { sec: 15, nsec: 0 })
+    if parse_socket_addr_str(host, port) is .Some(addr) {
+        return try {
+            std.sys.Net.connect(addr, timeout)?
+        } catch {
+            std.sys.IoError { .. } => fail .ConnectFailed
+        }
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+        return try {
+            std.sys.Net.connect(addr, timeout)?
+        } catch {
+            std.sys.IoError { .. } => fail .ConnectFailed
+        }
+    }
+    let resolved = try {
+        std.sys.Dns.resolve(host)?
+    } catch {
+        std.sys.DnsError.InvalidHost { .. } => fail .ConnectFailed
+        std.sys.DnsError.NotFound { .. } => fail .ConnectFailed
+        std.sys.DnsError.TemporaryFailure { .. } => fail .ConnectFailed
+        std.sys.DnsError.ServerFailure { .. } => fail .ConnectFailed
+        std.sys.DnsError.OutOfMemory { .. } => fail .ConnectFailed
+        std.sys.DnsError.Platform { .. } => fail .ConnectFailed
+    }
+    for ip_text in resolved {
+        if parse_socket_addr_str(ip_text, port) is .Some(addr) {
+            let connected: Option<std.os.Fd> = try {
+                .Some(std.sys.Net.connect(addr, timeout)?)
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            match move connected {
+                .Some(fd) => return fd
+                .None => ()
+            }
+        }
+    }
+    fail .ConnectFailed
+}
+
+priv fn is_transport_managed_header(name: str) -> bool {
+    name.eq_ignore_ascii_case("host")
+        || name.eq_ignore_ascii_case("connection")
+        || name.eq_ignore_ascii_case("content-length")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+        || name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("x-api-key")
+}
+
+priv fn build_http1_request(
+    req: UpstreamRequest,
+    auth: UpstreamAuth,
+    parsed: http.Url,
+) -> std.bytes.Bytes fails { TransportError } {
+    let wire = std.bytes.Bytes.with_capacity(req.body.len() + 320)
+    wire.push_str(method_str(req.method))
+    wire.push_byte(' ')
+    wire.push_str(parsed.target)
+    wire.push_str(" HTTP/1.1\r\nHost: ")
+    wire.push_str(parsed.host)
+    if parsed.port != 80 {
+        wire.push_byte(':')
+        wire.push_u64(parsed.port.to_u64())
+    }
+    wire.push_str("\r\nConnection: close\r\n")
+    for h in req.headers {
+        if is_transport_managed_header(h.name) {
+            continue
+        }
+        if !arahkan.domain.is_valid_header_name(h.name) || !arahkan.domain.is_valid_header_value(h.value) {
+            zeroize_bytes_buf(mut wire)
+            fail .InvalidHeader
+        }
+        wire.push_str(h.name)
+        wire.push_str(": ")
+        wire.push_str(h.value)
+        wire.push_str("\r\n")
+    }
+    match auth {
+        .None => ()
+        .Bearer { secret } => {
+            if !secret.is_valid_header_value() {
+                zeroize_bytes_buf(mut wire)
+                fail .InvalidHeader
+            }
+            wire.push_str("Authorization: Bearer ")
+            wire.push_bytes(secret.as_bytes())
+            wire.push_str("\r\n")
+        }
+        .XApiKey { secret } => {
+            if !secret.is_valid_header_value() {
+                zeroize_bytes_buf(mut wire)
+                fail .InvalidHeader
+            }
+            wire.push_str("x-api-key: ")
+            wire.push_bytes(secret.as_bytes())
+            wire.push_str("\r\n")
+        }
+    }
+    if req.body.len() > 0 || method_expects_content_length(req.method) {
+        wire.push_str("Content-Length: ")
+        wire.push_u64(req.body.len())
+        wire.push_str("\r\n")
+    }
+    wire.push_str("\r\n")
+    if req.body.len() > 0 {
+        wire.push_bytes(req.body.view_of())
+    }
+    wire
+}
+
+priv fn find_head_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4 {
+        return .None
+    }
+    for i in 0..(buf.len() - 3) {
+        if buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
+            return .Some(i + 4)
+        }
+    }
+    .None
+}
+
+priv const MAX_UPSTREAM_HEAD_BYTES: u64 = 64 * 1024
+priv const MAX_UPSTREAM_BODY_BYTES: u64 = 16 * 1024 * 1024
+priv const UPSTREAM_RECV_CHUNK_BYTES: u64 = 16 * 1024
+priv const MAX_INTERIM_HEADS: u64 = 16
+
+priv fn read_final_reply_head(
+    fd: std.os.Fd,
+    is_head_method: bool,
+) -> (http.ReplyHead, std.bytes.Bytes) needs { std.sys.Net } fails { TransportError } {
+    let raw = std.bytes.Bytes.with_capacity(4096)
+    let total_head_bytes: u64 = 0
+    let interim_count: u64 = 0
+
+    loop {
+        loop {
+            if find_head_end(raw.view_of()).is_some() {
+                break
+            }
+            if total_head_bytes + raw.len() >= MAX_UPSTREAM_HEAD_BYTES {
+                fail .InvalidResponse
+            }
+            let budget = MAX_UPSTREAM_HEAD_BYTES - total_head_bytes - raw.len()
+            let n = try {
+                std.sys.Net.recv_upto(fd, mut raw, budget)?
+            } catch {
+                std.sys.IoError { .. } => fail .ReadFailed
+            }
+            if n == 0 {
+                fail .InvalidResponse
+            }
+        }
+
+        let parsed_head = try {
+            http.parse_reply_head(raw.view_of(), is_head_method)?
+        } catch {
+            http.BadReply { .. } => fail .InvalidResponse
+        }
+        if total_head_bytes + parsed_head.body_start > MAX_UPSTREAM_HEAD_BYTES {
+            fail .InvalidResponse
+        }
+        total_head_bytes += parsed_head.body_start
+
+        let rest = std.bytes.Bytes.new()
+        if parsed_head.body_start < raw.len() {
+            rest.push_bytes(raw.view_of()[parsed_head.body_start..raw.len()])
+        }
+
+        let is_interim = parsed_head.status >= 100 && parsed_head.status < 200 && parsed_head.status != 101
+        if is_interim {
+            interim_count += 1
+            if interim_count > MAX_INTERIM_HEADS {
+                fail .InvalidResponse
+            }
+            raw = move rest
+            continue
+        }
+
+        return (parsed_head, move rest)
+    }
+}
+
+priv fn read_until_close_step(
+    mut stream: UpstreamStream,
+) -> Option<Vec<u8>> needs { std.sys.Net } fails { TransportError } {
+    if stream.pending_off < stream.pending.len() {
+        let out = std.bytes.Bytes.with_capacity(stream.pending.len() - stream.pending_off)
+        out.push_bytes(stream.pending.view_of()[stream.pending_off..stream.pending.len()])
+        stream.pending.clear()
+        stream.pending_off = 0
+        if stream.total_body + out.len() > stream.max_body_bytes {
+            fail .BodyTooLarge
+        }
+        stream.total_body += out.len()
+        return .Some(std.bytes.Bytes.into_vec(move out))
+    }
+    if stream.total_body >= stream.max_body_bytes {
+        let probe = std.bytes.Bytes.with_capacity(1)
+        let n = match stream.fd {
+            .Some(fd) => try {
+                std.sys.Net.recv_upto(fd, mut probe, 1)?
+            } catch {
+                std.sys.IoError { .. } => fail .ReadFailed
+            }
+            .None => fail .ReadFailed
+        }
+        if n == 0 {
+            return .None
+        }
+        fail .BodyTooLarge
+    }
+    let max_step = stream.max_body_bytes - stream.total_body
+    let want = if max_step < UPSTREAM_RECV_CHUNK_BYTES { max_step } else { UPSTREAM_RECV_CHUNK_BYTES }
+    let buf = std.bytes.Bytes.with_capacity(want)
+    let n = match stream.fd {
+        .Some(fd) => try {
+            std.sys.Net.recv_upto(fd, mut buf, want)?
+        } catch {
+            std.sys.IoError { .. } => fail .ReadFailed
+        }
+        .None => fail .ReadFailed
+    }
+    if n == 0 {
+        return .None
+    }
+    stream.total_body += n
+    .Some(std.bytes.Bytes.into_vec(move buf))
+}
+
+// Incremental cleartext HTTP/1.1 upstream transport over std.sys.Net + sans-I/O pkg/http framing
+// (`http.parse_reply_head` + `http.ChunkedDecoder`), compliant with ADR 0003.
+// Supports local http:// endpoints (IPv4, IPv6, localhost, DNS); rejects https:// until static
+// rustls-ffi TlsTransport lands.
+pub layer UpstreamTransport.CleartextHttp: UpstreamTransport needs { std.sys.Net, std.sys.Dns } {
+    fn open(req: UpstreamRequest, move auth: UpstreamAuth) -> UpstreamStream fails { TransportError } {
+        defer UpstreamAuth.zeroize(move auth)
+        let parsed = try {
+            http.parse_url(req.url)?
+        } catch {
+            http.BadUrl { .. } => fail .BadUrl
+        }
+        if parsed.scheme is .Https {
+            fail .TlsNotConfigured
+        }
+        let wire = build_http1_request(req, auth, parsed)?
+        defer zeroize_bytes_buf(mut wire)
+
+        let fd = connect_host(parsed.host, parsed.port)?
+        errdefer std.sys.Net.close_quiet(move fd)
+
+        try {
+            std.sys.Net.send(fd, wire.view_of())?
+        } catch {
+            std.sys.IoError { .. } => fail .ConnectFailed
+        }
+
+        let (parsed_head, pending) = read_final_reply_head(fd, req.method is .Head)?
+        let (content_type, headers) = parse_header_lines(parsed_head.headers)
+        let head = UpstreamResponseHead {
+            status: parsed_head.status,
+            content_type,
+            headers,
+        }
+
+        let (framing, remaining): (StreamFraming, u64) = match parsed_head.framing {
+            .Empty => (.Empty, 0)
+            .Sized { len } => {
+                if len > MAX_UPSTREAM_BODY_BYTES {
+                    fail .BodyTooLarge
+                }
+                (.Sized, len)
+            }
+            .Chunked => (.Chunked, 0)
+            .UntilClose => (.UntilClose, 0)
+        }
+
+        UpstreamStream {
+            head,
+            framing,
+            chunks: [],
+            next_idx: 0,
+            tail_err: .None,
+            fd: .Some(move fd),
+            pending,
+            pending_off: 0,
+            remaining,
+            total_body: 0,
+            max_body_bytes: MAX_UPSTREAM_BODY_BYTES,
+            chunked: http.ChunkedDecoder.new(),
+        }
+    }
+
+    fn read_chunk(mut stream: UpstreamStream) -> Option<Vec<u8>> fails { TransportError } {
+        match stream.framing {
+            .Inline => return UpstreamStream.next_inline(mut stream)?
+            .Empty => return .None
+            .Sized => {
+                if stream.remaining == 0 {
+                    return .None
+                }
+                if stream.pending_off < stream.pending.len() {
+                    let avail = stream.pending.len() - stream.pending_off
+                    let take = if avail < stream.remaining { avail } else { stream.remaining }
+                    let out = std.bytes.Bytes.with_capacity(take)
+                    out.push_bytes(stream.pending.view_of()[stream.pending_off..(stream.pending_off + take)])
+                    stream.pending_off += take
+                    stream.remaining -= take
+                    if stream.pending_off >= stream.pending.len() {
+                        stream.pending.clear()
+                        stream.pending_off = 0
+                    }
+                    return .Some(std.bytes.Bytes.into_vec(move out))
+                }
+                let want = if stream.remaining < UPSTREAM_RECV_CHUNK_BYTES { stream.remaining } else { UPSTREAM_RECV_CHUNK_BYTES }
+                let buf = std.bytes.Bytes.with_capacity(want)
+                let n = match stream.fd {
+                    .Some(fd) => try {
+                        std.sys.Net.recv_upto(fd, mut buf, want)?
+                    } catch {
+                        std.sys.IoError { .. } => fail .ReadFailed
+                    }
+                    .None => fail .ReadFailed
+                }
+                if n == 0 {
+                    fail .ReadFailed
+                }
+                stream.remaining -= n
+                .Some(std.bytes.Bytes.into_vec(move buf))
+            }
+            .Chunked => {
+                if stream.chunked.is_done() {
+                    return .None
+                }
+                loop {
+                    if stream.pending_off < stream.pending.len() {
+                        let decoded = std.bytes.Bytes.new()
+                        let cap = MAX_UPSTREAM_BODY_BYTES - stream.total_body
+                        let used = try {
+                            stream.chunked.feed_bounded(
+                                stream.pending.view_of()[stream.pending_off..stream.pending.len()],
+                                mut decoded,
+                                cap,
+                            )?
+                        } catch {
+                            http.BadReply { .. } => fail .InvalidResponse
+                            http.BodyTooLarge { .. } => fail .BodyTooLarge
+                        }
+                        stream.pending_off += used
+                        if stream.pending_off >= stream.pending.len() {
+                            stream.pending.clear()
+                            stream.pending_off = 0
+                        }
+                        if decoded.len() > 0 {
+                            stream.total_body += decoded.len()
+                            return .Some(std.bytes.Bytes.into_vec(move decoded))
+                        }
+                        if stream.chunked.is_done() {
+                            return .None
+                        }
+                    }
+                    let n = match stream.fd {
+                        .Some(fd) => try {
+                            std.sys.Net.recv_upto(fd, mut stream.pending, UPSTREAM_RECV_CHUNK_BYTES)?
+                        } catch {
+                            std.sys.IoError { .. } => fail .ReadFailed
+                        }
+                        .None => fail .ReadFailed
+                    }
+                    if n == 0 {
+                        try {
+                            stream.chunked.finish()?
+                        } catch {
+                            http.BadReply { .. } => fail .InvalidResponse
+                        }
+                        return .None
+                    }
+                }
+            }
+            .UntilClose => read_until_close_step(mut stream)?
+        }
+    }
+
+    fn close(move stream: UpstreamStream) {
+        let UpstreamStream { fd, .. } = move stream
+        match move fd {
+            .Some(raw_fd) => std.sys.Net.close_quiet(move raw_fd)
+            .None => ()
+        }
+    }
+}

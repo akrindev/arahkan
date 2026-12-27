@@ -1,0 +1,170 @@
+namespace arahkan.domain
+
+test "parse_config loads valid arahkan.toml with Providers, Upstream Accounts, Targets, and Routes" {
+    let raw = r#"
+[gateway]
+host = "127.0.0.1"
+port = 8787
+
+[[providers]]
+id = "openai"
+dialect = "openai_chat"
+base_url = "https://api.openai.com/"
+auth_kind = "bearer"
+
+[providers.extra_headers]
+OpenAI-Organization = "org-arahkan"
+
+[[providers]]
+id = "local-ollama"
+dialect = "openai_chat"
+base_url = "http://127.0.0.1:11434/v1/"
+auth_kind = "none"
+
+[[accounts]]
+id = "openai-primary"
+provider = "openai"
+secret_ref = "openai:primary"
+label = "Primary"
+
+[[accounts]]
+id = "ollama-local"
+provider = "local-ollama"
+
+[[routes]]
+name = "chat-default"
+strategy = "priority-fallback"
+
+[[routes.targets]]
+account = "ollama-local"
+model = "qwen3:8b"
+
+[[routes.targets]]
+account = "openai-primary"
+model = "gpt-4.1"
+priority = 10
+"#
+    let cfg = parse_config(raw)?
+    assert cfg.host == "127.0.0.1"
+    assert cfg.port == 8787
+    assert cfg.providers.len() == 2
+    assert cfg.providers[0].id == "openai"
+    assert cfg.providers[0].base_url == "https://api.openai.com"
+    assert cfg.providers[1].base_url == "http://127.0.0.1:11434/v1"
+    assert cfg.providers[0].auth_kind == .Bearer
+    assert cfg.providers[0].extra_headers.len() == 1
+    assert cfg.providers[0].extra_headers[0].name == "OpenAI-Organization"
+    assert cfg.providers[0].extra_headers[0].value == "org-arahkan"
+    assert cfg.accounts.len() == 2
+    assert cfg.accounts[0].enabled
+    assert cfg.routes.len() == 1
+    assert cfg.routes[0].name == "chat-default"
+    assert cfg.routes[0].targets.len() == 2
+    // Omitted priority defaults to lowest priority (u32.MAX) so explicit priority=10 wins.
+    assert cfg.routes[0].targets[0].priority == std.u32.MAX
+    assert cfg.routes[0].targets[1].priority == 10
+    assert cfg.find_provider("openai") is .Some(_)
+    assert cfg.find_account("openai-primary") is .Some(_)
+    assert cfg.find_route("chat-default") is .Some(_)
+}
+
+test "parse_config rejects malformed TOML with line and column diagnostics" {
+    let res = try parse_config("[gateway\nport = 8787")
+    match res {
+        .Err(err) => {
+            assert err.line >= 1
+            assert err.col >= 1
+            assert err.message.len() > 0
+        }
+        .Ok(_) => assert false
+    }
+}
+
+test "parse_config rejects out-of-range port and invalid gateway.host without trapping" {
+    assert (try parse_config("[gateway]\nport = 0\n")).is_err()
+    assert (try parse_config("[gateway]\nport = -5\n")).is_err()
+    assert (try parse_config("[gateway]\nport = 70000\n")).is_err()
+    assert (try parse_config("[gateway]\nhost = \"not a host\"\n")).is_err()
+    assert (try parse_config("[gateway]\nhost = \"999.0.0.1\"\n")).is_err()
+    assert parse_bind_ipv4("localhost")? == 0x7f00_0001u32
+    assert parse_bind_ipv4("127.0.0.1")? == 0x7f00_0001u32
+}
+
+test "parse_config rejects unknown keys, invalid base_url, RFC 9110 header violations, unknown refs, and empty targets" {
+    // Unknown root/nested key typos must fail loudly.
+    assert (try parse_config("[[provider]]\nid = \"openai\"\n")).is_err()
+    assert (try parse_config(r#"
+[[providers]]
+id = "openai"
+dialect = "openai_chat"
+base_url = "https://api.openai.com"
+auth_kind = "none"
+
+[[accounts]]
+id = "acct-1"
+provider = "openai"
+enable = false
+"#)).is_err()
+
+    // Invalid base_url shapes (userinfo, query, fragment, missing host).
+    for bad_url in [
+        "https://user:pass@api.openai.com",
+        "https://api.openai.com?foo=1",
+        "https://api.openai.com#frag",
+        "http://:8080",
+        "http:///path",
+        "ftp://api.openai.com",
+    ] {
+        let toml_text = "[[providers]]\nid = \"p\"\ndialect = \"openai_chat\"\nbase_url = \"$bad_url\"\nauth_kind = \"none\"\n"
+        assert (try parse_config(toml_text)).is_err()
+    }
+
+    // RFC 9110 header name/value validation.
+    assert !is_valid_header_name("Bad(Header)")
+    assert !is_valid_header_name("Bad;Header")
+    assert !is_valid_header_value("bad\x07bell")
+    assert !is_valid_header_value("bad\r\nInjected: 1")
+    assert is_valid_header_name("X-Custom_Header.1")
+    assert is_valid_header_value("ok\tvalue")
+
+    let unknown_provider = r#"
+[[accounts]]
+id = "acct-1"
+provider = "missing-provider"
+secret_ref = "ref-1"
+"#
+    assert (try parse_config(unknown_provider)).is_err()
+
+    let missing_secret = r#"
+[[providers]]
+id = "openai"
+dialect = "openai_chat"
+base_url = "https://api.openai.com"
+auth_kind = "bearer"
+
+[[accounts]]
+id = "acct-1"
+provider = "openai"
+"#
+    assert (try parse_config(missing_secret)).is_err()
+
+    let empty_targets = r#"
+[[routes]]
+name = "empty-route"
+"#
+    assert (try parse_config(empty_targets)).is_err()
+}
+
+test "SecretBytes validates header bytes, exposes owned UTF-8 text, and zeroize_bytes erases memory" {
+    let secret = SecretBytes.from_str("sk-test-secret-123")
+    defer SecretBytes.zeroize(move secret)
+    assert secret.len() == 18
+    assert secret.is_valid_header_value()
+    assert secret.to_str()? == "sk-test-secret-123"
+
+    let raw = std.bytes.of_str("sk-erase-me")
+    zeroize_bytes(mut raw)
+    for b in raw {
+        assert b == 0u8
+    }
+}
