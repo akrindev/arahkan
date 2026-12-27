@@ -105,7 +105,12 @@ test "runtime.json discovery writes owner-only 0o600 files and rejects permissiv
                 let st = std.sys.Fs.lstat(path)?
                 assert (st.mode & 0o077u16) == 0u16
             }
-            remove_runtime_discovery(path)
+            let replacement = discovery.clone()
+            replacement.admin_token = "new-owner"
+            write_runtime_discovery(path, replacement)?
+            remove_runtime_discovery(path, discovery.admin_token)
+            assert std.sys.Fs.exists(path)?
+            remove_runtime_discovery(path, replacement.admin_token)
             assert !std.sys.Fs.exists(path)?
         }
     }

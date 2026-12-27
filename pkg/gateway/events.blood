@@ -172,7 +172,7 @@ pub fn EventRing.replay_since(ring: EventRing, last_event_id: Option<u64>) -> Re
         return .NeedSnapshot
     }
     let latest = ring.latest_seq()
-    if cursor > latest || cursor < ring.replay_floor {
+    if cursor > latest || cursor < ring.replay_floor.saturating_sub(1) {
         return .NeedSnapshot
     }
     let total = ring.records.len()

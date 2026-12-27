@@ -238,18 +238,6 @@ priv fn has_account_budget(config: arahkan.domain.GatewayConfig, account_id: str
     }
 }
 
-priv fn has_any_budget(config: arahkan.domain.GatewayConfig) -> bool {
-    if config.budgets.global_monthly_usd.is_some() {
-        return true
-    }
-    for acct in config.accounts {
-        if acct.enabled && acct.monthly_budget_usd.is_some() {
-            return true
-        }
-    }
-    false
-}
-
 priv fn collect_account_headroom_updates(
     config: arahkan.domain.GatewayConfig,
     st: QuotaState,
@@ -482,7 +470,7 @@ priv fn initial_quota_state(
 
     let (spend_restored, account_spend, global_spend) = match restore_spend_from_ledger(month_start) {
         .Some((accts, global)) => (true, move accts, global)
-        .None => (!has_any_budget(config), Map.new<str, decimal.Decimal>(), decimal.Decimal.ZERO)
+        .None => (false, Map.new<str, decimal.Decimal>(), decimal.Decimal.ZERO)
     }
 
     std.sync.Mutex.new(QuotaState {
@@ -624,7 +612,7 @@ priv fn release_quota_publication(move output: std.sync.Mutex<QuotaPublication>)
 priv fn publish_quota_outputs(
     state: std.sync.Mutex<QuotaState>, output: std.sync.Mutex<QuotaPublication>,
     widget: Option<WidgetPublication>, event: Option<SseEventRecord>,
-) needs { WidgetSnapshotSink, http.SseHub } {
+) needs { WidgetSnapshotSink, http.SseHub, std.sys.Clock } {
     std.sync.Mutex.with(output, { mut last =>
         let floor = std.sync.Mutex.with(state, { st => st.ring.replay_floor() })
         if widget is .Some(snapshot) {
@@ -636,8 +624,24 @@ priv fn publish_quota_outputs(
                 }
             }
         }
-        if event is .Some(record) {
-            if record.id >= floor && record.id > last.event_seq {
+        if event.is_some() {
+            let pending: Vec<SseEventRecord> = std.sync.Mutex.with(state, { mut st =>
+                let cursor = std.num.max(last.event_seq, st.ring.replay_floor().saturating_sub(1))
+                match st.ring.replay_since(.Some(cursor)) {
+                    .Events(records) => move records
+                    .NeedSnapshot => {
+                        let config = st.config.clone()
+                        let snapshot = build_snapshot(config, mut st, wall_ms())
+                        [SseEventRecord {
+                            id: snapshot.seq,
+                            wire_id: st.ring.format_wire_id(snapshot.seq),
+                            event: EventKind.wire_name(.Snapshot),
+                            data: std.json.encode(snapshot),
+                        }]
+                    }
+                }
+            })
+            for record in pending {
                 emit_sse_frame(record)
                 last.event_seq = record.id
             }
@@ -708,6 +712,15 @@ priv fn track_burst(mut st: QuotaState, account_id: str, now_ms: u64) -> bool {
     let triggered = next.count >= BURST_REQUEST_THRESHOLD
     st.recent_bursts.insert(account_id.clone(), next)
     triggered
+}
+
+priv fn poll_source_unchanged(
+    previous: arahkan.domain.GatewayConfig, current: arahkan.domain.GatewayConfig, account_id: str,
+) -> bool {
+    let .Some(before) = previous.find_account(account_id) else { return false }
+    let .Some(after) = current.find_account(account_id) else { return false }
+    if !after.enabled || !after.poll_usage || before != after { return false }
+    previous.find_provider(before.provider_id) == current.find_provider(after.provider_id)
 }
 
 priv fn control_snapshot_commit(mut st: QuotaState, now: u64, kind: EventKind) -> ObsCommit {
@@ -1143,6 +1156,9 @@ pub layer QuotaRuntime.Live(
             if st.config.accounts != next.accounts || st.config.routes != next.routes || st.config.tier_pools != next.tier_pools {
                 seed_config_windows(mut st.engine, next, feed, st.catalog, now)
             }
+            if st.config.accounts != next.accounts || st.config.providers != next.providers {
+                OAuthRuntime.configure(next)
+            }
             st.config = next.clone()
             .Ok(control_snapshot_commit(mut st, now, event))
         })
@@ -1252,18 +1268,19 @@ pub layer QuotaRuntime.Live(
 
         for claim in claims {
             let acct_id = claim.account_id
-            let config = std.sync.Mutex.with(state, { st => st.config.clone() })
-            let fetched = try fetch_usage_windows(config, acct_id, claim.started_at_ms)
+            let requested_config = std.sync.Mutex.with(state, { st => st.config.clone() })
+            let fetched = try fetch_usage_windows(requested_config, acct_id, claim.started_at_ms)
             let done_ms = wall_ms()
             let commit: PollCommit = std.sync.Mutex.with(state, { mut st =>
                 let _ = st.polling_in_flight.remove(acct_id)
-                st.poll_scheduler.mark_polled_gen(acct_id, claim.trigger_gen, done_ms)
+                let unchanged = poll_source_unchanged(requested_config, st.config, acct_id)
+                if unchanged { st.poll_scheduler.mark_polled_gen(acct_id, claim.trigger_gen, done_ms) }
                 let config = st.config.clone()
                 let windows = match fetched {
                     .Ok(ws) => move ws
                     .Err(_) => []
                 }
-                if windows.is_empty() {
+                if !unchanged || windows.is_empty() {
                     return PollCommit {
                         sse_record: .None,
                         widget_bytes: .None,

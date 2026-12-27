@@ -37,7 +37,7 @@ stop_daemon() {
 
 cleanup() {
   if [ -n "$pid" ]; then stop_daemon || true; fi
-  rm -f "$CONFIG" "$HEALTH_OUT" "$ARAHKAN_RUNTIME_PATH"
+  rm -f "$CONFIG" "$HEALTH_OUT" "$ARAHKAN_RUNTIME_PATH" "${SMOKE_DIR}/.runtime.json.lock"
   rmdir "$SMOKE_DIR"
 }
 trap cleanup EXIT

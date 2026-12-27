@@ -497,14 +497,16 @@ pub layer OAuthLogin.Live(
             })
             return callback_result(403)
         }
-        if !exchange_login_code(attempts, config, id, redirect_uri, code, move attempt) {
+        let current = QuotaRuntime.control_view(config)
+        if !exchange_login_code(attempts, current.config, id, redirect_uri, code, move attempt) {
             return callback_result(502)
         }
         callback_result(200)
     }
 
     fn poll_due(account_id: str) {
-        poll_login_device(attempts, config, account_id)
+        let current = QuotaRuntime.control_view(config)
+        poll_login_device(attempts, current.config, account_id)
     }
 }
 

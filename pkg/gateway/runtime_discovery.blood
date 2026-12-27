@@ -181,6 +181,10 @@ pub fn write_runtime_discovery(
         fail .InvalidPath
     }
     ensure_runtime_parent_dir(path)?
+    let lock = std.sys.Fs.lock_path(path) catch {
+        std.sys.IoError { .. } => fail .IoFailed
+    }
+    defer std.sys.Fs.Lock.release(move lock)
     remove_stale_or_permissive_posix(path)?
     let text = std.json.encode(discovery)
     defer zeroize_oauth_text(move text)
@@ -224,9 +228,12 @@ pub fn load_runtime_discovery(
     parsed
 }
 
-pub fn remove_runtime_discovery(path: str) needs { std.sys.Fs } {
-    if path.trim_view().is_empty() {
-        return
+pub fn remove_runtime_discovery(path: str, owner_token: str) needs { std.sys.Fs } {
+    let .Ok(lock) = try std.sys.Fs.lock_path(path) else { return }
+    defer std.sys.Fs.Lock.release(move lock)
+    let .Ok(current) = try load_runtime_discovery(path) else { return }
+    defer zeroize_oauth_text(move current.admin_token)
+    if current.admin_token == owner_token {
+        std.sys.Fs.remove(path) ?? ()
     }
-    std.sys.Fs.remove(path) ?? ()
 }

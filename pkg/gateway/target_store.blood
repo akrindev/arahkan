@@ -37,7 +37,7 @@ priv fn target_paths(target: arahkan.domain.GatewayTarget) -> Vec<str> {
     for raw in move configured {
         let trimmed = raw.trim()
         if !trimmed.is_empty() {
-            let normalized = std.path.normalize(trimmed)
+            let normalized = std.path.normalize_in(std.path.host_flavor(), trimmed)
             paths.push(move normalized)
         }
     }

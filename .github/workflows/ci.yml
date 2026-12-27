@@ -604,7 +604,8 @@ jobs:
               Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
               $proc.WaitForExit(5000) | Out-Null
             }
-            Remove-Item -LiteralPath $runtimePath -Force -ErrorAction SilentlyContinue
+            $runtimeLock = Join-Path $env:RUNNER_TEMP ".$(Split-Path -Leaf $runtimePath).lock"
+            Remove-Item -LiteralPath $runtimePath, $runtimeLock -Force -ErrorAction SilentlyContinue
           }
 
       - name: Package Gateway preview

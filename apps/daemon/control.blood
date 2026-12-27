@@ -23,12 +23,7 @@ priv fn run_control_listener(host: str, port: u16, path: Option<str>, token: str
         }
     }
     defer {
-        if path is .Some(file) {
-            if (try arahkan.gateway.load_runtime_discovery(file)) is .Ok(current) {
-                if current.admin_token == token { arahkan.gateway.remove_runtime_discovery(file) }
-                arahkan.gateway.zeroize_oauth_text(move current.admin_token)
-            }
-        }
+        if path is .Some(file) { arahkan.gateway.remove_runtime_discovery(file, token) }
     }
     std.sys.Stdio.eprintln("arahkan-daemon: listening on http://$host:$bound_port")
     arahkan.gateway.serve_bound_server(move server)?
