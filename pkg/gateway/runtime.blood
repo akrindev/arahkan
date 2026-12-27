@@ -1,0 +1,219 @@
+namespace arahkan.gateway
+
+priv struct RouterRuntimeState {
+    priv active_profile: arahkan.domain.RouteProfile
+    priv rr_counters: Map<str, u64>
+    priv circuits: arahkan.router.CircuitBreakerState
+    priv metrics: Map<str, arahkan.router.TargetMetrics>
+}
+
+pub linear struct RouterRuntime {
+    priv inner: std.sync.Shared<std.sync.Mutex<RouterRuntimeState>>
+}
+
+pub fn RouterRuntime.new(
+    default_profile: arahkan.domain.RouteProfile,
+    cb_config: arahkan.router.CircuitBreakerConfig = arahkan.router.CircuitBreakerConfig {},
+) -> RouterRuntime {
+    RouterRuntime {
+        inner: std.sync.Shared.new_mutex(RouterRuntimeState {
+            active_profile: default_profile,
+            rr_counters: Map.new<str, u64>(),
+            circuits: arahkan.router.CircuitBreakerState.new(cb_config),
+            metrics: Map.new<str, arahkan.router.TargetMetrics>(),
+        }),
+    }
+}
+
+pub fn RouterRuntime.from_config(config: arahkan.domain.GatewayConfig) -> RouterRuntime {
+    RouterRuntime.new(config.default_profile)
+}
+
+pub fn RouterRuntime.share(rt: RouterRuntime) -> RouterRuntime {
+    RouterRuntime {
+        inner: std.sync.Shared.share(rt.inner),
+    }
+}
+
+pub fn RouterRuntime.release(move rt: RouterRuntime) {
+    let RouterRuntime { inner } = move rt
+    std.sync.Shared.release_mutex<RouterRuntimeState>(move inner)
+}
+
+pub fn RouterRuntime.set_profile(rt: RouterRuntime, profile: arahkan.domain.RouteProfile) {
+    std.sync.Shared.with_mutex<RouterRuntimeState, ()>(rt.inner, { mut st =>
+        st.active_profile = profile
+    })
+}
+
+pub fn RouterRuntime.get_profile(rt: RouterRuntime) -> arahkan.domain.RouteProfile {
+    std.sync.Shared.with_mutex<RouterRuntimeState, arahkan.domain.RouteProfile>(rt.inner, { st =>
+        st.active_profile
+    })
+}
+
+pub fn RouterRuntime.set_quota_headroom(
+    rt: RouterRuntime,
+    account_id: str,
+    model_id: str,
+    permille: u32,
+) {
+    let clamped = if permille > 1000 { 1000u32 } else { permille }
+    let key = arahkan.router.metrics_key(account_id, model_id)
+    std.sync.Shared.with_mutex<RouterRuntimeState, ()>(rt.inner, { mut st =>
+        let cur = st.metrics.lookup(key) ?? arahkan.router.TargetMetrics {}
+        st.metrics.insert(
+            key.clone(),
+            arahkan.router.TargetMetrics {
+                ewma_latency_ms: cur.ewma_latency_ms,
+                latency_samples: cur.latency_samples,
+                quota_remaining_permille: clamped,
+            },
+        )
+    })
+}
+
+pub fn RouterRuntime.next_routing_context(
+    rt: RouterRuntime,
+    route_name: str,
+    required_capabilities: arahkan.domain.CapabilityMask,
+    now_ms: u64,
+) -> arahkan.router.RoutingContext {
+    std.sync.Shared.with_mutex<RouterRuntimeState, arahkan.router.RoutingContext>(rt.inner, { mut st =>
+        let cursor = st.rr_counters.lookup(route_name) ?? 0u64
+        st.rr_counters.insert(route_name.clone(), cursor + 1)
+        arahkan.router.RoutingContext {
+            required_capabilities,
+            profile: st.active_profile,
+            round_robin_cursor: cursor,
+            now_ms,
+            circuits: st.circuits.clone(),
+            metrics: st.metrics.clone(),
+        }
+    })
+}
+
+pub fn RouterRuntime.begin_probe(
+    rt: RouterRuntime,
+    provider_id: str,
+    account_id: str,
+    model_id: str,
+    now_ms: u64,
+) -> bool {
+    std.sync.Shared.with_mutex<RouterRuntimeState, bool>(rt.inner, { mut st =>
+        st.circuits.begin_probe(provider_id, account_id, model_id, now_ms)
+    })
+}
+
+pub fn RouterRuntime.release_probe(
+    rt: RouterRuntime,
+    provider_id: str,
+    account_id: str,
+    model_id: str,
+) {
+    std.sync.Shared.with_mutex<RouterRuntimeState, ()>(rt.inner, { mut st =>
+        st.circuits.release_probe(provider_id, account_id, model_id)
+    })
+}
+
+pub fn RouterRuntime.record_success(
+    rt: RouterRuntime,
+    provider_id: str,
+    account_id: str,
+    model_id: str,
+    latency_ms: u64,
+    now_ms: u64,
+) {
+    let key = arahkan.router.metrics_key(account_id, model_id)
+    std.sync.Shared.with_mutex<RouterRuntimeState, ()>(rt.inner, { mut st =>
+        st.circuits.record_success(provider_id, account_id, model_id, now_ms)
+        let cur = st.metrics.lookup(key) ?? arahkan.router.TargetMetrics {}
+        let next_ewma = if cur.latency_samples == 0 {
+            latency_ms
+        } else {
+            // 30% new sample, 70% prior EWMA.
+            (cur.ewma_latency_ms * 7 + latency_ms * 3) / 10
+        }
+        st.metrics.insert(
+            key.clone(),
+            arahkan.router.TargetMetrics {
+                ewma_latency_ms: next_ewma,
+                latency_samples: cur.latency_samples + 1,
+                quota_remaining_permille: cur.quota_remaining_permille,
+            },
+        )
+    })
+}
+
+pub fn RouterRuntime.record_failure(
+    rt: RouterRuntime,
+    provider_id: str,
+    account_id: str,
+    model_id: str,
+    kind: arahkan.router.FailureKind,
+    now_ms: u64,
+) {
+    std.sync.Shared.with_mutex<RouterRuntimeState, ()>(rt.inner, { mut st =>
+        st.circuits.record_failure(provider_id, account_id, model_id, kind, now_ms)
+    })
+}
+
+pub fn RouterRuntime.circuit_snapshot(
+    rt: RouterRuntime,
+    scope: arahkan.router.CircuitScope,
+    key: str,
+    now_ms: u64,
+) -> arahkan.router.CircuitStatus {
+    std.sync.Shared.with_mutex<RouterRuntimeState, arahkan.router.CircuitStatus>(rt.inner, { st =>
+        st.circuits.status_of(scope, key, now_ms)
+    })
+}
+
+pub fn parse_retry_after_ms(headers: [arahkan.domain.HeaderPair]) -> Option<u64> {
+    for h in headers {
+        if h.name.eq_ignore_ascii_case("retry-after") {
+            let trimmed = h.value.trim_view()
+            if trimmed.is_empty() {
+                return .None
+            }
+            let secs = try {
+                std.num.parse_u64(trimmed)?
+            } catch {
+                std.Malformed {} | std.Overflow {} => return .None
+            }
+            let ms = if std.u64.MAX / 1000 >= secs { secs * 1000 } else { std.u64.MAX }
+            return .Some(ms)
+        }
+    }
+    .None
+}
+
+pub fn is_retryable_status(status: u16) -> bool {
+    status == 429 || status == 500 || status == 502 || status == 503 || status == 504
+}
+
+pub fn classify_http_failure(
+    status: u16,
+    headers: [arahkan.domain.HeaderPair],
+) -> Option<arahkan.router.FailureKind> {
+    if status == 429 {
+        return .Some(.RateLimited { retry_after_ms: parse_retry_after_ms(headers) })
+    }
+    if status == 401 || status == 403 {
+        return .Some(.AuthFailure)
+    }
+    if status == 404 {
+        return .Some(.TargetModelError)
+    }
+    if status == 500 || status == 502 || status == 503 || status == 504 {
+        return .Some(.TransportOrServer5xx)
+    }
+    .None
+}
+
+pub fn classify_transport_failure(err: TransportError) -> arahkan.router.FailureKind {
+    match err {
+        .ConnectTimeout | .IdleTimeout => .Timeout
+        _ => .TransportOrServer5xx
+    }
+}

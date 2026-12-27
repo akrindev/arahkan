@@ -1,0 +1,699 @@
+namespace arahkan.protocol
+
+pub fn upstream_endpoint_path(
+    dialect: arahkan.domain.Dialect,
+    model_id: str,
+    stream: bool,
+    original_path: str,
+) -> str {
+    match dialect {
+        .OpenAiChat => {
+            if original_path == "/v1/embeddings" {
+                "/v1/embeddings"
+            } else {
+                "/v1/chat/completions"
+            }
+        }
+        .OpenAiResponses => "/v1/responses"
+        .AnthropicMessages => "/v1/messages"
+        .Gemini => {
+            if stream {
+                "/v1beta/models/${model_id}:streamGenerateContent?alt=sse"
+            } else {
+                "/v1beta/models/${model_id}:generateContent"
+            }
+        }
+    }
+}
+
+pub fn extract_gemini_usage(body: [u8]) -> arahkan.domain.TokenUsage {
+    let empty = arahkan.domain.TokenUsage {}
+    let cur = std.json.Cursor.new(body)
+    let .Some(u) = json_opt_field(cur, "usageMetadata") else {
+        return empty
+    }
+    if !cur_is_object(u) {
+        return empty
+    }
+    let prompt_opt = json_opt_u64(u, "promptTokenCount")
+    let cand_opt = json_opt_u64(u, "candidatesTokenCount")
+    let total_opt = json_opt_u64(u, "totalTokenCount")
+    let cached_opt = json_opt_u64(u, "cachedContentTokenCount")
+    if prompt_opt.is_none() && cand_opt.is_none() && total_opt.is_none() && cached_opt.is_none() {
+        return empty
+    }
+    let prompt_tokens = prompt_opt ?? 0
+    let completion_tokens = cand_opt ?? 0
+    let total_tokens = total_opt ?? sat_add_u64(prompt_tokens, completion_tokens)
+    arahkan.domain.TokenUsage {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens,
+        cached_tokens: cached_opt ?? 0,
+        observed: true,
+    }
+}
+
+priv fn parse_gemini_parts(cur: std.json.Cursor) -> Vec<CanonicalPart> {
+    let it = cur
+    let parts: Vec<CanonicalPart> = []
+    if !cur_is_array(it) {
+        return parts
+    }
+    loop {
+        let elem = cur_next_elem(mut it)
+        let .Some(pc) = elem else { break }
+        if json_opt_str(pc, "text") is .Some(txt) {
+            let is_thought = json_opt_bool(pc, "thought") ?? false
+            if is_thought {
+                parts.push(.Reasoning { text: txt, signature: .None })
+            } else {
+                parts.push(.Text { text: txt })
+            }
+        } else if json_opt_field(pc, "inlineData") is .Some(inl) {
+            parts.push(.ImageBase64 {
+                media_type: json_opt_str(inl, "mimeType") ?? "image/png",
+                data: json_opt_str(inl, "data") ?? "",
+            })
+        } else if json_opt_field(pc, "functionCall") is .Some(fc) {
+            let name = json_opt_str(fc, "name") ?? ""
+            let id = json_opt_str(fc, "id") ?? name.clone()
+            let args = match json_opt_field(fc, "args") {
+                .Some(ac) => json_raw_str(ac)
+                .None => "{}"
+            }
+            parts.push(.ToolCall { id, name, arguments_json: args })
+        } else if json_opt_field(pc, "functionResponse") is .Some(fr) {
+            let name = json_opt_str(fr, "name") ?? ""
+            let id = json_opt_str(fr, "id") ?? name.clone()
+            let content = match json_opt_field(fr, "response") {
+                .Some(rc) => json_raw_str(rc)
+                .None => "{}"
+            }
+            parts.push(.ToolResult { tool_call_id: id, name: .Some(name), content, is_error: false })
+        }
+    }
+    parts
+}
+
+pub fn parse_gemini_request(body: [u8], model_name: str) -> CanonicalRequest fails { Error } {
+    let cur = std.json.Cursor.new(body)
+    let kind = try {
+        cur.kind()?
+    } catch {
+        err => fail bad_request("invalid_json", "malformed Gemini JSON request body: ${err.format_in(body)}")
+    }
+    if !(kind is .Object) {
+        fail bad_request("invalid_request", "Gemini request body must be a JSON object")
+    }
+    let system: Option<str> = .None
+    let messages: Vec<CanonicalMessage> = []
+    let tools: Vec<CanonicalToolDef> = []
+    let tool_choice: CanonicalToolChoice = .Auto
+    let response_format: CanonicalResponseFormat = .Text
+    let max_tokens: Option<u64> = .None
+    let temperature: Option<f64> = .None
+    let top_p: Option<f64> = .None
+    let stop_sequences: Vec<str> = []
+    let reasoning_effort: Option<ReasoningEffort> = .None
+
+    if json_opt_field(cur, "systemInstruction") is .Some(si) {
+        if json_opt_field(si, "parts") is .Some(sp) {
+            for p in parse_gemini_parts(sp) {
+                if p is .Text { text } {
+                    append_system_text(mut system, text)
+                }
+            }
+        }
+    }
+
+    if json_opt_field(cur, "contents") is .Some(contents) {
+        if cur_is_array(contents) {
+            let contents_it = contents
+            loop {
+                let elem = cur_next_elem(mut contents_it)
+                let .Some(c) = elem else { break }
+                let role_str = json_opt_str(c, "role") ?? "user"
+                let role: CanonicalRole = if role_str == "model" { .Assistant } else { .User }
+                let parts = match json_opt_field(c, "parts") {
+                    .Some(pc) => parse_gemini_parts(pc)
+                    .None => []
+                }
+                messages.push(CanonicalMessage { role, parts })
+            }
+        }
+    }
+
+    if json_opt_field(cur, "tools") is .Some(ts) {
+        if cur_is_array(ts) {
+            let ts_it = ts
+            loop {
+                let elem = cur_next_elem(mut ts_it)
+                let .Some(t) = elem else { break }
+                if json_opt_field(t, "functionDeclarations") is .Some(decls) {
+                    if cur_is_array(decls) {
+                        let decls_it = decls
+                        loop {
+                            let de = cur_next_elem(mut decls_it)
+                            let .Some(dc) = de else { break }
+                            let name = json_opt_str(dc, "name") ?? ""
+                            let description = json_opt_str(dc, "description") ?? ""
+                            let params = match json_opt_field(dc, "parameters") {
+                                .Some(pc) => json_raw_str(pc)
+                                .None => "{}"
+                            }
+                            if !name.is_empty() {
+                                tools.push(CanonicalToolDef { name, description, parameters_json: params })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if json_opt_field(cur, "toolConfig") is .Some(tc) {
+        if json_opt_field(tc, "functionCallingConfig") is .Some(fcc) {
+            match json_opt_str(fcc, "mode") ?? "" {
+                "NONE" => { tool_choice = .None }
+                "ANY" => {
+                    let allowed = match json_opt_field(fcc, "allowedFunctionNames") {
+                        .Some(af) => json_str_array(af)
+                        .None => []
+                    }
+                    if allowed.len() == 1 {
+                        tool_choice = .Named { name: allowed[0].clone() }
+                    } else {
+                        tool_choice = .Required
+                    }
+                }
+                _ => { tool_choice = .Auto }
+            }
+        }
+    }
+
+    if json_opt_field(cur, "generationConfig") is .Some(gc) {
+        max_tokens = json_opt_u64(gc, "maxOutputTokens")
+        temperature = json_opt_f64(gc, "temperature")
+        top_p = json_opt_f64(gc, "topP")
+        if json_opt_field(gc, "stopSequences") is .Some(ss) {
+            stop_sequences = json_str_array(ss)
+        }
+        if json_opt_str(gc, "responseMimeType") == .Some("application/json") {
+            match json_opt_field(gc, "responseSchema") {
+                .Some(rs) => {
+                    response_format = .JsonSchema {
+                        name: "response",
+                        schema_json: json_raw_str(rs),
+                        strict: true,
+                    }
+                }
+                .None => {
+                    response_format = .JsonObject
+                }
+            }
+        }
+        if json_opt_field(gc, "thinkingConfig") is .Some(th) {
+            if json_opt_u64(th, "thinkingBudget") is .Some(budget) {
+                reasoning_effort = .Some(reasoning_effort_from_budget(budget))
+            }
+        }
+    }
+
+    CanonicalRequest {
+        model: model_name.clone(),
+        system,
+        messages,
+        tools,
+        tool_choice,
+        response_format,
+        max_tokens,
+        temperature,
+        top_p,
+        stop_sequences,
+        stream: false,
+        reasoning_effort,
+        warnings: [],
+    }
+}
+
+priv fn lookup_tool_name(tool_names: Map<str, str>, tool_call_id: str, explicit_name: Option<str>) -> str {
+    if explicit_name is .Some(n) {
+        if !n.is_empty() {
+            return n.clone()
+        }
+    }
+    tool_names.lookup(tool_call_id) ?? tool_call_id.clone()
+}
+
+pub fn encode_gemini_request(
+    req: CanonicalRequest,
+    _target_model: str,
+    source_dialect: arahkan.domain.Dialect,
+) -> TranslatedPayload {
+    let warnings = if source_dialect != .Gemini {
+        rewrite_warning_target(req.warnings, .Gemini)
+    } else {
+        []
+    }
+    let tool_names = Map.new<str, str>()
+    for msg in req.messages {
+        for part in msg.parts {
+            if part is .ToolCall { id, name, .. } {
+                if !id.is_empty() && !name.is_empty() {
+                    tool_names.insert(id.clone(), name.clone())
+                }
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    let wrote_top = false
+
+    if req.system is .Some(sys) {
+        out.push_str("\"systemInstruction\":{\"parts\":[{\"text\":")
+        push_json_str(mut out, sys)
+        out.push_str("}]}")
+        wrote_top = true
+    }
+
+    if wrote_top { out.push_byte(',') }
+    out.push_str("\"contents\":[")
+    let wrote_msg = false
+    for msg in req.messages {
+        if msg.role is .System {
+            continue
+        }
+        let role_str = if msg.role is .Assistant { "model" } else { "user" }
+        if wrote_msg { out.push_byte(',') }
+        wrote_msg = true
+        out.push_str("{\"role\":")
+        push_json_str(mut out, role_str)
+        out.push_str(",\"parts\":[")
+        let wrote_part = false
+        for part in msg.parts {
+            match part {
+                .Text { text } => {
+                    if wrote_part { out.push_byte(',') }
+                    wrote_part = true
+                    out.push_str("{\"text\":")
+                    push_json_str(mut out, text)
+                    out.push_byte('}')
+                }
+                .Reasoning { text, .. } => {
+                    if wrote_part { out.push_byte(',') }
+                    wrote_part = true
+                    out.push_str("{\"thought\":true,\"text\":")
+                    push_json_str(mut out, text)
+                    out.push_byte('}')
+                }
+                .ImageBase64 { media_type, data } => {
+                    if wrote_part { out.push_byte(',') }
+                    wrote_part = true
+                    out.push_str("{\"inlineData\":{\"mimeType\":")
+                    push_json_str(mut out, media_type)
+                    out.push_str(",\"data\":")
+                    push_json_str(mut out, data)
+                    out.push_str("}}")
+                }
+                .ImageUrl { url, .. } => {
+                    push_warning(mut warnings, "image_url", source_dialect, .Gemini, "remote HTTP image_url requires inlineData or fileData for Gemini")
+                    if wrote_part { out.push_byte(',') }
+                    wrote_part = true
+                    out.push_str("{\"fileData\":{\"fileUri\":")
+                    push_json_str(mut out, url)
+                    out.push_str("}}")
+                }
+                .ToolCall { name, arguments_json, .. } => {
+                    if wrote_part { out.push_byte(',') }
+                    wrote_part = true
+                    out.push_str("{\"functionCall\":{\"name\":")
+                    push_json_str(mut out, name)
+                    out.push_str(",\"args\":")
+                    push_raw_json_or_obj(mut out, arguments_json)
+                    out.push_str("}}")
+                }
+                .ToolResult { tool_call_id, name, content, .. } => {
+                    let fn_name = lookup_tool_name(tool_names, tool_call_id, name)
+                    if wrote_part { out.push_byte(',') }
+                    wrote_part = true
+                    out.push_str("{\"functionResponse\":{\"name\":")
+                    push_json_str(mut out, fn_name)
+                    out.push_str(",\"response\":{\"result\":")
+                    push_json_str(mut out, content)
+                    out.push_str("}}}")
+                }
+            }
+        }
+        out.push_str("]}")
+    }
+    out.push_byte(']')
+
+    if !req.tools.is_empty() {
+        out.push_str(",\"tools\":[{\"functionDeclarations\":[")
+        for i in 0..req.tools.len() {
+            if i > 0 { out.push_byte(',') }
+            let tool = req.tools[i]
+            out.push_str("{\"name\":")
+            push_json_str(mut out, tool.name)
+            if !tool.description.is_empty() {
+                out.push_str(",\"description\":")
+                push_json_str(mut out, tool.description)
+            }
+            out.push_str(",\"parameters\":")
+            push_raw_json_or_obj(mut out, tool.parameters_json)
+            out.push_byte('}')
+        }
+        out.push_str("]}]")
+    }
+
+    match req.tool_choice {
+        .Auto => ()
+        .None => out.push_str(",\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"NONE\"}}")
+        .Required => out.push_str(",\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"ANY\"}}")
+        .Named { name } => {
+            out.push_str(",\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"ANY\",\"allowedFunctionNames\":[")
+            push_json_str(mut out, name)
+            out.push_str("]}}")
+        }
+    }
+
+    let has_gc = req.max_tokens.is_some()
+        || req.temperature.is_some()
+        || req.top_p.is_some()
+        || !req.stop_sequences.is_empty()
+        || !(req.response_format is .Text)
+        || req.reasoning_effort.is_some()
+
+    if has_gc {
+        out.push_str(",\"generationConfig\":{")
+        let wrote_gc = false
+        if req.max_tokens is .Some(mt) {
+            out.push_str("\"maxOutputTokens\":")
+            out.push_u64(mt)
+            wrote_gc = true
+        }
+        if req.temperature is .Some(t) {
+            if wrote_gc { out.push_byte(',') }
+            wrote_gc = true
+            out.push_str("\"temperature\":")
+            out.push_str(std.json.encode(t))
+        }
+        if req.top_p is .Some(p) {
+            if wrote_gc { out.push_byte(',') }
+            wrote_gc = true
+            out.push_str("\"topP\":")
+            out.push_str(std.json.encode(p))
+        }
+        if !req.stop_sequences.is_empty() {
+            if wrote_gc { out.push_byte(',') }
+            wrote_gc = true
+            out.push_str("\"stopSequences\":[")
+            for i in 0..req.stop_sequences.len() {
+                if i > 0 { out.push_byte(',') }
+                push_json_str(mut out, req.stop_sequences[i])
+            }
+            out.push_byte(']')
+        }
+        match req.response_format {
+            .Text => ()
+            .JsonObject => {
+                if wrote_gc { out.push_byte(',') }
+                wrote_gc = true
+                out.push_str("\"responseMimeType\":\"application/json\"")
+            }
+            .JsonSchema { schema_json, .. } => {
+                if wrote_gc { out.push_byte(',') }
+                wrote_gc = true
+                out.push_str("\"responseMimeType\":\"application/json\",\"responseSchema\":")
+                push_raw_json_or_obj(mut out, schema_json)
+            }
+        }
+        if req.reasoning_effort is .Some(eff) {
+            if wrote_gc { out.push_byte(',') }
+            out.push_str("\"thinkingConfig\":{\"thinkingBudget\":")
+            out.push_u64(reasoning_budget_tokens(eff))
+            out.push_byte('}')
+        }
+        out.push_byte('}')
+    }
+
+    out.push_byte('}')
+    TranslatedPayload {
+        body: std.bytes.Bytes.into_vec(move out),
+        warnings,
+    }
+}
+
+priv fn parse_gemini_stop_reason(raw: str) -> CanonicalStopReason {
+    match raw {
+        "STOP" => .Stop
+        "MAX_TOKENS" => .MaxTokens
+        "SAFETY" | "RECITATION" => .ContentFilter
+        _ => .Other { raw: raw.clone() }
+    }
+}
+
+pub fn gemini_stop_reason_str(reason: CanonicalStopReason) -> str {
+    match reason {
+        .Stop | .ToolUse => "STOP"
+        .MaxTokens => "MAX_TOKENS"
+        .ContentFilter => "SAFETY"
+        .Other { raw } => raw.clone()
+    }
+}
+
+pub fn parse_gemini_response(body: [u8], fallback_model: str) -> CanonicalResponse fails { Error } {
+    let cur = std.json.Cursor.new(body)
+    let kind = try {
+        cur.kind()?
+    } catch {
+        err => fail bad_request("invalid_json", "malformed Gemini response JSON: ${err.format_in(body)}")
+    }
+    if !(kind is .Object) {
+        fail bad_request("invalid_response", "Gemini response must be a JSON object")
+    }
+    let model = json_opt_str(cur, "modelVersion") ?? fallback_model.clone()
+    let id = json_opt_str(cur, "responseId") ?? "gemini-arahkan"
+    let parts: Vec<CanonicalPart> = []
+    let stop_reason: CanonicalStopReason = .Stop
+    let saw_tool = false
+
+    if json_opt_field(cur, "candidates") is .Some(cands) {
+        if cur_is_array(cands) {
+            let cands_it = cands
+            if cur_next_elem(mut cands_it) is .Some(c0) {
+                if json_opt_str(c0, "finishReason") is .Some(fr) {
+                    stop_reason = parse_gemini_stop_reason(fr)
+                }
+                if json_opt_field(c0, "content") is .Some(content) {
+                    if json_opt_field(content, "parts") is .Some(pc) {
+                        for p in parse_gemini_parts(pc) {
+                            if p is .ToolCall { .. } {
+                                saw_tool = true
+                            }
+                            parts.push(p.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if saw_tool && (stop_reason is .Stop) {
+        stop_reason = .ToolUse
+    }
+
+    CanonicalResponse {
+        id,
+        model,
+        parts,
+        stop_reason,
+        usage: extract_gemini_usage(body),
+        warnings: [],
+    }
+}
+
+pub fn encode_gemini_response(resp: CanonicalResponse) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"responseId\":")
+    push_json_str(mut out, resp.id)
+    out.push_str(",\"modelVersion\":")
+    push_json_str(mut out, resp.model)
+    out.push_str(",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[")
+    let wrote = false
+    for part in resp.parts {
+        match part {
+            .Reasoning { text, .. } => {
+                if wrote { out.push_byte(',') }
+                wrote = true
+                out.push_str("{\"thought\":true,\"text\":")
+                push_json_str(mut out, text)
+                out.push_byte('}')
+            }
+            .Text { text } => {
+                if wrote { out.push_byte(',') }
+                wrote = true
+                out.push_str("{\"text\":")
+                push_json_str(mut out, text)
+                out.push_byte('}')
+            }
+            .ToolCall { name, arguments_json, .. } => {
+                if wrote { out.push_byte(',') }
+                wrote = true
+                out.push_str("{\"functionCall\":{\"name\":")
+                push_json_str(mut out, name)
+                out.push_str(",\"args\":")
+                push_raw_json_or_obj(mut out, arguments_json)
+                out.push_str("}}")
+            }
+            _ => ()
+        }
+    }
+    out.push_str("]},\"finishReason\":")
+    push_json_str(mut out, gemini_stop_reason_str(resp.stop_reason))
+    out.push_str("}],\"usageMetadata\":{\"promptTokenCount\":")
+    out.push_u64(resp.usage.prompt_tokens)
+    out.push_str(",\"candidatesTokenCount\":")
+    out.push_u64(resp.usage.completion_tokens)
+    out.push_str(",\"totalTokenCount\":")
+    out.push_u64(resp.usage.total_tokens)
+    out.push_str(",\"cachedContentTokenCount\":")
+    out.push_u64(resp.usage.cached_tokens)
+    out.push_str("}}")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn parse_gemini_sse_event(
+    event_name: str,
+    data: str,
+    fallback_model: str,
+) -> Vec<CanonicalStreamEvent> {
+    let events: Vec<CanonicalStreamEvent> = []
+    let trimmed = data.trim_view()
+    if trimmed.is_empty() || trimmed == "[DONE]" {
+        return events
+    }
+    if event_name == "error" {
+        events.push(.Error { code: "upstream_stream_error", message: trimmed.to_owned() })
+        return events
+    }
+    let cur = std.json.Cursor.new(trimmed)
+    let kind = try { cur.kind()? } catch { std.json.Bad { .. } => return events }
+    if !(kind is .Object) {
+        return events
+    }
+    let model = json_opt_str(cur, "modelVersion") ?? fallback_model.clone()
+    let rid = json_opt_str(cur, "responseId") ?? "gemini-arahkan"
+    events.push(.Start { id: rid, model })
+
+    let saw_tool = false
+    let finish_opt: Option<CanonicalStopReason> = .None
+    if json_opt_field(cur, "candidates") is .Some(cands) {
+        if cur_is_array(cands) {
+            let cands_it = cands
+            if cur_next_elem(mut cands_it) is .Some(c0) {
+                if json_opt_str(c0, "finishReason") is .Some(fr) {
+                    finish_opt = .Some(parse_gemini_stop_reason(fr))
+                }
+                if json_opt_field(c0, "content") is .Some(content) {
+                    if json_opt_field(content, "parts") is .Some(pc) {
+                        let tool_idx: u64 = 0
+                        for p in parse_gemini_parts(pc) {
+                            match p {
+                                .Reasoning { text, .. } => events.push(.ReasoningDelta { text: text.clone() })
+                                .Text { text } => events.push(.TextDelta { text: text.clone() })
+                                .ToolCall { id, name, arguments_json } => {
+                                    saw_tool = true
+                                    events.push(.ToolCallStart { index: tool_idx, id: id.clone(), name: name.clone() })
+                                    events.push(.ToolCallDelta { index: tool_idx, arguments_delta: arguments_json.clone() })
+                                    events.push(.ToolCallEnd { index: tool_idx })
+                                    tool_idx += 1
+                                }
+                                _ => ()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let usage = extract_gemini_usage(trimmed)
+    if finish_opt is .Some(sr) {
+        let final_sr: CanonicalStopReason = if saw_tool && (sr is .Stop) { .ToolUse } else { sr }
+        events.push(.Finish { stop_reason: final_sr, usage })
+    } else if usage.observed {
+        events.push(.UsageDelta { usage })
+    }
+    events
+}
+
+pub fn encode_gemini_sse_event(
+    event: CanonicalStreamEvent,
+    _id: str,
+    model: str,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    match event {
+        .Start { .. } | .ToolCallEnd { .. } => ""
+        .TextDelta { text } => {
+            out.push_str("{\"modelVersion\":")
+            push_json_str(mut out, model)
+            out.push_str(",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":")
+            push_json_str(mut out, text)
+            out.push_str("}]}}]}")
+            format_sse_frame("", out.to_str() ?? "")
+        }
+        .ReasoningDelta { text } => {
+            out.push_str("{\"modelVersion\":")
+            push_json_str(mut out, model)
+            out.push_str(",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":")
+            push_json_str(mut out, text)
+            out.push_str("}]}}]}")
+            format_sse_frame("", out.to_str() ?? "")
+        }
+        .ToolCallStart { name, .. } => {
+            out.push_str("{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":")
+            push_json_str(mut out, name)
+            out.push_str(",\"args\":{}}}]}}]}")
+            format_sse_frame("", out.to_str() ?? "")
+        }
+        .ToolCallDelta { arguments_delta, .. } => {
+            out.push_str("{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"\",\"args\":")
+            push_raw_json_or_obj(mut out, arguments_delta)
+            out.push_str("}}]}}]}")
+            format_sse_frame("", out.to_str() ?? "")
+        }
+        .UsageDelta { usage } => {
+            out.push_str("{\"usageMetadata\":{\"promptTokenCount\":")
+            out.push_u64(usage.prompt_tokens)
+            out.push_str(",\"candidatesTokenCount\":")
+            out.push_u64(usage.completion_tokens)
+            out.push_str(",\"totalTokenCount\":")
+            out.push_u64(usage.total_tokens)
+            out.push_str(",\"cachedContentTokenCount\":")
+            out.push_u64(usage.cached_tokens)
+            out.push_str("}}")
+            format_sse_frame("", out.to_str() ?? "")
+        }
+        .Finish { stop_reason, usage } => {
+            out.push_str("{\"candidates\":[{\"finishReason\":")
+            push_json_str(mut out, gemini_stop_reason_str(stop_reason))
+            out.push_str("}],\"usageMetadata\":{\"promptTokenCount\":")
+            out.push_u64(usage.prompt_tokens)
+            out.push_str(",\"candidatesTokenCount\":")
+            out.push_u64(usage.completion_tokens)
+            out.push_str(",\"totalTokenCount\":")
+            out.push_u64(usage.total_tokens)
+            out.push_str(",\"cachedContentTokenCount\":")
+            out.push_u64(usage.cached_tokens)
+            out.push_str("}}")
+            format_sse_frame("", out.to_str() ?? "")
+        }
+        .Error { code, message } => {
+            let payload = encode_client_error(.Gemini, "api_error", code, message)
+            format_sse_frame("error", payload)
+        }
+    }
+}

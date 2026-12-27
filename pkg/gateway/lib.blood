@@ -81,12 +81,17 @@ priv fn take_flight(
     found
 }
 
-pub layer GatewayApp(config: arahkan.domain.GatewayConfig): http.App needs { UpstreamTransport, SecretStore } {
+pub layer GatewayApp(config: arahkan.domain.GatewayConfig): http.App needs { UpstreamTransport, SecretStore, std.sys.Clock } {
+    let runtime: RouterRuntime = RouterRuntime.from_config(config)
+    defer RouterRuntime.release(move runtime)
+
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/health", 0)?
         b.add(.Get, "/v1/models", 1)?
         b.add(.Post, "/v1/chat/completions", 2)?
         b.add(.Post, "/v1/embeddings", 3)?
+        b.add(.Post, "/v1/responses", 4)?
+        b.add(.Post, "/v1/messages", 5)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -94,21 +99,28 @@ pub layer GatewayApp(config: arahkan.domain.GatewayConfig): http.App needs { Ups
             return answer.into_json_error()
         }
         let path = std.text.from_utf8_slice(req.path()) ?? ""
-        dispatch_request(config, req.method(), path, req.body_bytes()).response
+        let now_ms = std.sys.Clock.now() / 1_000_000
+        dispatch_request_with_runtime(config, .Some(RouterRuntime.share(runtime)), now_ms, req.method(), path, req.body_bytes()).response
     }
 }
 
-// Incremental HTTP/1.1 Gateway server exchange: replies synchronously for buffered JSON endpoints
-// and streams SSE responses chunk-by-chunk via `http.Outcome.Pull` without whole-stream buffering.
-pub layer GatewayExchange(config: arahkan.domain.GatewayConfig): http.Exchange needs { UpstreamTransport, SecretStore } {
+// Incremental HTTP/1.1 Gateway server exchange with explicit RouterRuntime for profile switching
+// and circuit-breaker inspection.
+pub layer GatewayExchangeWithRuntime(
+    config: arahkan.domain.GatewayConfig,
+    move runtime: RouterRuntime,
+): http.Exchange needs { UpstreamTransport, SecretStore, std.sys.Clock } {
     let flights: std.sync.Mutex<Vec<FlightEntry>> = std.sync.Mutex.new(Vec.new_linear<FlightEntry>())
     defer release_flights(move flights)
+    defer RouterRuntime.release(move runtime)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/health", 0)?
         b.add(.Get, "/v1/models", 1)?
         b.add(.Post, "/v1/chat/completions", 2)?
         b.add(.Post, "/v1/embeddings", 3)?
+        b.add(.Post, "/v1/responses", 4)?
+        b.add(.Post, "/v1/messages", 5)?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -116,7 +128,8 @@ pub layer GatewayExchange(config: arahkan.domain.GatewayConfig): http.Exchange n
             return .Reply(answer.into_json_error())
         }
         let path = std.text.from_utf8_slice(req.path()) ?? ""
-        match begin_request(config, req.method(), path, req.body_bytes()) {
+        let now_ms = std.sys.Clock.now() / 1_000_000
+        match begin_request_with_runtime(config, .Some(RouterRuntime.share(runtime)), now_ms, req.method(), path, req.body_bytes()) {
             .Buffered(result) => .Reply(result.response)
             .Streaming(active) => {
                 let head = build_streaming_response_head(active)
@@ -151,8 +164,89 @@ pub layer GatewayExchange(config: arahkan.domain.GatewayConfig): http.Exchange n
                     std.sync.Mutex.with(flights, { mut list =>
                         Vec.push_linear(mut list, FlightEntry { id: flight_id, active: move active })
                     })
-                    // Yield after each chunk on live connections so the reactor flushes the
-                    // chunked HTTP frame to the client before blocking on the next upstream read.
+                    if meta.conn_id == (http.RequestMeta {}).conn_id {
+                        .More
+                    } else {
+                        .Wait
+                    }
+                }
+            }
+            .None => {
+                let _ = ActiveSseStream.into_observation_and_close(move active)
+                .Done
+            }
+        }
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        let active_opt = std.sync.Mutex.with(flights, { mut list =>
+            take_flight(mut list, meta.request_id)
+        })
+        match move active_opt {
+            .Some(active) => ActiveSseStream.close(move active)
+            .None => ()
+        }
+    }
+}
+
+// Incremental HTTP/1.1 Gateway server exchange: replies synchronously for buffered JSON endpoints
+// and streams SSE responses chunk-by-chunk via `http.Outcome.Pull` without whole-stream buffering.
+pub layer GatewayExchange(config: arahkan.domain.GatewayConfig): http.Exchange needs { UpstreamTransport, SecretStore, std.sys.Clock } {
+    let runtime: RouterRuntime = RouterRuntime.from_config(config)
+    let flights: std.sync.Mutex<Vec<FlightEntry>> = std.sync.Mutex.new(Vec.new_linear<FlightEntry>())
+    defer release_flights(move flights)
+    defer RouterRuntime.release(move runtime)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 0)?
+        b.add(.Get, "/v1/models", 1)?
+        b.add(.Post, "/v1/chat/completions", 2)?
+        b.add(.Post, "/v1/embeddings", 3)?
+        b.add(.Post, "/v1/responses", 4)?
+        b.add(.Post, "/v1/messages", 5)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(answer) {
+            return .Reply(answer.into_json_error())
+        }
+        let path = std.text.from_utf8_slice(req.path()) ?? ""
+        let now_ms = std.sys.Clock.now() / 1_000_000
+        match begin_request_with_runtime(config, .Some(RouterRuntime.share(runtime)), now_ms, req.method(), path, req.body_bytes()) {
+            .Buffered(result) => .Reply(result.response)
+            .Streaming(active) => {
+                let head = build_streaming_response_head(active)
+                let flight_id = meta.request_id
+                std.sync.Mutex.with(flights, { mut list =>
+                    if take_flight(mut list, flight_id) is .Some(stale) {
+                        ActiveSseStream.close(move stale)
+                    }
+                    Vec.push_linear(mut list, FlightEntry { id: flight_id, active: move active })
+                })
+                .Pull { head, flight: http.FlightId.new(flight_id) }
+            }
+        }
+    }
+
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let flight_id = flight.raw()
+        let active_opt = std.sync.Mutex.with(flights, { mut list =>
+            take_flight(mut list, flight_id)
+        })
+        let .Some(active) = move active_opt else {
+            return .Done
+        }
+        let chunk_opt = ActiveSseStream.next_chunk(mut active)
+        match move chunk_opt {
+            .Some(chunk) => {
+                out.push_bytes(chunk.view_of())
+                if active.finished {
+                    let _ = ActiveSseStream.into_observation_and_close(move active)
+                    .Done
+                } else {
+                    std.sync.Mutex.with(flights, { mut list =>
+                        Vec.push_linear(mut list, FlightEntry { id: flight_id, active: move active })
+                    })
                     if meta.conn_id == (http.RequestMeta {}).conn_id {
                         .More
                     } else {

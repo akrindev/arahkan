@@ -106,3 +106,224 @@ test "resolve_route_targets rejects unknown Routes and routes with only disabled
         _ => assert false
     }
 }
+
+priv fn multi_strategy_config() -> arahkan.domain.GatewayConfig fails { arahkan.domain.ConfigError } {
+    arahkan.domain.parse_config(r#"
+[[providers]]
+id = "p-a"
+dialect = "openai_chat"
+base_url = "https://a.example.com"
+auth_kind = "none"
+
+[[providers]]
+id = "p-b"
+dialect = "anthropic_messages"
+base_url = "https://b.example.com"
+auth_kind = "none"
+
+[[accounts]]
+id = "acct-1"
+provider = "p-a"
+
+[[accounts]]
+id = "acct-2"
+provider = "p-a"
+
+[[accounts]]
+id = "acct-3"
+provider = "p-b"
+
+[[routes]]
+name = "r-rr"
+strategy = "round-robin"
+[[routes.targets]]
+account = "acct-1"
+model = "m1"
+priority = 1
+cost_per_million_micro_usd = 500
+[[routes.targets]]
+account = "acct-2"
+model = "m2"
+priority = 2
+is_free_tier = true
+cost_per_million_micro_usd = 0
+[[routes.targets]]
+account = "acct-3"
+model = "m3"
+priority = 3
+cost_per_million_micro_usd = 100
+
+[[routes]]
+name = "r-weighted"
+strategy = "weighted"
+[[routes.targets]]
+account = "acct-1"
+model = "w1"
+weight = 3
+[[routes.targets]]
+account = "acct-2"
+model = "w2"
+weight = 1
+
+[[routes]]
+name = "r-lat"
+strategy = "lowest-latency"
+[[routes.targets]]
+account = "acct-1"
+model = "l1"
+[[routes.targets]]
+account = "acct-2"
+model = "l2"
+
+[[routes]]
+name = "r-cost"
+strategy = "cost-aware"
+[[routes.targets]]
+account = "acct-1"
+model = "c1"
+cost_per_million_micro_usd = 900
+[[routes.targets]]
+account = "acct-2"
+model = "c2"
+cost_per_million_micro_usd = 100
+[[routes.targets]]
+account = "acct-3"
+model = "c3"
+is_free_tier = true
+cost_per_million_micro_usd = 0
+
+[[routes]]
+name = "r-quota"
+strategy = "quota-aware"
+[[routes.targets]]
+account = "acct-1"
+model = "q1"
+[[routes.targets]]
+account = "acct-2"
+model = "q2"
+
+[[routes]]
+name = "r-strict"
+strategy = "priority-fallback"
+strict_capabilities = true
+[[routes.targets]]
+account = "acct-1"
+model = "text-only"
+priority = 1
+[routes.targets.capabilities]
+streaming = true
+[[routes.targets]]
+account = "acct-2"
+model = "vision-tools"
+priority = 2
+[routes.targets.capabilities]
+tools = true
+vision_images = true
+streaming = true
+"#)?
+}
+
+test "select_targets handles RoundRobin, Weighted, LowestLatency, CostAware, QuotaAware, and FreeFirst/Fastest/CostSaver profiles" {
+    let cfg = multi_strategy_config()?
+
+    let rr0 = select_targets(cfg, "r-rr", RoutingContext { round_robin_cursor: 0 })?
+    let rr1 = select_targets(cfg, "r-rr", RoutingContext { round_robin_cursor: 1 })?
+    assert rr0[0].model_id == "m1"
+    assert rr1[0].model_id == "m2"
+
+    // FreeFirst profile promotes free tier before paid targets even under RoundRobin.
+    let ff = select_targets(cfg, "r-rr", RoutingContext { profile: .FreeFirst, round_robin_cursor: 0 })?
+    assert ff[0].model_id == "m2"
+    assert ff[0].is_free_tier
+
+    // CostSaver profile orders free -> lowest cost -> highest cost.
+    let cs = select_targets(cfg, "r-rr", RoutingContext { profile: .CostSaver })?
+    assert cs[0].model_id == "m2"
+    assert cs[1].model_id == "m3"
+    assert cs[2].model_id == "m1"
+
+    // Weighted strategy allocates slots 0,1,2 -> w1 and slot 3 -> w2.
+    let w0 = select_targets(cfg, "r-weighted", RoutingContext { round_robin_cursor: 0 })?
+    let w2 = select_targets(cfg, "r-weighted", RoutingContext { round_robin_cursor: 2 })?
+    let w3 = select_targets(cfg, "r-weighted", RoutingContext { round_robin_cursor: 3 })?
+    assert w0[0].model_id == "w1"
+    assert w2[0].model_id == "w1"
+    assert w3[0].model_id == "w2"
+
+    // LowestLatency orders by observed EWMA latency ascending.
+    let lmetrics = Map.new<str, TargetMetrics>()
+    lmetrics.insert(metrics_key("acct-1", "l1"), TargetMetrics { ewma_latency_ms: 420, latency_samples: 3 })
+    lmetrics.insert(metrics_key("acct-2", "l2"), TargetMetrics { ewma_latency_ms: 95, latency_samples: 3 })
+    let lat = select_targets(cfg, "r-lat", RoutingContext { metrics: lmetrics })?
+    assert lat[0].model_id == "l2"
+    assert lat[1].model_id == "l1"
+
+    // CostAware orders free -> cheapest -> expensive.
+    let cost = select_targets(cfg, "r-cost", RoutingContext {})?
+    assert cost[0].model_id == "c3"
+    assert cost[1].model_id == "c2"
+    assert cost[2].model_id == "c1"
+
+    // QuotaAware orders highest remaining quota headroom first.
+    let qmetrics = Map.new<str, TargetMetrics>()
+    qmetrics.insert(metrics_key("acct-1", "q1"), TargetMetrics { quota_remaining_permille: 120 })
+    qmetrics.insert(metrics_key("acct-2", "q2"), TargetMetrics { quota_remaining_permille: 850 })
+    let quota = select_targets(cfg, "r-quota", RoutingContext { metrics: qmetrics })?
+    assert quota[0].model_id == "q2"
+    assert quota[1].model_id == "q1"
+}
+
+test "strict_capabilities filters incompatible targets before dispatch and returns NoCompatibleTargets when none match" {
+    let cfg = multi_strategy_config()?
+    let need_vision = arahkan.domain.CapabilityMask { vision_images: true, streaming: true }
+    let ok = select_targets(cfg, "r-strict", RoutingContext { required_capabilities: need_vision })?
+    assert ok.len() == 1
+    assert ok[0].model_id == "vision-tools"
+
+    let need_reasoning = arahkan.domain.CapabilityMask { reasoning: true }
+    match (try select_targets(cfg, "r-strict", RoutingContext { required_capabilities: need_reasoning })) {
+        .Err(.NoCompatibleTargets { route_name }) => assert route_name == "r-strict"
+        _ => assert false
+    }
+}
+
+test "3-scope circuit breaker isolates Provider, Account, and Target failures, enforces single HalfOpen probe, and doubles backoff" {
+    let cb = CircuitBreakerState.new(CircuitBreakerConfig {
+        failure_threshold: 2,
+        cooldown_ms: 1000,
+        max_cooldown_ms: 3000,
+    })
+
+    // TargetModelError trips Target only; sibling model on same account remains healthy.
+    cb.record_failure("openai", "acct-1", "bad-model", .TargetModelError, 0)
+    assert !cb.can_attempt("openai", "acct-1", "bad-model", 100)
+    assert cb.can_attempt("openai", "acct-1", "good-model", 100)
+
+    // RateLimited with Retry-After trips Account scope only; sibling account on same provider remains healthy.
+    cb.record_failure("openai", "acct-1", "good-model", .RateLimited { retry_after_ms: .Some(2500) }, 100)
+    assert !cb.can_attempt("openai", "acct-1", "good-model", 1500)
+    assert cb.can_attempt("openai", "acct-2", "good-model", 1500)
+    assert cb.can_attempt("openai", "acct-1", "good-model", 2600)
+
+    // After cooldown expires, HalfOpen admits exactly ONE concurrent probe.
+    assert cb.begin_probe("openai", "acct-1", "good-model", 2600)
+    assert !cb.begin_probe("openai", "acct-1", "good-model", 2600)
+    assert cb.status_of(.Account, "acct-1", 2600) == .HalfOpen
+
+    // Probe failure re-opens with doubled cooldown capped at max_cooldown_ms (3000).
+    cb.record_failure("openai", "acct-1", "good-model", .AuthFailure, 2600)
+    assert cb.status_of(.Account, "acct-1", 5599) == .Open
+    assert cb.status_of(.Account, "acct-1", 5600) == .HalfOpen
+
+    // Probe success resets Account to Closed; Target bad-model cooldown (1000ms) has elapsed so it is HalfOpen.
+    assert cb.begin_probe("openai", "acct-1", "good-model", 5600)
+    cb.record_success("openai", "acct-1", "good-model", 5600)
+    assert cb.status_of(.Account, "acct-1", 5600) == .Closed
+    assert cb.status_of(.Target, "acct-1:bad-model", 5600) == .HalfOpen
+
+    // TransportOrServer5xx increments Target and Provider scopes; 2 failures trip Provider.
+    cb.record_failure("anthropic", "acct-a", "claude", .TransportOrServer5xx, 6000)
+    assert cb.can_attempt("anthropic", "acct-b", "claude", 6000)
+    cb.record_failure("anthropic", "acct-a", "claude", .Timeout, 6001)
+    assert !cb.can_attempt("anthropic", "acct-b", "claude", 6001)
+}

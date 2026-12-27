@@ -16,6 +16,14 @@ pub struct TokenUsage {
 }
 
 @derive(Eq, Show)
+pub struct DiagnosticWarning {
+    pub field: str
+    pub source_dialect: Dialect
+    pub target_dialect: Dialect
+    pub reason: str
+}
+
+@derive(Eq, Show)
 pub struct PassThroughObservation {
     pub route_name: str
     pub provider_id: str
@@ -26,4 +34,5 @@ pub struct PassThroughObservation {
     pub response_headers: Vec<HeaderPair>
     pub usage: TokenUsage
     pub chunk_count: u64
+    pub warnings: Vec<DiagnosticWarning> = []
 }

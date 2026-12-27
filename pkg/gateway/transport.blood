@@ -6,6 +6,8 @@ pub enum TransportError {
     InvalidHeader
     TlsNotConfigured
     ConnectFailed
+    ConnectTimeout
+    IdleTimeout
     ReadFailed
     InvalidResponse
     BodyTooLarge
@@ -51,6 +53,8 @@ pub struct UpstreamRequest {
     pub url: str
     pub headers: Vec<arahkan.domain.HeaderPair>
     pub body: Vec<u8>
+    pub connect_timeout_ms: u64 = arahkan.domain.DEFAULT_CONNECT_TIMEOUT_MS
+    pub idle_timeout_ms: u64 = arahkan.domain.DEFAULT_IDLE_TIMEOUT_MS
 }
 
 @derive(Eq, Show)
@@ -437,8 +441,15 @@ priv fn parse_socket_addr_str(addr_str: str, port: u16) -> Option<std.sys.Socket
     }
 }
 
-priv fn connect_host(host: str, port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { TransportError } {
-    let timeout = Option.Some(std.os.Timespec { sec: 15, nsec: 0 })
+priv fn ms_to_timespec(ms: u64) -> std.os.Timespec {
+    let clamped = if ms == 0 { arahkan.domain.DEFAULT_CONNECT_TIMEOUT_MS } else { ms }
+    let sec = (clamped / 1000).to_i64()
+    let nsec = ((clamped % 1000) * 1_000_000).to_i64()
+    std.os.Timespec { sec, nsec }
+}
+
+priv fn connect_host(host: str, port: u16, connect_timeout_ms: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { TransportError } {
+    let timeout = Option.Some(ms_to_timespec(connect_timeout_ms))
     if parse_socket_addr_str(host, port) is .Some(addr) {
         return try {
             std.sys.Net.connect(addr, timeout)?
@@ -689,7 +700,7 @@ pub layer UpstreamTransport.CleartextHttp: UpstreamTransport needs { std.sys.Net
         let wire = build_http1_request(req, auth, parsed)?
         defer zeroize_bytes_buf(mut wire)
 
-        let fd = connect_host(parsed.host, parsed.port)?
+        let fd = connect_host(parsed.host, parsed.port, req.connect_timeout_ms)?
         errdefer std.sys.Net.close_quiet(move fd)
 
         try {

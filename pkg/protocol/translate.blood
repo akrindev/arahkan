@@ -1,0 +1,325 @@
+namespace arahkan.protocol
+
+pub fn parse_canonical_request(
+    source: arahkan.domain.Dialect,
+    body: [u8],
+    fallback_model: str = "",
+) -> CanonicalRequest fails { Error } {
+    match source {
+        .OpenAiChat => parse_openai_chat_request(body)?
+        .OpenAiResponses => parse_openai_responses_request(body)?
+        .AnthropicMessages => parse_anthropic_request(body)?
+        .Gemini => parse_gemini_request(body, fallback_model)?
+    }
+}
+
+pub fn encode_canonical_request(
+    target: arahkan.domain.Dialect,
+    req: CanonicalRequest,
+    target_model: str,
+    source: arahkan.domain.Dialect,
+) -> TranslatedPayload {
+    match target {
+        .OpenAiChat => encode_openai_chat_request(req, target_model, source)
+        .OpenAiResponses => encode_openai_responses_request(req, target_model, source)
+        .AnthropicMessages => encode_anthropic_request(req, target_model, source)
+        .Gemini => encode_gemini_request(req, target_model, source)
+    }
+}
+
+pub fn translate_request(
+    source: arahkan.domain.Dialect,
+    target: arahkan.domain.Dialect,
+    body: [u8],
+    target_model: str,
+) -> TranslatedPayload fails { Error } {
+    let req = parse_canonical_request(source, body, target_model)?
+    encode_canonical_request(target, req, target_model, source)
+}
+
+pub fn parse_canonical_response(
+    source: arahkan.domain.Dialect,
+    body: [u8],
+    fallback_model: str,
+) -> CanonicalResponse fails { Error } {
+    match source {
+        .OpenAiChat => parse_openai_chat_response(body, fallback_model)?
+        .OpenAiResponses => parse_openai_responses_response(body, fallback_model)?
+        .AnthropicMessages => parse_anthropic_response(body, fallback_model)?
+        .Gemini => parse_gemini_response(body, fallback_model)?
+    }
+}
+
+pub fn encode_canonical_response(
+    target: arahkan.domain.Dialect,
+    resp: CanonicalResponse,
+) -> Vec<u8> {
+    match target {
+        .OpenAiChat => encode_openai_chat_response(resp)
+        .OpenAiResponses => encode_openai_responses_response(resp)
+        .AnthropicMessages => encode_anthropic_response(resp)
+        .Gemini => encode_gemini_response(resp)
+    }
+}
+
+pub fn translate_response(
+    upstream_dialect: arahkan.domain.Dialect,
+    client_dialect: arahkan.domain.Dialect,
+    body: [u8],
+    model_id: str,
+) -> TranslatedPayload fails { Error } {
+    let resp = parse_canonical_response(upstream_dialect, body, model_id)?
+    let warnings = resp.warnings.clone()
+    let encoded = encode_canonical_response(client_dialect, resp)
+    TranslatedPayload { body: move encoded, warnings }
+}
+
+pub struct StreamTranslator {
+    pub upstream_dialect: arahkan.domain.Dialect
+    pub client_dialect: arahkan.domain.Dialect
+    pub model_id: str
+    pub response_id: str
+    pub usage: arahkan.domain.TokenUsage
+    pub active_block_index: u64
+    pub block_open: bool
+    pub started: bool
+    pub finished: bool
+    pub active_tool_id: str
+    pub active_tool_name: str
+    pub warnings: Vec<arahkan.domain.DiagnosticWarning>
+}
+
+pub fn StreamTranslator.new(
+    upstream_dialect: arahkan.domain.Dialect,
+    client_dialect: arahkan.domain.Dialect,
+    model_id: str,
+) -> StreamTranslator {
+    StreamTranslator {
+        upstream_dialect,
+        client_dialect,
+        model_id: model_id.clone(),
+        response_id: "arahkan-stream",
+        usage: arahkan.domain.TokenUsage {},
+        active_block_index: 0,
+        block_open: false,
+        started: false,
+        finished: false,
+        active_tool_id: "",
+        active_tool_name: "",
+        warnings: [],
+    }
+}
+
+priv fn merge_usage(mut dst: arahkan.domain.TokenUsage, src: arahkan.domain.TokenUsage) {
+    if !src.observed {
+        return
+    }
+    dst.observed = true
+    if src.prompt_tokens > 0 { dst.prompt_tokens = src.prompt_tokens }
+    if src.completion_tokens > 0 { dst.completion_tokens = src.completion_tokens }
+    if src.cached_tokens > 0 { dst.cached_tokens = src.cached_tokens }
+    if src.total_tokens > 0 {
+        dst.total_tokens = src.total_tokens
+    } else {
+        dst.total_tokens = sat_add_u64(dst.prompt_tokens, dst.completion_tokens)
+    }
+}
+
+priv fn encode_stream_event(
+    dialect: arahkan.domain.Dialect,
+    event: CanonicalStreamEvent,
+    id: str,
+    model: str,
+) -> str {
+    match dialect {
+        .OpenAiChat => encode_openai_chat_sse_event(event, id, model)
+        .OpenAiResponses => encode_openai_responses_sse_event(event, id, model)
+        .AnthropicMessages => encode_anthropic_sse_event(event, id, model)
+        .Gemini => encode_gemini_sse_event(event, id, model)
+    }
+}
+
+priv fn parse_stream_event(
+    dialect: arahkan.domain.Dialect,
+    event_name: str,
+    data: str,
+    fallback_model: str,
+) -> Vec<CanonicalStreamEvent> {
+    match dialect {
+        .OpenAiChat => parse_openai_chat_sse_event(event_name, data, fallback_model)
+        .OpenAiResponses => parse_openai_responses_sse_event(event_name, data, fallback_model)
+        .AnthropicMessages => parse_anthropic_sse_event(event_name, data, fallback_model)
+        .Gemini => parse_gemini_sse_event(event_name, data, fallback_model)
+    }
+}
+
+pub fn StreamTranslator.feed_event(
+    mut tr: StreamTranslator,
+    event_name: str,
+    data: str,
+) -> Vec<u8> {
+    let parsed = parse_stream_event(tr.upstream_dialect, event_name, data, tr.model_id)
+    let out = std.bytes.Bytes.new()
+    for ev in move parsed {
+        match move ev {
+            .Start { id, model } => {
+                if !tr.started {
+                    tr.started = true
+                    if !id.is_empty() { tr.response_id = id.clone() }
+                    if !model.is_empty() { tr.model_id = model.clone() }
+                    let s = encode_stream_event(
+                        tr.client_dialect,
+                        .Start { id: tr.response_id.clone(), model: tr.model_id.clone() },
+                        tr.response_id,
+                        tr.model_id,
+                    )
+                    out.push_str(s)
+                }
+            }
+            .TextDelta { text } => {
+                if !tr.started {
+                    tr.started = true
+                    out.push_str(encode_stream_event(
+                        tr.client_dialect,
+                        .Start { id: tr.response_id.clone(), model: tr.model_id.clone() },
+                        tr.response_id,
+                        tr.model_id,
+                    ))
+                }
+                tr.block_open = true
+                out.push_str(encode_stream_event(
+                    tr.client_dialect,
+                    .TextDelta { text },
+                    tr.response_id,
+                    tr.model_id,
+                ))
+            }
+            .ReasoningDelta { text } => {
+                if !tr.started {
+                    tr.started = true
+                    out.push_str(encode_stream_event(
+                        tr.client_dialect,
+                        .Start { id: tr.response_id.clone(), model: tr.model_id.clone() },
+                        tr.response_id,
+                        tr.model_id,
+                    ))
+                }
+                tr.block_open = true
+                out.push_str(encode_stream_event(
+                    tr.client_dialect,
+                    .ReasoningDelta { text },
+                    tr.response_id,
+                    tr.model_id,
+                ))
+            }
+            .ToolCallStart { index, id, name } => {
+                if !tr.started {
+                    tr.started = true
+                    out.push_str(encode_stream_event(
+                        tr.client_dialect,
+                        .Start { id: tr.response_id.clone(), model: tr.model_id.clone() },
+                        tr.response_id,
+                        tr.model_id,
+                    ))
+                }
+                tr.active_block_index = index
+                tr.block_open = true
+                tr.active_tool_id = id.clone()
+                tr.active_tool_name = name.clone()
+                out.push_str(encode_stream_event(
+                    tr.client_dialect,
+                    .ToolCallStart { index, id, name },
+                    tr.response_id,
+                    tr.model_id,
+                ))
+            }
+            .ToolCallDelta { index, arguments_delta } => {
+                tr.active_block_index = index
+                out.push_str(encode_stream_event(
+                    tr.client_dialect,
+                    .ToolCallDelta { index, arguments_delta },
+                    tr.response_id,
+                    tr.model_id,
+                ))
+            }
+            .ToolCallEnd { index } => {
+                tr.block_open = false
+                out.push_str(encode_stream_event(
+                    tr.client_dialect,
+                    .ToolCallEnd { index },
+                    tr.response_id,
+                    tr.model_id,
+                ))
+            }
+            .UsageDelta { usage } => {
+                merge_usage(mut tr.usage, usage)
+                out.push_str(encode_stream_event(
+                    tr.client_dialect,
+                    .UsageDelta { usage: tr.usage },
+                    tr.response_id,
+                    tr.model_id,
+                ))
+            }
+            .Finish { stop_reason, usage } => {
+                merge_usage(mut tr.usage, usage)
+                if !tr.finished {
+                    tr.finished = true
+                    tr.block_open = false
+                    out.push_str(encode_stream_event(
+                        tr.client_dialect,
+                        .Finish { stop_reason, usage: tr.usage },
+                        tr.response_id,
+                        tr.model_id,
+                    ))
+                }
+            }
+            .Error { code, message } => {
+                tr.finished = true
+                out.push_str(encode_stream_event(
+                    tr.client_dialect,
+                    .Error { code, message },
+                    tr.response_id,
+                    tr.model_id,
+                ))
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn StreamTranslator.finish(mut tr: StreamTranslator) -> Vec<u8> {
+    if tr.finished {
+        return []
+    }
+    tr.finished = true
+    let out = std.bytes.Bytes.new()
+    if tr.block_open {
+        tr.block_open = false
+        out.push_str(encode_stream_event(
+            tr.client_dialect,
+            .ToolCallEnd { index: tr.active_block_index },
+            tr.response_id,
+            tr.model_id,
+        ))
+    }
+    out.push_str(encode_stream_event(
+        tr.client_dialect,
+        .Finish { stop_reason: .Stop, usage: tr.usage },
+        tr.response_id,
+        tr.model_id,
+    ))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn StreamTranslator.encode_terminal_error(
+    tr: StreamTranslator,
+    code: str,
+    message: str,
+) -> Vec<u8> {
+    std.bytes.of_str(encode_stream_event(
+        tr.client_dialect,
+        .Error { code: code.clone(), message: message.clone() },
+        tr.response_id,
+        tr.model_id,
+    ))
+}

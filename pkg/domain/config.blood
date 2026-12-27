@@ -10,7 +10,54 @@ pub enum AuthKind {
 @derive(Copy, Eq, Show)
 pub enum RouteStrategy {
     PriorityFallback
+    RoundRobin
+    Weighted
+    LowestLatency
+    CostAware
+    QuotaAware
 }
+
+@derive(Copy, Eq, Show)
+pub enum RouteProfile {
+    Balanced
+    FreeFirst
+    Fastest
+    CostSaver
+}
+
+@derive(Copy, Eq, Show)
+pub struct CapabilityMask {
+    pub tools: bool = false
+    pub vision_images: bool = false
+    pub structured_json_schema: bool = false
+    pub reasoning: bool = false
+    pub streaming: bool = false
+    pub system_prompt: bool = false
+}
+
+pub fn CapabilityMask.all() -> CapabilityMask {
+    CapabilityMask {
+        tools: true,
+        vision_images: true,
+        structured_json_schema: true,
+        reasoning: true,
+        streaming: true,
+        system_prompt: true,
+    }
+}
+
+pub fn CapabilityMask.supports(supported: CapabilityMask, required: CapabilityMask) -> bool {
+    (!required.tools || supported.tools)
+        && (!required.vision_images || supported.vision_images)
+        && (!required.structured_json_schema || supported.structured_json_schema)
+        && (!required.reasoning || supported.reasoning)
+        && (!required.streaming || supported.streaming)
+        && (!required.system_prompt || supported.system_prompt)
+}
+
+pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 15_000
+pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 60_000
+pub const MAX_TIMEOUT_MS: u64 = 600_000
 
 @derive(Eq, Show)
 pub struct ProviderConfig {
@@ -35,12 +82,19 @@ pub struct RouteTargetConfig {
     pub account_id: str
     pub model_id: str
     pub priority: u32 = std.u32.MAX
+    pub weight: u32 = 1
+    pub is_free_tier: bool = false
+    pub cost_per_million_micro_usd: u64 = 0
+    pub capabilities: CapabilityMask = CapabilityMask.all()
 }
 
 @derive(Eq, Show)
 pub struct RouteConfig {
     pub name: str
     pub strategy: RouteStrategy = .PriorityFallback
+    pub strict_capabilities: bool = false
+    pub connect_timeout_ms: u64 = DEFAULT_CONNECT_TIMEOUT_MS
+    pub idle_timeout_ms: u64 = DEFAULT_IDLE_TIMEOUT_MS
     pub targets: Vec<RouteTargetConfig>
 }
 
@@ -48,6 +102,7 @@ pub struct RouteConfig {
 pub struct GatewayConfig {
     pub host: str = DEFAULT_BIND_HOST
     pub port: u16 = DEFAULT_BIND_PORT
+    pub default_profile: RouteProfile = .Balanced
     pub providers: Vec<ProviderConfig> = []
     pub accounts: Vec<UpstreamAccountConfig> = []
     pub routes: Vec<RouteConfig> = []
@@ -260,7 +315,22 @@ priv fn parse_auth_kind(raw: str, path: str) -> AuthKind fails { ConfigError } {
 priv fn parse_strategy(raw: str, path: str) -> RouteStrategy fails { ConfigError } {
     match raw {
         "priority-fallback" => .PriorityFallback
-        _ => fail config_error(path, "unsupported route strategy '$raw' (expected priority-fallback)")
+        "round-robin" => .RoundRobin
+        "weighted" => .Weighted
+        "lowest-latency" => .LowestLatency
+        "cost-aware" => .CostAware
+        "quota-aware" => .QuotaAware
+        _ => fail config_error(path, "unsupported route strategy '$raw' (expected priority-fallback, round-robin, weighted, lowest-latency, cost-aware, or quota-aware)")
+    }
+}
+
+priv fn parse_profile(raw: str, path: str) -> RouteProfile fails { ConfigError } {
+    match raw {
+        "balanced" => .Balanced
+        "free-first" => .FreeFirst
+        "fastest" => .Fastest
+        "cost-saver" => .CostSaver
+        _ => fail config_error(path, "unsupported route profile '$raw' (expected balanced, free-first, fastest, or cost-saver)")
     }
 }
 
@@ -420,6 +490,70 @@ priv fn parse_priority(table: toml.Value, path: str) -> u32 fails { ConfigError 
     }
 }
 
+priv fn parse_weight(table: toml.Value, path: str) -> u32 fails { ConfigError } {
+    let .Some(val) = table.get("weight") else {
+        return 1
+    }
+    match val {
+        .Int { v } => {
+            if v < 1 || v > 4_294_967_295 {
+                fail config_error(path, "weight must be between 1 and 4294967295")
+            }
+            v.to_u32()
+        }
+        _ => fail config_error(path, "expected positive integer weight")
+    }
+}
+
+priv fn parse_nonneg_u64(table: toml.Value, key: str, default_val: u64, path: str) -> u64 fails { ConfigError } {
+    let .Some(val) = table.get(key) else {
+        return default_val
+    }
+    match val {
+        .Int { v } => {
+            if v < 0 {
+                fail config_error(path, "$key must be a non-negative integer")
+            }
+            v.to_u64()
+        }
+        _ => fail config_error(path, "expected non-negative integer for $key")
+    }
+}
+
+priv fn parse_timeout_ms(table: toml.Value, key: str, default_val: u64, path: str) -> u64 fails { ConfigError } {
+    let .Some(val) = table.get(key) else {
+        return default_val
+    }
+    match val {
+        .Int { v } => {
+            if v < 1 || v > MAX_TIMEOUT_MS.to_i64() {
+                fail config_error(path, "$key must be between 1 and $MAX_TIMEOUT_MS")
+            }
+            v.to_u64()
+        }
+        _ => fail config_error(path, "expected integer milliseconds between 1 and $MAX_TIMEOUT_MS")
+    }
+}
+
+priv fn parse_capabilities(table: toml.Value, path: str) -> CapabilityMask fails { ConfigError } {
+    let .Some(val) = table.get("capabilities") else {
+        return CapabilityMask.all()
+    }
+    reject_unknown_keys(
+        val,
+        ["tools", "vision_images", "structured_json_schema", "reasoning", "streaming", "system_prompt"],
+        path,
+    )?
+    CapabilityMask {
+        tools: optional_bool(val, "tools", false, "$path.tools")?,
+        vision_images: optional_bool(val, "vision_images", false, "$path.vision_images")?,
+        structured_json_schema: optional_bool(val, "structured_json_schema", false, "$path.structured_json_schema")?,
+        reasoning: optional_bool(val, "reasoning", false, "$path.reasoning")?,
+        streaming: optional_bool(val, "streaming", false, "$path.streaming")?,
+        system_prompt: optional_bool(val, "system_prompt", false, "$path.system_prompt")?,
+    }
+}
+
 priv fn parse_routes(doc: toml.Value, accounts: [UpstreamAccountConfig]) -> Vec<RouteConfig> fails { ConfigError } {
     let routes: Vec<RouteConfig> = []
     let seen = Set.new()
@@ -432,13 +566,20 @@ priv fn parse_routes(doc: toml.Value, accounts: [UpstreamAccountConfig]) -> Vec<
     }
     for i in 0..items.len() {
         let prefix = "routes[$i]"
-        reject_unknown_keys(items[i], ["name", "strategy", "targets"], prefix)?
+        reject_unknown_keys(
+            items[i],
+            ["name", "strategy", "strict_capabilities", "connect_timeout_ms", "idle_timeout_ms", "targets"],
+            prefix,
+        )?
         let name = require_str(items[i], "name", "$prefix.name")?
         if !seen.insert(name.clone()) {
             fail config_error("$prefix.name", "duplicate Route name '$name'")
         }
         let strat_raw = optional_str(items[i], "strategy", "priority-fallback", "$prefix.strategy")?
         let strategy = parse_strategy(strat_raw, "$prefix.strategy")?
+        let strict_capabilities = optional_bool(items[i], "strict_capabilities", false, "$prefix.strict_capabilities")?
+        let connect_timeout_ms = parse_timeout_ms(items[i], "connect_timeout_ms", DEFAULT_CONNECT_TIMEOUT_MS, "$prefix.connect_timeout_ms")?
+        let idle_timeout_ms = parse_timeout_ms(items[i], "idle_timeout_ms", DEFAULT_IDLE_TIMEOUT_MS, "$prefix.idle_timeout_ms")?
         let .Some(targets_val) = items[i].get("targets") else {
             fail config_error("$prefix.targets", "Route '$name' must declare at least one Target")
         }
@@ -452,16 +593,44 @@ priv fn parse_routes(doc: toml.Value, accounts: [UpstreamAccountConfig]) -> Vec<
         let targets: Vec<RouteTargetConfig> = []
         for j in 0..target_items.len() {
             let tprefix = "$prefix.targets[$j]"
-            reject_unknown_keys(target_items[j], ["account", "model", "priority"], tprefix)?
+            reject_unknown_keys(
+                target_items[j],
+                ["account", "model", "priority", "weight", "is_free_tier", "cost_per_million_micro_usd", "capabilities"],
+                tprefix,
+            )?
             let account_id = require_str(target_items[j], "account", "$tprefix.account")?
             if !has_account(accounts, account_id) {
                 fail config_error("$tprefix.account", "references unknown Upstream Account '$account_id'")
             }
             let model_id = require_str(target_items[j], "model", "$tprefix.model")?
             let priority = parse_priority(target_items[j], "$tprefix.priority")?
-            targets.push(RouteTargetConfig { account_id, model_id, priority })
+            let weight = parse_weight(target_items[j], "$tprefix.weight")?
+            let is_free_tier = optional_bool(target_items[j], "is_free_tier", false, "$tprefix.is_free_tier")?
+            let cost_per_million_micro_usd = parse_nonneg_u64(
+                target_items[j],
+                "cost_per_million_micro_usd",
+                0,
+                "$tprefix.cost_per_million_micro_usd",
+            )?
+            let capabilities = parse_capabilities(target_items[j], "$tprefix.capabilities")?
+            targets.push(RouteTargetConfig {
+                account_id,
+                model_id,
+                priority,
+                weight,
+                is_free_tier,
+                cost_per_million_micro_usd,
+                capabilities,
+            })
         }
-        routes.push(RouteConfig { name, strategy, targets })
+        routes.push(RouteConfig {
+            name,
+            strategy,
+            strict_capabilities,
+            connect_timeout_ms,
+            idle_timeout_ms,
+            targets,
+        })
     }
     routes
 }
@@ -477,8 +646,9 @@ pub fn parse_config(text: str) -> GatewayConfig fails { ConfigError } {
     reject_unknown_keys(doc, ["gateway", "providers", "accounts", "routes"], "")?
     let host = DEFAULT_BIND_HOST.clone()
     let port: u16 = DEFAULT_BIND_PORT
+    let default_profile: RouteProfile = .Balanced
     if doc.get("gateway") is .Some(gw_val) {
-        reject_unknown_keys(gw_val, ["host", "port"], "gateway")?
+        reject_unknown_keys(gw_val, ["host", "port", "default_profile"], "gateway")?
         let parsed_host = optional_str(gw_val, "host", DEFAULT_BIND_HOST, "gateway.host")?
         let _ = parse_bind_ipv4(parsed_host)?
         host = parsed_host.trim()
@@ -493,9 +663,11 @@ pub fn parse_config(text: str) -> GatewayConfig fails { ConfigError } {
                 _ => fail config_error("gateway.port", "expected integer port between 1 and 65535")
             }
         }
+        let prof_raw = optional_str(gw_val, "default_profile", "balanced", "gateway.default_profile")?
+        default_profile = parse_profile(prof_raw, "gateway.default_profile")?
     }
     let providers = parse_providers(doc)?
     let accounts = parse_accounts(doc, providers)?
     let routes = parse_routes(doc, accounts)?
-    GatewayConfig { host, port, providers, accounts, routes }
+    GatewayConfig { host, port, default_profile, providers, accounts, routes }
 }

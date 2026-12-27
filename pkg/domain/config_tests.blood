@@ -168,3 +168,123 @@ test "SecretBytes validates header bytes, exposes owned UTF-8 text, and zeroize_
         assert b == 0u8
     }
 }
+
+test "parse_config loads all strategies, profiles, weights, costs, timeouts, and CapabilityMask fields" {
+    let raw = r#"
+[gateway]
+host = "127.0.0.1"
+port = 8787
+default_profile = "free-first"
+
+[[providers]]
+id = "openai"
+dialect = "openai_chat"
+base_url = "https://api.openai.com"
+auth_kind = "none"
+
+[[accounts]]
+id = "acct-a"
+provider = "openai"
+
+[[routes]]
+name = "r-rr"
+strategy = "round-robin"
+strict_capabilities = true
+connect_timeout_ms = 5000
+idle_timeout_ms = 30000
+
+[[routes.targets]]
+account = "acct-a"
+model = "m-a"
+priority = 1
+weight = 3
+is_free_tier = true
+cost_per_million_micro_usd = 0
+
+[routes.targets.capabilities]
+tools = true
+streaming = true
+
+[[routes]]
+name = "r-weighted"
+strategy = "weighted"
+[[routes.targets]]
+account = "acct-a"
+model = "m-b"
+cost_per_million_micro_usd = 2500000
+
+[[routes]]
+name = "r-lat"
+strategy = "lowest-latency"
+[[routes.targets]]
+account = "acct-a"
+model = "m-c"
+
+[[routes]]
+name = "r-cost"
+strategy = "cost-aware"
+[[routes.targets]]
+account = "acct-a"
+model = "m-d"
+
+[[routes]]
+name = "r-quota"
+strategy = "quota-aware"
+[[routes.targets]]
+account = "acct-a"
+model = "m-e"
+"#
+    let cfg = parse_config(raw)?
+    assert cfg.default_profile == .FreeFirst
+    assert cfg.routes[0].strategy == .RoundRobin
+    assert cfg.routes[0].strict_capabilities
+    assert cfg.routes[0].connect_timeout_ms == 5000
+    assert cfg.routes[0].idle_timeout_ms == 30000
+    assert cfg.routes[0].targets[0].weight == 3
+    assert cfg.routes[0].targets[0].is_free_tier
+    assert cfg.routes[0].targets[0].cost_per_million_micro_usd == 0
+    assert cfg.routes[0].targets[0].capabilities.tools
+    assert cfg.routes[0].targets[0].capabilities.streaming
+    assert !cfg.routes[0].targets[0].capabilities.vision_images
+    assert !cfg.routes[0].targets[0].capabilities.reasoning
+    assert cfg.routes[1].strategy == .Weighted
+    assert !cfg.routes[1].strict_capabilities
+    assert cfg.routes[1].connect_timeout_ms == 15_000
+    assert cfg.routes[1].idle_timeout_ms == 60_000
+    assert cfg.routes[1].targets[0].weight == 1
+    assert !cfg.routes[1].targets[0].is_free_tier
+    assert cfg.routes[1].targets[0].cost_per_million_micro_usd == 2_500_000
+    assert cfg.routes[1].targets[0].capabilities == CapabilityMask.all()
+    assert cfg.routes[2].strategy == .LowestLatency
+    assert cfg.routes[3].strategy == .CostAware
+    assert cfg.routes[4].strategy == .QuotaAware
+
+    let req_tools = CapabilityMask { tools: true, streaming: true }
+    let req_vision = CapabilityMask { vision_images: true }
+    assert CapabilityMask.supports(cfg.routes[0].targets[0].capabilities, req_tools)
+    assert !CapabilityMask.supports(cfg.routes[0].targets[0].capabilities, req_vision)
+    assert CapabilityMask.supports(CapabilityMask.all(), req_vision)
+}
+
+test "parse_config rejects invalid profile, strategy, weight, negative cost, timeouts, and unknown capability keys" {
+    assert (try parse_config("[gateway]\ndefault_profile = \"turbo\"\n")).is_err()
+    assert (try parse_config("[gateway]\ncustom_ca_bundle = \"/tmp/ca.pem\"\n")).is_err()
+
+    let base = r#"
+[[providers]]
+id = "p"
+dialect = "openai_chat"
+base_url = "http://127.0.0.1:8080"
+auth_kind = "none"
+
+[[accounts]]
+id = "a"
+provider = "p"
+"#
+    assert (try parse_config("${base}\n[[routes]]\nname = \"r\"\nstrategy = \"random\"\n[[routes.targets]]\naccount = \"a\"\nmodel = \"m\"\n")).is_err()
+    assert (try parse_config("${base}\n[[routes]]\nname = \"r\"\nconnect_timeout_ms = 0\n[[routes.targets]]\naccount = \"a\"\nmodel = \"m\"\n")).is_err()
+    assert (try parse_config("${base}\n[[routes]]\nname = \"r\"\nidle_timeout_ms = 600001\n[[routes.targets]]\naccount = \"a\"\nmodel = \"m\"\n")).is_err()
+    assert (try parse_config("${base}\n[[routes]]\nname = \"r\"\n[[routes.targets]]\naccount = \"a\"\nmodel = \"m\"\nweight = 0\n")).is_err()
+    assert (try parse_config("${base}\n[[routes]]\nname = \"r\"\n[[routes.targets]]\naccount = \"a\"\nmodel = \"m\"\ncost_per_million_micro_usd = -1\n")).is_err()
+    assert (try parse_config("${base}\n[[routes]]\nname = \"r\"\n[[routes.targets]]\naccount = \"a\"\nmodel = \"m\"\n[routes.targets.capabilities]\naudio = true\n")).is_err()
+}

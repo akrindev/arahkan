@@ -1,0 +1,728 @@
+namespace arahkan.protocol
+
+pub const ANTHROPIC_DEFAULT_MAX_TOKENS: u64 = 4096
+
+// Same-dialect metadata extractor for /v1/messages (shares full JSON & duplicate-key checks).
+pub fn parse_anthropic_request_meta(body: [u8]) -> OpenAiRequestMeta fails { Error } {
+    parse_openai_request_meta(body)?
+}
+
+pub fn rewrite_anthropic_model_with_meta(
+    body: [u8],
+    meta: OpenAiRequestMeta,
+    new_model: str,
+) -> Vec<u8> fails { Error } {
+    rewrite_openai_model_with_meta(body, meta, new_model)?
+}
+
+pub fn extract_anthropic_usage(body: [u8]) -> arahkan.domain.TokenUsage {
+    let empty = arahkan.domain.TokenUsage {}
+    let cur = std.json.Cursor.new(body)
+    let usage_cur = match json_opt_field(cur, "usage") {
+        .Some(u) => u
+        .None => match json_opt_field(cur, "message") {
+            .Some(m) => match json_opt_field(m, "usage") {
+                .Some(u2) => u2
+                .None => return empty
+            }
+            .None => return empty
+        }
+    }
+    if !cur_is_object(usage_cur) {
+        return empty
+    }
+    let in_opt = json_opt_u64(usage_cur, "input_tokens")
+    let out_opt = json_opt_u64(usage_cur, "output_tokens")
+    let cache_read = json_opt_u64(usage_cur, "cache_read_input_tokens")
+    let cache_create = json_opt_u64(usage_cur, "cache_creation_input_tokens")
+    if in_opt.is_none() && out_opt.is_none() && cache_read.is_none() && cache_create.is_none() {
+        return empty
+    }
+    let prompt_tokens = in_opt ?? 0
+    let completion_tokens = out_opt ?? 0
+    let cached_tokens = sat_add_u64(cache_read ?? 0, cache_create ?? 0)
+    arahkan.domain.TokenUsage {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens: sat_add_u64(prompt_tokens, completion_tokens),
+        cached_tokens,
+        observed: true,
+    }
+}
+
+priv fn parse_anthropic_content_block(block: std.json.Cursor) -> Option<CanonicalPart> {
+    if !cur_is_object(block) {
+        return .None
+    }
+    let btype = json_opt_str(block, "type") ?? ""
+    if btype == "text" {
+        return .Some(.Text { text: json_opt_str(block, "text") ?? "" })
+    }
+    if btype == "thinking" {
+        return .Some(.Reasoning {
+            text: json_opt_str(block, "thinking") ?? "",
+            signature: json_opt_str(block, "signature"),
+        })
+    }
+    if btype == "image" {
+        if json_opt_field(block, "source") is .Some(src) {
+            let stype = json_opt_str(src, "type") ?? ""
+            if stype == "base64" {
+                let media_type = json_opt_str(src, "media_type") ?? "image/png"
+                let data = json_opt_str(src, "data") ?? ""
+                return .Some(.ImageBase64 { media_type, data })
+            }
+            if stype == "url" {
+                let url = json_opt_str(src, "url") ?? ""
+                return .Some(.ImageUrl { url, detail: .None })
+            }
+        }
+        return .None
+    }
+    if btype == "tool_use" {
+        let id = json_opt_str(block, "id") ?? ""
+        let name = json_opt_str(block, "name") ?? ""
+        let args = match json_opt_field(block, "input") {
+            .Some(ic) => json_raw_str(ic)
+            .None => "{}"
+        }
+        return .Some(.ToolCall { id, name, arguments_json: args })
+    }
+    if btype == "tool_result" {
+        let id = json_opt_str(block, "tool_use_id") ?? ""
+        let is_error = json_opt_bool(block, "is_error") ?? false
+        let content = match json_opt_field(block, "content") {
+            .Some(cc) => {
+                let ck = cur_kind(cc)
+                if ck is .Str {
+                    cur_as_str(cc)
+                } else if ck is .Array {
+                    let cc_it = cc
+                    let buf = std.bytes.Bytes.new()
+                    loop {
+                        let elem = cur_next_elem(mut cc_it)
+                        let .Some(ec) = elem else { break }
+                        if json_opt_str(ec, "text") is .Some(t) {
+                            buf.push_str(t)
+                        }
+                    }
+                    buf.to_str() ?? ""
+                } else {
+                    json_raw_str(cc)
+                }
+            }
+            .None => ""
+        }
+        return .Some(.ToolResult { tool_call_id: id, name: .None, content, is_error })
+    }
+    .None
+}
+
+pub fn parse_anthropic_request(body: [u8]) -> CanonicalRequest fails { Error } {
+    let cur = std.json.Cursor.new(body)
+    let kind = try {
+        cur.kind()?
+    } catch {
+        err => fail bad_request("invalid_json", "malformed Anthropic JSON request body: ${err.format_in(body)}")
+    }
+    if !(kind is .Object) {
+        fail bad_request("invalid_request", "request body must be a JSON object")
+    }
+
+    let model: Option<str> = .None
+    let system: Option<str> = .None
+    let messages: Vec<CanonicalMessage> = []
+    let tools: Vec<CanonicalToolDef> = []
+    let tool_choice: CanonicalToolChoice = .Auto
+    let max_tokens: Option<u64> = .None
+    let temperature: Option<f64> = .None
+    let top_p: Option<f64> = .None
+    let stop_sequences: Vec<str> = []
+    let stream = false
+    let reasoning_effort: Option<ReasoningEffort> = .None
+
+    loop {
+        let field_opt = try {
+            cur.next_field()?
+        } catch {
+            err => fail bad_request("invalid_json", "malformed Anthropic JSON request body: ${err.format_in(body)}")
+        }
+        let .Some(field) = field_opt else { break }
+        let key = field_key_str(field)
+        let val = field.value
+        if key == "model" {
+            let m = try { val.as_str()? } catch { _ => fail bad_request("missing_model", "model must be a string") }
+            if m.trim_view().is_empty() {
+                fail bad_request("missing_model", "model must be non-empty")
+            }
+            model = .Some(m)
+        } else if key == "system" {
+            let sk = cur_kind(val)
+            if sk is .Str {
+                append_system_text(mut system, cur_as_str(val))
+            } else if sk is .Array {
+                loop {
+                    let elem = cur_next_elem(mut val)
+                    let .Some(ec) = elem else { break }
+                    if json_opt_str(ec, "text") is .Some(t) {
+                        append_system_text(mut system, t)
+                    }
+                }
+            }
+        } else if key == "messages" {
+            if cur_is_array(val) {
+                let val_it = val
+                loop {
+                    let elem = cur_next_elem(mut val_it)
+                    let .Some(mc) = elem else { break }
+                    let role_str = json_opt_str(mc, "role") ?? "user"
+                    let role: CanonicalRole = if role_str == "assistant" { .Assistant } else { .User }
+                    let parts: Vec<CanonicalPart> = []
+                    if json_opt_field(mc, "content") is .Some(c) {
+                        let ck = cur_kind(c)
+                        if ck is .Str {
+                            parts.push(.Text { text: cur_as_str(c) })
+                        } else if ck is .Array {
+                            let c_it = c
+                            loop {
+                                let ce = cur_next_elem(mut c_it)
+                                let .Some(bc) = ce else { break }
+                                if parse_anthropic_content_block(bc) is .Some(p) {
+                                    parts.push(p)
+                                }
+                            }
+                        }
+                    }
+                    messages.push(CanonicalMessage { role, parts })
+                }
+            }
+        } else if key == "tools" {
+            if cur_is_array(val) {
+                let val_it = val
+                loop {
+                    let elem = cur_next_elem(mut val_it)
+                    let .Some(tc) = elem else { break }
+                    let name = json_opt_str(tc, "name") ?? ""
+                    let description = json_opt_str(tc, "description") ?? ""
+                    let params = match json_opt_field(tc, "input_schema") {
+                        .Some(sc) => json_raw_str(sc)
+                        .None => "{}"
+                    }
+                    if !name.is_empty() {
+                        tools.push(CanonicalToolDef { name, description, parameters_json: params })
+                    }
+                }
+            }
+        } else if key == "tool_choice" {
+            if cur_is_object(val) {
+                match json_opt_str(val, "type") ?? "" {
+                    "auto" => { tool_choice = .Auto }
+                    "any" => { tool_choice = .Required }
+                    "none" => { tool_choice = .None }
+                    "tool" => {
+                        if json_opt_str(val, "name") is .Some(name) {
+                            tool_choice = .Named { name }
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        } else if key == "max_tokens" {
+            if (try val.as_u64()) is .Ok(v) {
+                max_tokens = .Some(v)
+            }
+        } else if key == "temperature" {
+            if (try val.as_f64()) is .Ok(v) {
+                temperature = .Some(v)
+            }
+        } else if key == "top_p" {
+            if (try val.as_f64()) is .Ok(v) {
+                top_p = .Some(v)
+            }
+        } else if key == "stop_sequences" {
+            stop_sequences = json_str_array(val)
+        } else if key == "stream" {
+            if (try val.kind()) is .Ok(.Bool) {
+                stream = cur_as_bool(val)
+            }
+        } else if key == "thinking" {
+            if (json_opt_str(val, "type") ?? "") == "enabled" {
+                let budget = json_opt_u64(val, "budget_tokens") ?? 4096
+                reasoning_effort = .Some(reasoning_effort_from_budget(budget))
+            }
+        } else {
+            let vcur = val
+            try {
+                vcur.skip_value()?
+            } catch {
+                err => fail bad_request("invalid_json", "malformed JSON request body: ${err.format_in(body)}")
+            }
+        }
+    }
+
+    let .Some(found_model) = model else {
+        fail bad_request("missing_model", "request body must include a non-empty string 'model' field")
+    }
+    CanonicalRequest {
+        model: move found_model,
+        system,
+        messages,
+        tools,
+        tool_choice,
+        response_format: .Text,
+        max_tokens,
+        temperature,
+        top_p,
+        stop_sequences,
+        stream,
+        reasoning_effort,
+        warnings: [],
+    }
+}
+
+pub fn encode_anthropic_request(
+    req: CanonicalRequest,
+    target_model: str,
+    source_dialect: arahkan.domain.Dialect,
+) -> TranslatedPayload {
+    let warnings = if source_dialect != .AnthropicMessages {
+        rewrite_warning_target(req.warnings, .AnthropicMessages)
+    } else {
+        []
+    }
+    let system_text = req.system.clone()
+    match req.response_format {
+        .Text => ()
+        .JsonObject => {
+            append_system_text(mut system_text, "Respond with valid JSON only.")
+            push_warning(mut warnings, "response_format", source_dialect, .AnthropicMessages, "json_object downgraded to system instruction")
+        }
+        .JsonSchema { name, schema_json, .. } => {
+            append_system_text(mut system_text, "Respond strictly with valid JSON matching schema '${name}': ${schema_json}")
+            push_warning(mut warnings, "response_format", source_dialect, .AnthropicMessages, "json_schema downgraded to system instruction")
+        }
+    }
+
+    let max_tokens = req.max_tokens ?? ANTHROPIC_DEFAULT_MAX_TOKENS
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"model\":")
+    push_json_str(mut out, target_model)
+    out.push_str(",\"max_tokens\":")
+    out.push_u64(max_tokens)
+
+    if system_text is .Some(sys) {
+        out.push_str(",\"system\":")
+        push_json_str(mut out, sys)
+    }
+
+    out.push_str(",\"messages\":[")
+    let wrote_msg = false
+    for msg in req.messages {
+        if msg.role is .System {
+            continue
+        }
+        let role_str = if msg.role is .Assistant { "assistant" } else { "user" }
+        if wrote_msg { out.push_byte(',') }
+        wrote_msg = true
+        out.push_str("{\"role\":")
+        push_json_str(mut out, role_str)
+        out.push_str(",\"content\":[")
+        let wrote_part = false
+        for part in msg.parts {
+            match part {
+                .Text { text } => {
+                    if wrote_part { out.push_byte(',') }
+                    wrote_part = true
+                    out.push_str("{\"type\":\"text\",\"text\":")
+                    push_json_str(mut out, text)
+                    out.push_byte('}')
+                }
+                .Reasoning { text, signature } => {
+                    if wrote_part { out.push_byte(',') }
+                    wrote_part = true
+                    out.push_str("{\"type\":\"thinking\",\"thinking\":")
+                    push_json_str(mut out, text)
+                    if signature is .Some(sig) {
+                        out.push_str(",\"signature\":")
+                        push_json_str(mut out, sig)
+                    }
+                    out.push_byte('}')
+                }
+                .ImageUrl { url, .. } => {
+                    if wrote_part { out.push_byte(',') }
+                    wrote_part = true
+                    out.push_str("{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":")
+                    push_json_str(mut out, url)
+                    out.push_str("}}")
+                }
+                .ImageBase64 { media_type, data } => {
+                    if wrote_part { out.push_byte(',') }
+                    wrote_part = true
+                    out.push_str("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":")
+                    push_json_str(mut out, media_type)
+                    out.push_str(",\"data\":")
+                    push_json_str(mut out, data)
+                    out.push_str("}}")
+                }
+                .ToolCall { id, name, arguments_json } => {
+                    if wrote_part { out.push_byte(',') }
+                    wrote_part = true
+                    out.push_str("{\"type\":\"tool_use\",\"id\":")
+                    push_json_str(mut out, id)
+                    out.push_str(",\"name\":")
+                    push_json_str(mut out, name)
+                    out.push_str(",\"input\":")
+                    push_raw_json_or_obj(mut out, arguments_json)
+                    out.push_byte('}')
+                }
+                .ToolResult { tool_call_id, content, is_error, .. } => {
+                    if wrote_part { out.push_byte(',') }
+                    wrote_part = true
+                    out.push_str("{\"type\":\"tool_result\",\"tool_use_id\":")
+                    push_json_str(mut out, tool_call_id)
+                    out.push_str(",\"content\":")
+                    push_json_str(mut out, content)
+                    if is_error {
+                        out.push_str(",\"is_error\":true")
+                    }
+                    out.push_byte('}')
+                }
+            }
+        }
+        out.push_str("]}")
+    }
+    out.push_byte(']')
+
+    if !req.tools.is_empty() {
+        out.push_str(",\"tools\":[")
+        for i in 0..req.tools.len() {
+            if i > 0 { out.push_byte(',') }
+            let tool = req.tools[i]
+            out.push_str("{\"name\":")
+            push_json_str(mut out, tool.name)
+            if !tool.description.is_empty() {
+                out.push_str(",\"description\":")
+                push_json_str(mut out, tool.description)
+            }
+            out.push_str(",\"input_schema\":")
+            push_raw_json_or_obj(mut out, tool.parameters_json)
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+
+    match req.tool_choice {
+        .Auto => ()
+        .None => out.push_str(",\"tool_choice\":{\"type\":\"none\"}")
+        .Required => out.push_str(",\"tool_choice\":{\"type\":\"any\"}")
+        .Named { name } => {
+            out.push_str(",\"tool_choice\":{\"type\":\"tool\",\"name\":")
+            push_json_str(mut out, name)
+            out.push_byte('}')
+        }
+    }
+
+    if req.temperature is .Some(t) {
+        out.push_str(",\"temperature\":")
+        out.push_str(std.json.encode(t))
+    }
+    if req.top_p is .Some(p) {
+        out.push_str(",\"top_p\":")
+        out.push_str(std.json.encode(p))
+    }
+    if !req.stop_sequences.is_empty() {
+        out.push_str(",\"stop_sequences\":[")
+        for i in 0..req.stop_sequences.len() {
+            if i > 0 { out.push_byte(',') }
+            push_json_str(mut out, req.stop_sequences[i])
+        }
+        out.push_byte(']')
+    }
+    if req.stream {
+        out.push_str(",\"stream\":true")
+    }
+    if req.reasoning_effort is .Some(eff) {
+        let budget = reasoning_budget_tokens(eff)
+        let capped = if max_tokens > 1 && budget >= max_tokens { max_tokens - 1 } else { budget }
+        if capped >= 1024 {
+            out.push_str(",\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":")
+            out.push_u64(capped)
+            out.push_byte('}')
+        } else {
+            push_warning(mut warnings, "reasoning_effort", source_dialect, .AnthropicMessages, "max_tokens too small for Anthropic thinking budget")
+        }
+    }
+    out.push_byte('}')
+    TranslatedPayload {
+        body: std.bytes.Bytes.into_vec(move out),
+        warnings,
+    }
+}
+
+priv fn parse_anthropic_stop_reason(raw: str) -> CanonicalStopReason {
+    match raw {
+        "end_turn" | "stop_sequence" => .Stop
+        "max_tokens" => .MaxTokens
+        "tool_use" => .ToolUse
+        "refusal" => .ContentFilter
+        _ => .Other { raw: raw.clone() }
+    }
+}
+
+pub fn anthropic_stop_reason_str(reason: CanonicalStopReason) -> str {
+    match reason {
+        .Stop => "end_turn"
+        .MaxTokens => "max_tokens"
+        .ToolUse => "tool_use"
+        .ContentFilter => "refusal"
+        .Other { raw } => raw.clone()
+    }
+}
+
+pub fn parse_anthropic_response(body: [u8], fallback_model: str) -> CanonicalResponse fails { Error } {
+    let cur = std.json.Cursor.new(body)
+    let kind = try {
+        cur.kind()?
+    } catch {
+        err => fail bad_request("invalid_json", "malformed Anthropic response JSON: ${err.format_in(body)}")
+    }
+    if !(kind is .Object) {
+        fail bad_request("invalid_response", "Anthropic response must be a JSON object")
+    }
+    let id = json_opt_str(cur, "id") ?? "msg_arahkan"
+    let model = json_opt_str(cur, "model") ?? fallback_model.clone()
+    let stop_reason: CanonicalStopReason = match json_opt_str(cur, "stop_reason") {
+        .Some(sr) => parse_anthropic_stop_reason(sr)
+        .None => .Stop
+    }
+    let parts: Vec<CanonicalPart> = []
+    if json_opt_field(cur, "content") is .Some(content) {
+        if cur_is_array(content) {
+            let content_it = content
+            loop {
+                let elem = cur_next_elem(mut content_it)
+                let .Some(bc) = elem else { break }
+                if parse_anthropic_content_block(bc) is .Some(p) {
+                    parts.push(p)
+                }
+            }
+        }
+    }
+    CanonicalResponse {
+        id,
+        model,
+        parts,
+        stop_reason,
+        usage: extract_anthropic_usage(body),
+        warnings: [],
+    }
+}
+
+pub fn encode_anthropic_response(resp: CanonicalResponse) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"id\":")
+    push_json_str(mut out, resp.id)
+    out.push_str(",\"type\":\"message\",\"role\":\"assistant\",\"model\":")
+    push_json_str(mut out, resp.model)
+    out.push_str(",\"content\":[")
+    let wrote = false
+    for part in resp.parts {
+        match part {
+            .Reasoning { text, signature } => {
+                if wrote { out.push_byte(',') }
+                wrote = true
+                out.push_str("{\"type\":\"thinking\",\"thinking\":")
+                push_json_str(mut out, text)
+                if signature is .Some(sig) {
+                    out.push_str(",\"signature\":")
+                    push_json_str(mut out, sig)
+                }
+                out.push_byte('}')
+            }
+            .Text { text } => {
+                if wrote { out.push_byte(',') }
+                wrote = true
+                out.push_str("{\"type\":\"text\",\"text\":")
+                push_json_str(mut out, text)
+                out.push_byte('}')
+            }
+            .ToolCall { id, name, arguments_json } => {
+                if wrote { out.push_byte(',') }
+                wrote = true
+                out.push_str("{\"type\":\"tool_use\",\"id\":")
+                push_json_str(mut out, id)
+                out.push_str(",\"name\":")
+                push_json_str(mut out, name)
+                out.push_str(",\"input\":")
+                push_raw_json_or_obj(mut out, arguments_json)
+                out.push_byte('}')
+            }
+            _ => ()
+        }
+    }
+    out.push_str("],\"stop_reason\":")
+    push_json_str(mut out, anthropic_stop_reason_str(resp.stop_reason))
+    out.push_str(",\"stop_sequence\":null,\"usage\":{\"input_tokens\":")
+    out.push_u64(resp.usage.prompt_tokens)
+    out.push_str(",\"output_tokens\":")
+    out.push_u64(resp.usage.completion_tokens)
+    out.push_str(",\"cache_read_input_tokens\":")
+    out.push_u64(resp.usage.cached_tokens)
+    out.push_str("}}")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn parse_anthropic_sse_event(
+    event_name: str,
+    data: str,
+    fallback_model: str,
+) -> Vec<CanonicalStreamEvent> {
+    let events: Vec<CanonicalStreamEvent> = []
+    let trimmed = data.trim_view()
+    if trimmed.is_empty() {
+        return events
+    }
+    let cur = std.json.Cursor.new(trimmed)
+    let etype = if !event_name.is_empty() {
+        event_name.clone()
+    } else {
+        json_opt_str(cur, "type") ?? ""
+    }
+    if etype == "message_start" {
+        if json_opt_field(cur, "message") is .Some(msg) {
+            events.push(.Start {
+                id: json_opt_str(msg, "id") ?? "msg_arahkan",
+                model: json_opt_str(msg, "model") ?? fallback_model.clone(),
+            })
+        }
+        let u = extract_anthropic_usage(trimmed)
+        if u.observed {
+            events.push(.UsageDelta { usage: u })
+        }
+    } else if etype == "content_block_start" {
+        let idx = json_opt_u64(cur, "index") ?? 0
+        if json_opt_field(cur, "content_block") is .Some(cb) {
+            if (json_opt_str(cb, "type") ?? "") == "tool_use" {
+                events.push(.ToolCallStart {
+                    index: idx,
+                    id: json_opt_str(cb, "id") ?? "",
+                    name: json_opt_str(cb, "name") ?? "",
+                })
+            }
+        }
+    } else if etype == "content_block_delta" {
+        let idx = json_opt_u64(cur, "index") ?? 0
+        if json_opt_field(cur, "delta") is .Some(d) {
+            let dtype = json_opt_str(d, "type") ?? ""
+            if dtype == "text_delta" {
+                if json_opt_str(d, "text") is .Some(txt) {
+                    events.push(.TextDelta { text: txt })
+                }
+            } else if dtype == "thinking_delta" {
+                if json_opt_str(d, "thinking") is .Some(txt) {
+                    events.push(.ReasoningDelta { text: txt })
+                }
+            } else if dtype == "input_json_delta" {
+                if json_opt_str(d, "partial_json") is .Some(pj) {
+                    events.push(.ToolCallDelta { index: idx, arguments_delta: pj })
+                }
+            }
+        }
+    } else if etype == "content_block_stop" {
+        let idx = json_opt_u64(cur, "index") ?? 0
+        events.push(.ToolCallEnd { index: idx })
+    } else if etype == "message_delta" {
+        let usage = extract_anthropic_usage(trimmed)
+        let stop_raw: Option<str> = match json_opt_field(cur, "delta") {
+            .Some(d) => json_opt_str(d, "stop_reason")
+            .None => .None
+        }
+        if stop_raw is .Some(sr) {
+            events.push(.Finish { stop_reason: parse_anthropic_stop_reason(sr), usage })
+        } else if usage.observed {
+            events.push(.UsageDelta { usage })
+        }
+    } else if etype == "error" {
+        let msg = match json_opt_field(cur, "error") {
+            .Some(ec) => json_opt_str(ec, "message") ?? trimmed.to_owned()
+            .None => trimmed.to_owned()
+        }
+        events.push(.Error { code: "upstream_stream_error", message: msg })
+    }
+    events
+}
+
+pub fn encode_anthropic_sse_event(
+    event: CanonicalStreamEvent,
+    id: str,
+    model: str,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    match event {
+        .Start { id: sid, model: smodel } => {
+            out.push_str("{\"type\":\"message_start\",\"message\":{\"id\":")
+            push_json_str(mut out, sid)
+            out.push_str(",\"type\":\"message\",\"role\":\"assistant\",\"model\":")
+            push_json_str(mut out, smodel)
+            out.push_str(",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}")
+            format_sse_frame("message_start", out.to_str() ?? "")
+        }
+        .TextDelta { text } => {
+            out.push_str("{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":")
+            push_json_str(mut out, text)
+            out.push_str("}}")
+            format_sse_frame("content_block_delta", out.to_str() ?? "")
+        }
+        .ReasoningDelta { text } => {
+            out.push_str("{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":")
+            push_json_str(mut out, text)
+            out.push_str("}}")
+            format_sse_frame("content_block_delta", out.to_str() ?? "")
+        }
+        .ToolCallStart { index, id: tid, name } => {
+            out.push_str("{\"type\":\"content_block_start\",\"index\":")
+            out.push_u64(index)
+            out.push_str(",\"content_block\":{\"type\":\"tool_use\",\"id\":")
+            push_json_str(mut out, tid)
+            out.push_str(",\"name\":")
+            push_json_str(mut out, name)
+            out.push_str(",\"input\":{}}}")
+            format_sse_frame("content_block_start", out.to_str() ?? "")
+        }
+        .ToolCallDelta { index, arguments_delta } => {
+            out.push_str("{\"type\":\"content_block_delta\",\"index\":")
+            out.push_u64(index)
+            out.push_str(",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":")
+            push_json_str(mut out, arguments_delta)
+            out.push_str("}}")
+            format_sse_frame("content_block_delta", out.to_str() ?? "")
+        }
+        .ToolCallEnd { index } => {
+            out.push_str("{\"type\":\"content_block_stop\",\"index\":")
+            out.push_u64(index)
+            out.push_byte('}')
+            format_sse_frame("content_block_stop", out.to_str() ?? "")
+        }
+        .UsageDelta { .. } => ""
+        .Finish { stop_reason, usage } => {
+            let sr = anthropic_stop_reason_str(stop_reason)
+            let _ = id
+            let _ = model
+            out.push_str("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":")
+            push_json_str(mut out, sr)
+            out.push_str(",\"stop_sequence\":null},\"usage\":{\"output_tokens\":")
+            out.push_u64(usage.completion_tokens)
+            out.push_str(",\"input_tokens\":")
+            out.push_u64(usage.prompt_tokens)
+            out.push_str(",\"cache_read_input_tokens\":")
+            out.push_u64(usage.cached_tokens)
+            out.push_str("}}")
+            "${format_sse_frame("message_delta", out.to_str() ?? "")}event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        }
+        .Error { code, message } => {
+            let _ = code
+            let payload = encode_anthropic_error("api_error", message)
+            format_sse_frame("error", payload)
+        }
+    }
+}

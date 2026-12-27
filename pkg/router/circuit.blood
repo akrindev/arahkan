@@ -1,0 +1,334 @@
+namespace arahkan.router
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CircuitScope {
+    Provider
+    Account
+    Target
+}
+
+@derive(Copy, Eq, Show)
+pub enum CircuitStatus {
+    Closed
+    Open
+    HalfOpen
+}
+
+@derive(Copy, Eq, Show)
+pub enum FailureKind {
+    TransportOrServer5xx
+    RateLimited { retry_after_ms: Option<u64> = .None }
+    AuthFailure
+    TargetModelError
+    Timeout
+}
+
+@derive(Copy, Eq, Show)
+pub struct CircuitBreakerConfig {
+    pub failure_threshold: u32 = 3
+    pub cooldown_ms: u64 = 15_000
+    pub max_cooldown_ms: u64 = 300_000
+}
+
+@derive(Copy, Eq, Show)
+pub struct CircuitEntry {
+    pub status: CircuitStatus = .Closed
+    pub consecutive_failures: u32 = 0
+    pub opened_at_ms: u64 = 0
+    pub cooldown_ms: u64 = 0
+    pub probe_in_flight: bool = false
+}
+
+@derive(Eq, Show)
+pub struct CircuitBreakerState {
+    pub config: CircuitBreakerConfig
+    pub entries: Map<str, CircuitEntry>
+}
+
+pub fn CircuitBreakerState.new(config: CircuitBreakerConfig) -> CircuitBreakerState {
+    CircuitBreakerState {
+        config,
+        entries: Map.new<str, CircuitEntry>(),
+    }
+}
+
+pub fn provider_scope_key(provider_id: str) -> str {
+    "provider:$provider_id"
+}
+
+pub fn account_scope_key(account_id: str) -> str {
+    "account:$account_id"
+}
+
+pub fn target_scope_key(account_id: str, model_id: str) -> str {
+    "target:${account_id}:${model_id}"
+}
+
+priv fn scope_key(scope: CircuitScope, key: str) -> str {
+    match scope {
+        .Provider => provider_scope_key(key)
+        .Account => account_scope_key(key)
+        .Target => "target:$key"
+    }
+}
+
+priv fn effective_status(entry: CircuitEntry, now_ms: u64) -> CircuitStatus {
+    match entry.status {
+        .Closed => .Closed
+        .HalfOpen => .HalfOpen
+        .Open => {
+            let elapsed = if now_ms >= entry.opened_at_ms { now_ms - entry.opened_at_ms } else { 0 }
+            if elapsed >= entry.cooldown_ms {
+                .HalfOpen
+            } else {
+                .Open
+            }
+        }
+    }
+}
+
+priv fn entry_allows_attempt(entry: CircuitEntry, now_ms: u64) -> bool {
+    match effective_status(entry, now_ms) {
+        .Closed => true
+        .Open => false
+        .HalfOpen => !entry.probe_in_flight
+    }
+}
+
+priv fn cap_cooldown(config: CircuitBreakerConfig, requested: u64) -> u64 {
+    let floor = if requested == 0 { config.cooldown_ms } else { requested }
+    let max_cd = if config.max_cooldown_ms == 0 { floor } else { config.max_cooldown_ms }
+    if floor > max_cd { max_cd } else { floor }
+}
+
+priv fn doubled_cooldown(config: CircuitBreakerConfig, prev: u64) -> u64 {
+    let base = if prev == 0 { config.cooldown_ms } else { prev }
+    let doubled = if std.u64.MAX / 2 >= base { base * 2 } else { std.u64.MAX }
+    cap_cooldown(config, doubled)
+}
+
+pub fn CircuitBreakerState.status_of(
+    state: CircuitBreakerState,
+    scope: CircuitScope,
+    key: str,
+    now_ms: u64,
+) -> CircuitStatus {
+    let sk = scope_key(scope, key)
+    match state.entries.lookup(sk) {
+        .Some(entry) => effective_status(entry, now_ms)
+        .None => .Closed
+    }
+}
+
+pub fn CircuitBreakerState.entry_of(
+    state: CircuitBreakerState,
+    full_key: str,
+) -> CircuitEntry {
+    state.entries.lookup(full_key) ?? CircuitEntry {}
+}
+
+pub fn CircuitBreakerState.can_attempt(
+    state: CircuitBreakerState,
+    provider_id: str,
+    account_id: str,
+    model_id: str,
+    now_ms: u64,
+) -> bool {
+    let p_ok = entry_allows_attempt(state.entry_of(provider_scope_key(provider_id)), now_ms)
+    let a_ok = entry_allows_attempt(state.entry_of(account_scope_key(account_id)), now_ms)
+    let t_ok = entry_allows_attempt(state.entry_of(target_scope_key(account_id, model_id)), now_ms)
+    p_ok && a_ok && t_ok
+}
+
+priv fn try_claim_probe_key(
+    mut state: CircuitBreakerState,
+    full_key: str,
+    now_ms: u64,
+) -> bool {
+    let .Some(entry) = state.entries.lookup(full_key) else {
+        return true
+    }
+    match effective_status(entry, now_ms) {
+        .Closed => true
+        .Open => false
+        .HalfOpen => {
+            if entry.probe_in_flight {
+                return false
+            }
+            entry.status = .HalfOpen
+            entry.probe_in_flight = true
+            state.entries.insert(full_key.clone(), entry)
+            true
+        }
+    }
+}
+
+priv fn release_probe_key(mut state: CircuitBreakerState, full_key: str) {
+    let .Some(entry) = state.entries.lookup(full_key) else {
+        return
+    }
+    if entry.probe_in_flight {
+        entry.probe_in_flight = false
+        state.entries.insert(full_key.clone(), entry)
+    }
+}
+
+pub fn CircuitBreakerState.begin_probe(
+    mut state: CircuitBreakerState,
+    provider_id: str,
+    account_id: str,
+    model_id: str,
+    now_ms: u64,
+) -> bool {
+    let pk = provider_scope_key(provider_id)
+    let ak = account_scope_key(account_id)
+    let tk = target_scope_key(account_id, model_id)
+    if !state.can_attempt(provider_id, account_id, model_id, now_ms) {
+        return false
+    }
+    let p_claimed = try_claim_probe_key(mut state, pk, now_ms)
+    if !p_claimed {
+        return false
+    }
+    let a_claimed = try_claim_probe_key(mut state, ak, now_ms)
+    if !a_claimed {
+        release_probe_key(mut state, pk)
+        return false
+    }
+    let t_claimed = try_claim_probe_key(mut state, tk, now_ms)
+    if !t_claimed {
+        release_probe_key(mut state, ak)
+        release_probe_key(mut state, pk)
+        return false
+    }
+    true
+}
+
+pub fn CircuitBreakerState.release_probe(
+    mut state: CircuitBreakerState,
+    provider_id: str,
+    account_id: str,
+    model_id: str,
+) {
+    release_probe_key(mut state, provider_scope_key(provider_id))
+    release_probe_key(mut state, account_scope_key(account_id))
+    release_probe_key(mut state, target_scope_key(account_id, model_id))
+}
+
+priv fn reset_entry_key(mut state: CircuitBreakerState, full_key: str) {
+    if state.entries.contains(full_key) {
+        state.entries.insert(full_key.clone(), CircuitEntry {})
+    }
+}
+
+pub fn CircuitBreakerState.record_success(
+    mut state: CircuitBreakerState,
+    provider_id: str,
+    account_id: str,
+    model_id: str,
+    _now_ms: u64,
+) {
+    reset_entry_key(mut state, provider_scope_key(provider_id))
+    reset_entry_key(mut state, account_scope_key(account_id))
+    reset_entry_key(mut state, target_scope_key(account_id, model_id))
+}
+
+priv fn trip_entry_key(
+    mut state: CircuitBreakerState,
+    full_key: str,
+    now_ms: u64,
+    explicit_cooldown_ms: Option<u64>,
+) {
+    let entry = state.entry_of(full_key)
+    let eff = effective_status(entry, now_ms)
+    let next_cd = match explicit_cooldown_ms {
+        .Some(ms) => cap_cooldown(state.config, ms)
+        .None => match eff {
+            .HalfOpen | .Open => doubled_cooldown(state.config, entry.cooldown_ms)
+            .Closed => cap_cooldown(state.config, state.config.cooldown_ms)
+        }
+    }
+    let next_failures = if entry.consecutive_failures < std.u32.MAX {
+        entry.consecutive_failures + 1
+    } else {
+        std.u32.MAX
+    }
+    state.entries.insert(
+        full_key.clone(),
+        CircuitEntry {
+            status: .Open,
+            consecutive_failures: next_failures,
+            opened_at_ms: now_ms,
+            cooldown_ms: next_cd,
+            probe_in_flight: false,
+        },
+    )
+}
+
+priv fn increment_entry_key(
+    mut state: CircuitBreakerState,
+    full_key: str,
+    now_ms: u64,
+) {
+    let entry = state.entry_of(full_key)
+    let eff = effective_status(entry, now_ms)
+    if eff is .HalfOpen {
+        trip_entry_key(mut state, full_key, now_ms, .None)
+        return
+    }
+    let next_failures = if entry.consecutive_failures < std.u32.MAX {
+        entry.consecutive_failures + 1
+    } else {
+        std.u32.MAX
+    }
+    let threshold = if state.config.failure_threshold == 0 { 1 } else { state.config.failure_threshold }
+    if next_failures >= threshold {
+        trip_entry_key(mut state, full_key, now_ms, .None)
+    } else {
+        state.entries.insert(
+            full_key.clone(),
+            CircuitEntry {
+                status: .Closed,
+                consecutive_failures: next_failures,
+                opened_at_ms: 0,
+                cooldown_ms: 0,
+                probe_in_flight: false,
+            },
+        )
+    }
+}
+
+pub fn CircuitBreakerState.record_failure(
+    mut state: CircuitBreakerState,
+    provider_id: str,
+    account_id: str,
+    model_id: str,
+    kind: FailureKind,
+    now_ms: u64,
+) {
+    let pk = provider_scope_key(provider_id)
+    let ak = account_scope_key(account_id)
+    let tk = target_scope_key(account_id, model_id)
+    match kind {
+        .AuthFailure => {
+            trip_entry_key(mut state, ak, now_ms, .None)
+            release_probe_key(mut state, pk)
+            release_probe_key(mut state, tk)
+        }
+        .RateLimited { retry_after_ms } => {
+            trip_entry_key(mut state, ak, now_ms, retry_after_ms)
+            release_probe_key(mut state, pk)
+            release_probe_key(mut state, tk)
+        }
+        .TargetModelError => {
+            trip_entry_key(mut state, tk, now_ms, .None)
+            release_probe_key(mut state, pk)
+            release_probe_key(mut state, ak)
+        }
+        .TransportOrServer5xx | .Timeout => {
+            increment_entry_key(mut state, tk, now_ms)
+            increment_entry_key(mut state, pk, now_ms)
+            release_probe_key(mut state, ak)
+        }
+    }
+}
