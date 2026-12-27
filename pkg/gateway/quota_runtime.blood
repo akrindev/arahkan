@@ -83,7 +83,7 @@ priv struct QuotaState {
     priv engine: arahkan.quota.EngineState
     priv poll_scheduler: arahkan.quota.PollSchedulerState
     priv ring: EventRing
-    priv coalescer: EventCoalescer
+    priv coalescer: EventCoalescer<arahkan.quota.SnapshotV1>
     priv widget_debouncer: WidgetSnapshotDebouncer
     priv widget_dirty: bool = false
     priv needs_reauth: Set<str>
@@ -472,12 +472,35 @@ priv fn build_snapshot(
 ) -> arahkan.quota.SnapshotV1 {
     let warnings = compute_budget_warnings(config, st)
     let snapshot = st.engine.build_snapshot(st.ring.latest_seq(), now_ms, profile_name(st.profile), warnings)
+    snapshot.needs_reauth = account_reauth_notices(config, st.needs_reauth)
+    snapshot
+}
+
+priv fn account_reauth_notices(
+    config: arahkan.domain.GatewayConfig,
+    needs_reauth: Set<str>,
+) -> Vec<arahkan.quota.AccountReauthNotice> {
+    let notices: Vec<arahkan.quota.AccountReauthNotice> = []
     for account in config.accounts {
-        if st.needs_reauth.contains(account.id) {
-            snapshot.needs_reauth.push(account_reauth_notice(account, config.privacy_mode))
+        if needs_reauth.contains(account.id) {
+            notices.push(account_reauth_notice(account, config.privacy_mode))
         }
     }
-    snapshot
+    notices
+}
+
+priv fn flush_quota_delta(
+    config: arahkan.domain.GatewayConfig,
+    mut st: QuotaState,
+    now_ms: u64,
+) -> Option<SseEventRecord> {
+    let .Some(snapshot) = st.coalescer.flush_due(now_ms) else { return .None }
+    // Authentication can change while this quota snapshot is queued.
+    snapshot.needs_reauth = account_reauth_notices(config, st.needs_reauth)
+    let payload = std.json.encode(snapshot)
+    let event = EventKind.wire_name(.QuotaDelta)
+    let seq = st.ring.push(event, payload)
+    .Some(SseEventRecord { id: seq, wire_id: st.ring.format_wire_id(seq), event, data: payload })
 }
 
 priv fn account_reauth_notice(account: arahkan.domain.UpstreamAccountConfig, privacy_mode: bool) -> arahkan.quota.AccountReauthNotice {
@@ -782,18 +805,9 @@ pub layer QuotaRuntime.Live(
                 .Some(SseEventRecord { id: seq, wire_id, event: kind_name, data: payload })
             } else {
                 let snap = build_snapshot(config, mut st, now_ms)
-                let payload = std.json.encode(snap)
-                st.coalescer.queue_delta(payload, now_ms)
+                st.coalescer.queue_delta(snap.clone(), now_ms)
                 snap_opt = .Some(move snap)
-                match st.coalescer.flush_due(now_ms) {
-                    .Some(flushed) => {
-                        let name = EventKind.wire_name(.QuotaDelta)
-                        let seq = st.ring.push(name, flushed)
-                        let wire_id = st.ring.format_wire_id(seq)
-                        .Some(SseEventRecord { id: seq, wire_id, event: name, data: flushed })
-                    }
-                    .None => .None
-                }
+                flush_quota_delta(config, mut st, now_ms)
             }
             st.widget_dirty = true
             let widget_trigger: WidgetFlushTrigger = if obs.status == 429 || newly_capped {
@@ -992,18 +1006,10 @@ pub layer QuotaRuntime.Live(
                     }
                 }
                 let snap = build_snapshot(config, mut st, now)
-                st.coalescer.queue_delta(std.json.encode(snap), now)
+                st.coalescer.queue_delta(move snap, now)
                 st.widget_dirty = true
             }
-            let sse_record: Option<SseEventRecord> = match st.coalescer.flush_due(now) {
-                .Some(payload) => {
-                    let name = EventKind.wire_name(.QuotaDelta)
-                    let seq = st.ring.push(name, payload)
-                    let wire_id = st.ring.format_wire_id(seq)
-                    .Some(SseEventRecord { id: seq, wire_id, event: name, data: payload })
-                }
-                .None => .None
-            }
+            let sse_record = flush_quota_delta(config, mut st, now)
             let widget_bytes: Option<Vec<u8>> = if st.widget_dirty && st.widget_debouncer.should_flush(now, 0, .Routine) {
                 st.widget_debouncer.mark_flushed(now)
                 st.widget_dirty = false
@@ -1081,25 +1087,17 @@ pub layer QuotaRuntime.Live(
                 let delta_bps = abs_diff_u32(before_bps, after_bps)
                 let headroom_updates = collect_account_headroom_updates(config, st, acct_id)
                 let snap = build_snapshot(config, mut st, done_ms)
-                let payload = std.json.encode(snap)
                 let newly_exhausted = before_bps > 0 && after_bps == 0
                 let sse_record: Option<SseEventRecord> = if newly_exhausted {
+                    let payload = std.json.encode(snap)
                     let name = EventKind.wire_name(.QuotaExhausted)
                     let seq = st.ring.push(name, payload)
                     st.coalescer.clear_pending(done_ms)
                     let wire_id = st.ring.format_wire_id(seq)
                     .Some(SseEventRecord { id: seq, wire_id, event: name, data: payload })
                 } else {
-                    st.coalescer.queue_delta(payload, done_ms)
-                    match st.coalescer.flush_due(done_ms) {
-                        .Some(flushed) => {
-                            let name = EventKind.wire_name(.QuotaDelta)
-                            let seq = st.ring.push(name, flushed)
-                            let wire_id = st.ring.format_wire_id(seq)
-                            .Some(SseEventRecord { id: seq, wire_id, event: name, data: flushed })
-                        }
-                        .None => .None
-                    }
+                    st.coalescer.queue_delta(snap.clone(), done_ms)
+                    flush_quota_delta(config, mut st, done_ms)
                 }
                 st.widget_dirty = true
                 let widget_trigger: WidgetFlushTrigger = if newly_exhausted { .RateLimited429 } else { .Routine }

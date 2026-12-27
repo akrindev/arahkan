@@ -167,19 +167,24 @@ priv fn oauth_credential(bundle: OAuthTokenBundle, generation: u64) -> OAuthCred
     OAuthCredential { secret: arahkan.domain.SecretBytes.from_str(bundle.access_token), generation }
 }
 
+priv fn oauth_now_ms(lower_bound_ms: u64) -> u64 needs { std.sys.Clock } {
+    std.num.max(lower_bound_ms, wall_ms())
+}
+
 priv fn refresh_account(
     mut state: OAuthAccountState,
     slot: OAuthAccountSlot,
-    now_ms: u64,
+    requested_at_ms: u64,
     rejected_generation: Option<u64>,
-) -> OAuthCredential needs { SecretStore, UpstreamTransport } fails { OAuthError } {
+) -> OAuthCredential needs { SecretStore, UpstreamTransport, std.sys.Clock } fails { OAuthError } {
     if state.needs_reauth { fail .InvalidGrant }
     if state.pending.is_some() {
-        commit_pending_refresh(mut state, slot.secret_ref, now_ms)?
+        commit_pending_refresh(mut state, slot.secret_ref, oauth_now_ms(requested_at_ms))?
     }
 
     let previous = read_oauth_bundle(slot.secret_ref)?
     defer OAuthTokenBundle.zeroize(move previous)
+    let now_ms = oauth_now_ms(requested_at_ms)
 
     let forced = rejected_generation is .Some(generation) && generation == state.generation
     if forced && rejected_generation == state.last_rejected_generation && now_ms < state.next_attempt_ms {
@@ -200,9 +205,10 @@ priv fn refresh_account(
                 fail .InvalidGrant
             }
             err => {
-                state.next_attempt_ms = now_ms.saturating_add(OAUTH_REFRESH_BACKOFF_MS)
+                let finished_at_ms = oauth_now_ms(now_ms)
+                state.next_attempt_ms = finished_at_ms.saturating_add(OAUTH_REFRESH_BACKOFF_MS)
                 state.last_rejected_generation = rejected_generation
-                if forced || now_ms >= previous.expires_at { fail err }
+                if forced || finished_at_ms >= previous.expires_at { fail err }
                 return oauth_credential(previous, state.generation)
             }
         }
@@ -213,9 +219,10 @@ priv fn refresh_account(
         // Keep a rotated bundle until the vault accepts it. A retry writes
         // the same bundle without spending the old grant again.
         state.pending = .Some(move bundle)
-        commit_pending_refresh(mut state, slot.secret_ref, now_ms)?
+        commit_pending_refresh(mut state, slot.secret_ref, oauth_now_ms(now_ms))?
         let saved = read_oauth_bundle(slot.secret_ref)?
         defer OAuthTokenBundle.zeroize(move saved)
+        if oauth_now_ms(now_ms) >= saved.expires_at { fail .ExpiredToken }
         return oauth_credential(saved, state.generation)
     }
     if now_ms >= previous.expires_at { fail .ExpiredToken }
@@ -265,9 +272,8 @@ pub layer OAuthRuntime.Live(config: arahkan.domain.GatewayConfig): OAuthRuntime 
         let found = oauth_slot(registry, account_id)
         let .Some(slot) = move found else { fail .NotConfigured }
         defer release_oauth_slot(move slot)
-        let current = if now_ms == 0 { wall_ms() } else { now_ms }
         let result: Result<OAuthCredential, OAuthError> = std.sync.Shared.with_mutex(slot.state, { mut state =>
-            try refresh_account(mut state, slot, current, rejected_generation)
+            try refresh_account(mut state, slot, now_ms, rejected_generation)
         })
         result?
     }
@@ -311,7 +317,7 @@ pub layer OAuthRuntime.Live(config: arahkan.domain.GatewayConfig): OAuthRuntime 
                     arahkan.domain.SecretBytes.zeroize(move secret)
                 }
                 .Err(_) => {
-                    state.next_attempt_ms = now_ms.saturating_add(OAUTH_REFRESH_BACKOFF_MS)
+                    state.next_attempt_ms = oauth_now_ms(now_ms).saturating_add(OAUTH_REFRESH_BACKOFF_MS)
                 }
             }
         })

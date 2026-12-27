@@ -57,7 +57,7 @@ priv fn EventRing.replay_or_snapshot_check(ring: EventRing) -> bool {
 }
 
 test "EventCoalescer coalesces bursts to 4 Hz and checks 15 s heartbeat" {
-    let c = EventCoalescer.new()
+    let c = EventCoalescer.new<str>()
 
     // First delta flushes immediately.
     c.queue_delta("{\"p\":1}", 1000)

@@ -355,6 +355,8 @@ priv fn apply_local_provider(mut providers: Vec<LimitFeedProvider>, local: arahk
     let index = ensure_provider(mut providers, local.id)
     if local.quota_headers is .Some(parser) {
         providers[index].quota_headers = .Some(parser)
+    } else if arahkan.domain.builtin_provider(local.id) is .Some(builtin) && local.dialect != builtin.dialect {
+        providers[index].quota_headers = .None
     }
     if local.models.is_empty() {
         return

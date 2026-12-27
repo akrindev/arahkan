@@ -77,6 +77,40 @@ priv fn access_matches(now_ms: u64, expected: str) -> bool needs { OAuthRuntime 
 
 priv const ROTATED_REPLY: str = r#"{"access_token":"rotated-access","token_type":"Bearer","refresh_token":"rotated-refresh","expires_in":3600}"#
 
+priv layer RefreshPastExpiry: UpstreamTransport needs { std.sys.Clock.TestControl } {
+    fn open(_req: UpstreamRequest, move auth: UpstreamAuth) -> UpstreamStream fails { TransportError } {
+        UpstreamAuth.zeroize(move auth)
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        fail .ConnectTimeout
+    }
+
+    fn read_chunk(mut _stream: UpstreamStream) -> Option<Vec<u8>> fails { TransportError } {
+        .None
+    }
+
+    fn close(move stream: UpstreamStream) {
+        UpstreamStream.close_inline(move stream)
+    }
+}
+
+@tag("native")
+test "OAuth falls back to a cached token after failed refresh only while it is valid" {
+    let config = oauth_route_fixture()?
+    provide { std.sys.Clock.Test, SecretStore.Memory(), RefreshPastExpiry, OAuthRuntime.Live(config) } {
+        std.sys.Clock.Test.set_step(std.time.nanos(0))
+        let start = wall_ms()
+        let bundle = OAuthTokenBundle {
+            access_token: "initial-access", refresh_token: "initial-refresh", expires_at: start + 20_000,
+        }
+        defer OAuthTokenBundle.zeroize(move bundle)
+        let initial = bundle.to_secret()
+        SecretStore.put("vault:primary", move initial)?
+        assert access_matches(start, "initial-access")?
+        std.sys.Clock.Test.advance(std.time.seconds(17))
+        assert (try access_matches(start, "initial-access")) == .Err(.Unavailable)
+    }
+}
+
 priv layer RefreshWithVaultFault: UpstreamTransport needs { SecretStoreCtrl } {
     fn open(req: UpstreamRequest, move auth: UpstreamAuth) -> UpstreamStream fails { TransportError } {
         SecretStoreCtrl.fail_next(.Unavailable)
@@ -221,5 +255,69 @@ test "OAuth inference retries one 401 and publishes a redacted event when a late
         let .Some(widget_bytes) = WidgetSnapshotSinkCtrl.last_snapshot() else { assert false; return }
         let widget = std.json.decode_bytes<arahkan.quota.SnapshotV1>(widget_bytes)?
         assert widget.needs_reauth == current.needs_reauth
+    }
+}
+
+priv fn last_quota_delta(cursor: str) -> arahkan.quota.SnapshotV1 needs { http.Exchange } fails { std.Malformed, std.json.Bad } {
+    let replay = http.call_exchange(http.TestReq.get("/api/v1/events").bearer("control-key")
+        .header("Last-Event-ID", cursor)).body_text()?
+    let deltas = replay.split("event: quota.delta\ndata: ")
+    assert deltas.len() > 1
+    std.json.decode<arahkan.quota.SnapshotV1>(deltas[deltas.len() - 1].lines()[0])?
+}
+
+@tag("native")
+test "OAuth status changes update queued quota deltas while retaining quota observations" {
+    let config = oauth_route_fixture()?
+    let rt = RouterRuntime.from_config(config)
+    let rt_q = RouterRuntime.share(rt)
+    let feed = arahkan.quota.compiled_in_limit_feed()
+    provide {
+        std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(), OAuthRuntime.Live(config), OAuthLogin.Off,
+        arahkan.ledger.QuotaStore.Memory(), WidgetSnapshotSink.Memory(), http.SseHub.None,
+        QuotaRuntime.Live(config, move rt_q, feed), GatewayExchangeWithRuntime(config, move rt),
+    } {
+        std.sys.Clock.Test.set_step(std.time.nanos(0))
+        let start = wall_ms()
+        seed_primary_oauth(start + 300_001)?
+        SecretStore.put("vault:control", arahkan.domain.SecretBytes.from_str("control-key"))?
+        let snapshot = http.call_exchange(http.TestReq.get("/api/v1/events").bearer("control-key"))
+        let first_line = snapshot.body_text()?.lines()[0]
+        let cursor = first_line[4..].clone()
+
+        let obs = arahkan.domain.PassThroughObservation {
+            route_name: "smart", provider_id: "issuer", account_id: "backup", model_id: "upstream-model",
+            status: 200, streamed: false, usage: arahkan.domain.TokenUsage {}, chunk_count: 1,
+            response_headers: [
+                arahkan.domain.HeaderPair { name: "x-ratelimit-limit-requests", value: "10" },
+                arahkan.domain.HeaderPair { name: "x-ratelimit-remaining-requests", value: "8" },
+            ],
+        }
+        QuotaRuntime.record_observation(obs, 0, start)
+        obs.response_headers[1].value = "7"
+        QuotaRuntime.record_observation(obs, 0, start)
+
+        std.sys.Clock.Test.advance(std.time.nanos(1_000_000))
+        script_refresh(400, r#"{"error":"invalid_grant"}"#)
+        OAuthRuntime.refresh_due("primary", wall_ms())
+        assert OAuthRuntime.take_reauth_event("primary")
+        QuotaRuntime.sync_account_auth("primary")
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        QuotaRuntime.flush_due()
+        let revoked = last_quota_delta(cursor)?
+        assert revoked.needs_reauth == [arahkan.quota.AccountReauthNotice { account_id: "primary", label: "Upstream Account" }]
+        assert revoked.windows.len() == 1
+        assert revoked.windows[0].remaining_units == 7
+
+        obs.response_headers[1].value = "6"
+        QuotaRuntime.record_observation(obs, 0, wall_ms())
+        seed_primary_oauth(wall_ms() + 3_600_000)?
+        QuotaRuntime.sync_account_auth("primary")
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        QuotaRuntime.flush_due()
+        let reauthenticated = last_quota_delta(cursor)?
+        assert reauthenticated.needs_reauth.is_empty()
+        assert reauthenticated.windows.len() == 1
+        assert reauthenticated.windows[0].remaining_units == 6
     }
 }
