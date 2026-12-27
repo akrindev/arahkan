@@ -60,6 +60,7 @@ pub struct Window {
     pub remaining_bps: u32 = BPS_SCALE
     pub resets_at_ms: u64 = 0
     pub observed_at_ms: u64 = 0
+    pub local_mutated_at_ms: u64 = 0
     pub source: SignalSource = .LimitFeedDefault
     pub confidence: Confidence = .Unknown
     pub is_bottleneck: bool = false
@@ -327,12 +328,18 @@ pub fn EngineState.seed_from_limit_feed(
         return
     }
     let idx = account_index(mut s, account_id)
+    let resets_at_ms: u64 = if (def.kind is .Fixed || def.kind is .Rolling) && def.period_sec > 0 {
+        now_ms.saturating_add(def.period_sec.saturating_mul(1000))
+    } else {
+        0
+    }
     let accounts: [Vec<Window>] = s.accounts.values_view_mut()
     accounts[idx].push(Window {
         scope: def.scope, provider_id: provider_id.clone(), account_id: account_id.clone(),
         target_model: if def.scope is .Account { "" } else { target_model.clone() },
         metric: def.metric, kind: def.kind, period_sec: def.period_sec, limit_units: def.limit_units,
         remaining_units: def.limit_units, remaining_bps: compute_remaining_bps(def.limit_units, def.limit_units),
+        resets_at_ms,
         observed_at_ms: now_ms,
     })
 }
@@ -354,6 +361,7 @@ pub fn EngineState.record_optimistic_usage(
     usage: arahkan.domain.TokenUsage,
     now_ms: u64,
 ) {
+    let _ = s.tick_staleness_and_resets_changed(now_ms)
     let .Some(idx) = s.accounts.index_of_opt(account_id) else { return }
     let accounts: [Vec<Window>] = s.accounts.values_view_mut()
     for w in mut accounts[idx] {
@@ -365,6 +373,9 @@ pub fn EngineState.record_optimistic_usage(
         w.used_units = w.used_units.saturating_add(delta)
         w.remaining_units = w.remaining_units.saturating_sub(delta)
         w.remaining_bps = compute_remaining_bps(w.limit_units, w.remaining_units)
+        if now_ms > w.local_mutated_at_ms {
+            w.local_mutated_at_ms = now_ms
+        }
         if w.confidence is .Unknown {
             w.observed_at_ms = now_ms
             w.source = .LocalOptimistic
@@ -440,6 +451,7 @@ pub fn EngineState.reconcile_live_headers(
     usage: arahkan.domain.TokenUsage,
     now_ms: u64,
 ) -> Option<u64> {
+    let _ = s.tick_staleness_and_resets_changed(now_ms)
     s.record_optimistic_usage(account_id, target_model, usage, now_ms)
     let idx = account_index(mut s, account_id)
     let accounts: [Vec<Window>] = s.accounts.values_view_mut()
@@ -496,10 +508,13 @@ pub fn EngineState.reconcile_usage_api(
     if next.scope is .Account { next.target_model = "" }
     if next.observed_at_ms == 0 || next.observed_at_ms > now_ms { next.observed_at_ms = now_ms }
     if s.get_window(next.scope, next.account_id, next.target_model, next.metric, next.kind, next.period_sec) is .Some(old) {
-        if old.source != .LimitFeedDefault && old.observed_at_ms > next.observed_at_ms { return }
+        if old.source != .LimitFeedDefault && (old.observed_at_ms > next.observed_at_ms || old.local_mutated_at_ms > next.observed_at_ms) {
+            return
+        }
     }
     next.source = .UsageApi
     next.confidence = .Exact
+    next.local_mutated_at_ms = 0
     next.remaining_units = std.num.min(next.remaining_units, next.limit_units)
     next.used_units = next.limit_units - next.remaining_units
     next.remaining_bps = compute_remaining_bps(next.limit_units, next.remaining_units)
@@ -509,25 +524,42 @@ pub fn EngineState.reconcile_usage_api(
     put_window(mut accounts[idx], move next)
 }
 
-pub fn EngineState.tick_staleness_and_resets(mut s: EngineState, now_ms: u64) {
-    s.accounts.for_each_mut { _, mut windows =>
+pub fn EngineState.tick_staleness_and_resets_changed(mut s: EngineState, now_ms: u64) -> Vec<str> {
+    let changed: Vec<str> = []
+    s.accounts.for_each_mut { acct_id, mut windows =>
+        let acct_changed = false
         for w in mut windows {
             if w.resets_at_ms > 0 && now_ms >= w.resets_at_ms {
                 w.used_units = 0
                 w.remaining_units = w.limit_units
                 w.remaining_bps = compute_remaining_bps(w.limit_units, w.limit_units)
-                w.resets_at_ms = 0
+                w.resets_at_ms = if (w.kind is .Fixed || w.kind is .Rolling) && w.period_sec > 0 {
+                    now_ms.saturating_add(w.period_sec.saturating_mul(1000))
+                } else {
+                    0
+                }
                 w.observed_at_ms = now_ms
+                w.local_mutated_at_ms = 0
                 w.confidence = .Unknown
-            } else if w.confidence != .Unknown {
+                acct_changed = true
+            } else if w.confidence != .Unknown && w.confidence != .Stale {
                 let age = now_ms.saturating_sub(w.observed_at_ms)
                 if (w.source is .LiveHeaders && age >= LIVE_HEADER_STALE_MS)
                     || (w.source is .UsageApi && age >= USAGE_API_STALE_MS) {
                     w.confidence = .Stale
+                    acct_changed = true
                 }
             }
         }
+        if acct_changed {
+            changed.push(acct_id.clone())
+        }
     }
+    changed
+}
+
+pub fn EngineState.tick_staleness_and_resets(mut s: EngineState, now_ms: u64) {
+    let _ = s.tick_staleness_and_resets_changed(now_ms)
 }
 
 pub fn EngineState.window_count(s: EngineState) -> u64 {

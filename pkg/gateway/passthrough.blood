@@ -1210,7 +1210,9 @@ priv fn handle_inference_with_runtime(
                     .None => rt.record_success(target.provider_id, target.account_id, target.model_id, 0, now_ms)
                 }
                 if result.observation is .Some(obs) {
-                    QuotaRuntime.record_observation(obs, 0, now_ms)
+                    let end_ms = QuotaRuntime.current_wall_ms(now_ms)
+                    let latency_ms = if end_ms >= now_ms { end_ms - now_ms } else { 0 }
+                    QuotaRuntime.record_observation(obs, latency_ms, end_ms)
                 }
                 return .Buffered(result)
             }
@@ -1395,7 +1397,9 @@ pub fn dispatch_request_with_runtime(
         .Streaming(active) => {
             let res = collect_sse_stream(move active)
             if res.observation is .Some(obs) {
-                QuotaRuntime.record_observation(obs, 0, now_ms)
+                let end_ms = QuotaRuntime.current_wall_ms(now_ms)
+                let latency_ms = if end_ms >= now_ms { end_ms - now_ms } else { 0 }
+                QuotaRuntime.record_observation(obs, latency_ms, end_ms)
             }
             res
         }

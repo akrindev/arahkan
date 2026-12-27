@@ -180,19 +180,33 @@ test "Streaming SSE inference records usage, triggers immediate widget flush, an
         let snap = request_quota_snapshot()?
         assert snap.active_profile == "free-first"
 
-        // Missing Last-Event-ID returns snapshot recovery.
+        // Missing Last-Event-ID returns snapshot recovery with an instance-scoped wire id.
         let ev_snap = http.call_exchange(http.TestReq.get("/api/v1/events").bearer("control-test"))
         assert ev_snap.status == 200
-        assert ev_snap.body_text()?.contains("event: snapshot")
+        let ev_text = ev_snap.body_text()?
+        assert ev_text.contains("event: snapshot")
+        let id_line = ev_text.lines()[0]
+        let wire_id = id_line[4..]
+        let dash = wire_id.find("-") ?? wire_id.len()
+        let first_cursor = if dash < wire_id.len() { "${wire_id[0..dash]}-1" } else { "1" }
 
-        // Valid Last-Event-ID replays missed events.
+        // Valid instance-scoped Last-Event-ID replays missed events.
         let ev_replay = http.call_exchange(
             http.TestReq.get("/api/v1/events")
                 .bearer("control-test")
-                .header("Last-Event-ID", "1"),
+                .header("Last-Event-ID", first_cursor),
         )
         assert ev_replay.status == 200
         assert ev_replay.body_text()?.contains("event: profile.changed")
+
+        // Cursor from a previous daemon instance forces snapshot recovery.
+        let ev_stale = http.call_exchange(
+            http.TestReq.get("/api/v1/events")
+                .bearer("control-test")
+                .header("Last-Event-ID", "999999-1"),
+        )
+        assert ev_stale.status == 200
+        assert ev_stale.body_text()?.contains("event: snapshot")
     }
 }
 

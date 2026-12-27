@@ -246,4 +246,65 @@ test "PollSchedulerState enforces 15s debounce, 5m active, 15m idle, 24h auto-pa
     sched.set_poll_enabled("active-acct", false, pause_now + 2000)
     assert sched.next_due_ms("active-acct") == .None
     assert sched.due_accounts(pause_now + 2000 + POLL_ACTIVE_INTERVAL_MS).is_empty()
+
+    // Waking a paused account via trigger rebases next_poll_at_ms so it waits for the 15s debounce.
+    let p2 = PollSchedulerState.new()
+    p2.register_account("wake-acct", true, 0)
+    assert p2.due_accounts(POLL_AUTO_PAUSE_AFTER_MS + 1000).is_empty()
+    p2.request_trigger("wake-acct", .UiOpen, POLL_AUTO_PAUSE_AFTER_MS + 2000)
+    assert p2.due_accounts(POLL_AUTO_PAUSE_AFTER_MS + 2000).is_empty()
+    assert p2.due_accounts(POLL_AUTO_PAUSE_AFTER_MS + 2000 + POLL_DEBOUNCE_MS) == ["wake-acct"]
+
+    // Trigger arriving while a poll is in flight is preserved across mark_polled_gen.
+    let gen_before = p2.trigger_gen("wake-acct")
+    p2.request_trigger("wake-acct", .RateLimited429, POLL_AUTO_PAUSE_AFTER_MS + 20_000)
+    p2.mark_polled_gen("wake-acct", gen_before, POLL_AUTO_PAUSE_AFTER_MS + 21_000)
+    let .Some(after_st) = p2.account_state("wake-acct") else {
+        assert false
+        return
+    }
+    assert after_st.pending_trigger
+    assert after_st.next_poll_at_ms == POLL_AUTO_PAUSE_AFTER_MS + 21_000 + POLL_ACTIVE_INTERVAL_MS
+}
+
+test "fallback periodic windows reset, expired windows clear before optimistic usage, and stale polls preserve local decrements" {
+    let state = EngineState.new()
+    state.seed_from_limit_feed("openai", "acct-fb", "gpt-4.1", LimitFeedWindowDef {
+        scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 100,
+    }, 1000)
+    state.record_optimistic_usage("acct-fb", "gpt-4.1", arahkan.domain.TokenUsage {}, 2000)
+    let .Some(before) = state.get_window(.Model, "acct-fb", "gpt-4.1", .Requests, .Fixed, 60) else {
+        assert false
+        return
+    }
+    assert before.resets_at_ms == 61_000
+    assert before.remaining_units == 99
+
+    // Passing expiry before a headerless response resets the old usage first and then counts the new request.
+    state.reconcile_live_headers("openai", "acct-fb", "gpt-4.1", 200, [], arahkan.domain.TokenUsage {}, 61_001)
+    let .Some(after_reset) = state.get_window(.Model, "acct-fb", "gpt-4.1", .Requests, .Fixed, 60) else {
+        assert false
+        return
+    }
+    assert after_reset.used_units == 1
+    assert after_reset.remaining_units == 99
+    assert after_reset.resets_at_ms == 121_001
+
+    // A poll snapshot observed before a subsequent local optimistic decrement must not overwrite it.
+    let anchor = Window {
+        scope: .Account, provider_id: "openai", account_id: "acct-race", kind: .Balance,
+        metric: .Tokens, limit_units: 1000, remaining_units: 100,
+        observed_at_ms: 900, resets_at_ms: 0,
+    }
+    state.reconcile_usage_api(anchor, 900)
+    state.record_optimistic_usage("acct-race", "gpt-4.1", arahkan.domain.TokenUsage { total_tokens: 10, observed: true }, 1010)
+    let delayed_poll = anchor.clone()
+    delayed_poll.observed_at_ms = 1000
+    delayed_poll.remaining_units = 100
+    state.reconcile_usage_api(delayed_poll, 1020)
+    let .Some(preserved) = state.get_window(.Account, "acct-race", "", .Tokens, .Balance, 0) else {
+        assert false
+        return
+    }
+    assert preserved.remaining_units == 90
 }

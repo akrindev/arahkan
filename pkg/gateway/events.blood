@@ -28,12 +28,14 @@ pub fn EventKind.wire_name(kind: EventKind) -> str {
 @derive(Eq, Show)
 pub struct SseEventRecord {
     pub id: u64
+    pub wire_id: str = ""
     pub event: str
     pub data: str
 }
 
 pub fn format_sse_record(rec: SseEventRecord) -> str {
-    let out = "id: ${rec.id}\nevent: ${rec.event}\n"
+    let id_text = if rec.wire_id.is_empty() { "${rec.id}" } else { rec.wire_id.clone() }
+    let out = "id: $id_text\nevent: ${rec.event}\n"
     let lines = rec.data.split("\n")
     for line in lines {
         out.push("data: $line\n")
@@ -52,20 +54,67 @@ pub enum ReplayResult {
     NeedSnapshot
 }
 
-// Pure bounded ring buffer supporting `Last-Event-ID` replay with automatic snapshot fallback.
+// Pure bounded ring buffer supporting `Last-Event-ID` replay with automatic snapshot fallback
+// and per-instance generation tagging to distinguish events across daemon restarts.
 pub struct EventRing {
     priv capacity: u64
+    priv instance_id: u64
     priv next_seq: u64
     priv records: Vec<SseEventRecord>
 }
 
-pub fn EventRing.new(capacity: u64 = EVENT_RING_CAPACITY) -> EventRing {
+pub fn EventRing.new(capacity: u64 = EVENT_RING_CAPACITY, instance_id: u64 = 0) -> EventRing {
     let cap = if capacity == 0 { 1 } else { capacity }
     EventRing {
         capacity: cap,
+        instance_id,
         next_seq: 1,
         records: [],
     }
+}
+
+pub fn EventRing.instance_id(ring: EventRing) -> u64 {
+    ring.instance_id
+}
+
+pub fn EventRing.format_wire_id(ring: EventRing, seq: u64) -> str {
+    if ring.instance_id == 0 {
+        "$seq"
+    } else {
+        "${ring.instance_id}-$seq"
+    }
+}
+
+priv fn parse_u64_strict(raw: str) -> Option<u64> {
+    if raw.is_empty() {
+        return .None
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+    }
+    (try std.num.parse_u64(raw)).ok()
+}
+
+pub fn EventRing.parse_cursor(ring: EventRing, raw: str) -> Option<u64> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if (try trimmed.find("-")).ok() is .Some(sep) {
+        let gen_part = trimmed[0..sep]
+        let parsed_gen = parse_u64_strict(gen_part) ?? return .None
+        if parsed_gen != ring.instance_id {
+            return .None
+        }
+        return parse_u64_strict(trimmed[(sep + 1)..])
+    }
+    if ring.instance_id != 0 {
+        return .None
+    }
+    parse_u64_strict(trimmed)
 }
 
 pub fn EventRing.latest_seq(ring: EventRing) -> u64 {
@@ -81,6 +130,7 @@ pub fn EventRing.push(mut ring: EventRing, event_name: str, data: str) -> u64 {
     ring.next_seq += 1
     let rec = SseEventRecord {
         id: seq,
+        wire_id: ring.format_wire_id(seq),
         event: event_name.clone(),
         data: data.clone(),
     }
@@ -158,6 +208,11 @@ pub fn EventCoalescer.flush_due(mut c: EventCoalescer, now_ms: u64) -> Option<st
     }
     c.last_flush_ms = .Some(now_ms)
     std.mem.replace(mut c.pending_data, .None)
+}
+
+pub fn EventCoalescer.clear_pending(mut c: EventCoalescer, now_ms: u64) {
+    c.pending_data = .None
+    c.last_flush_ms = .Some(now_ms)
 }
 
 pub fn EventCoalescer.is_heartbeat_due(_c: EventCoalescer, last_sent_ms: u64, now_ms: u64) -> bool {

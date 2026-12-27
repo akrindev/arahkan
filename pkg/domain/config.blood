@@ -684,8 +684,8 @@ priv fn parse_limit_overrides(doc: toml.Value) -> Vec<LimitOverrideConfig> fails
             ],
             prefix,
         )?
-        let provider_id = require_str(items[i], "provider_id", "$prefix.provider_id")?.trim()
-        let model_id = require_str(items[i], "model_id", "$prefix.model_id")?.trim()
+        let provider_id = require_str(items[i], "provider_id", "$prefix.provider_id")?
+        let model_id = require_str(items[i], "model_id", "$prefix.model_id")?
         if !seen.insert((provider_id.clone(), model_id.clone())) {
             fail config_error(prefix, "duplicate Provider and model limit override")
         }

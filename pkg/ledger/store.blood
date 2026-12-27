@@ -480,20 +480,36 @@ priv fn flush_writer_pending(
     mut pending: Vec<UsageLedgerEvent>,
     mut batches_since_ckpt: u64,
     mut last_flush_ns: u64,
+    mut last_flush_err: Option<QuotaStoreError>,
 ) -> Result<(), QuotaStoreError> needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock } {
     if pending.is_empty() {
         last_flush_ns = std.sys.Clock.now()
+        if last_flush_err is .Some(err) {
+            last_flush_err = .None
+            return .Err(err)
+        }
         return .Ok(())
     }
     let batch = std.mem.replace(mut pending, [])
     let res = try flush_batch_sql(batch.view_of())
-    if res.is_err() {
-        return res
+    if res is .Err(err) {
+        // Restore uncommitted events ahead of newer records so retries never lose accepted data.
+        let newer = std.mem.replace(mut pending, [])
+        for ev in move batch {
+            pending.push(move ev)
+        }
+        for ev in move newer {
+            pending.push(move ev)
+        }
+        last_flush_err = .Some(err)
+        return .Err(err)
     }
+    last_flush_err = .None
     batches_since_ckpt += 1
     last_flush_ns = std.sys.Clock.now()
     if batches_since_ckpt >= PASSIVE_CHECKPOINT_EVERY_BATCHES {
         batches_since_ckpt = 0
+        // Checkpoint failure is reported separately without re-inserting committed rows.
         let ckpt_res = try checkpoint_sql(false)
         if ckpt_res is .Err(err) {
             return .Err(err)
@@ -516,13 +532,14 @@ pub fn run_sqlite_writer(move cmd_rx: std.sync.Receiver<Cmd>) needs { sql.Db, sq
     let pending: Vec<UsageLedgerEvent> = []
     let batches_since_ckpt: u64 = 0
     let last_flush_ns: u64 = std.sys.Clock.now()
+    let last_flush_err: Option<QuotaStoreError> = .None
     let timeout_ns: u64 = BATCH_FLUSH_INTERVAL_MS * NS_PER_MS
     let interval_ns: u64 = timeout_ns
 
     loop {
         match cmd_rx.recv_timeout(timeout_ns) {
             .Err(.Timeout) => {
-                let _ = flush_writer_pending(mut pending, mut batches_since_ckpt, mut last_flush_ns)
+                let _ = flush_writer_pending(mut pending, mut batches_since_ckpt, mut last_flush_ns, mut last_flush_err)
             }
             .Err(.Closed) => {
                 break
@@ -534,15 +551,15 @@ pub fn run_sqlite_writer(move cmd_rx: std.sync.Receiver<Cmd>) needs { sql.Db, sq
                         let now_ns = std.sys.Clock.now()
                         let elapsed = if now_ns >= last_flush_ns { now_ns - last_flush_ns } else { 0 }
                         if pending.len() >= BATCH_MAX_EVENTS || elapsed >= interval_ns {
-                            let _ = flush_writer_pending(mut pending, mut batches_since_ckpt, mut last_flush_ns)
+                            let _ = flush_writer_pending(mut pending, mut batches_since_ckpt, mut last_flush_ns, mut last_flush_err)
                         }
                     }
                     .Flush { reply } => {
-                        let res = flush_writer_pending(mut pending, mut batches_since_ckpt, mut last_flush_ns)
+                        let res = flush_writer_pending(mut pending, mut batches_since_ckpt, mut last_flush_ns, mut last_flush_err)
                         send_unit_reply(move reply, res)
                     }
                     .QueryRecent { since_ms, limit, reply } => {
-                        let fres = flush_writer_pending(mut pending, mut batches_since_ckpt, mut last_flush_ns)
+                        let fres = flush_writer_pending(mut pending, mut batches_since_ckpt, mut last_flush_ns, mut last_flush_err)
                         match fres {
                             .Err(e) => send_events_reply(move reply, .Err(e))
                             .Ok(()) => {
@@ -552,7 +569,7 @@ pub fn run_sqlite_writer(move cmd_rx: std.sync.Receiver<Cmd>) needs { sql.Db, sq
                         }
                     }
                     .QueryRollups { granularity, since_ms, reply } => {
-                        let fres = flush_writer_pending(mut pending, mut batches_since_ckpt, mut last_flush_ns)
+                        let fres = flush_writer_pending(mut pending, mut batches_since_ckpt, mut last_flush_ns, mut last_flush_err)
                         match fres {
                             .Err(e) => send_rollups_reply(move reply, .Err(e))
                             .Ok(()) => {
@@ -562,7 +579,7 @@ pub fn run_sqlite_writer(move cmd_rx: std.sync.Receiver<Cmd>) needs { sql.Db, sq
                         }
                     }
                     .PruneExpired { now_ms, retention_days, reply } => {
-                        let fres = flush_writer_pending(mut pending, mut batches_since_ckpt, mut last_flush_ns)
+                        let fres = flush_writer_pending(mut pending, mut batches_since_ckpt, mut last_flush_ns, mut last_flush_err)
                         match fres {
                             .Err(e) => send_u64_reply(move reply, .Err(e))
                             .Ok(()) => {
@@ -572,7 +589,7 @@ pub fn run_sqlite_writer(move cmd_rx: std.sync.Receiver<Cmd>) needs { sql.Db, sq
                         }
                     }
                     .Checkpoint { truncate, reply } => {
-                        let fres = flush_writer_pending(mut pending, mut batches_since_ckpt, mut last_flush_ns)
+                        let fres = flush_writer_pending(mut pending, mut batches_since_ckpt, mut last_flush_ns, mut last_flush_err)
                         match fres {
                             .Err(e) => send_unit_reply(move reply, .Err(e))
                             .Ok(()) => {
@@ -582,7 +599,7 @@ pub fn run_sqlite_writer(move cmd_rx: std.sync.Receiver<Cmd>) needs { sql.Db, sq
                         }
                     }
                     .Shutdown { reply } => {
-                        let fres = flush_writer_pending(mut pending, mut batches_since_ckpt, mut last_flush_ns)
+                        let fres = flush_writer_pending(mut pending, mut batches_since_ckpt, mut last_flush_ns, mut last_flush_err)
                         let cres = try checkpoint_sql(true)
                         let final_res: Result<(), QuotaStoreError> = match fres {
                             .Err(e) => .Err(e)
@@ -599,7 +616,7 @@ pub fn run_sqlite_writer(move cmd_rx: std.sync.Receiver<Cmd>) needs { sql.Db, sq
         }
     }
 
-    let final_flush = flush_writer_pending(mut pending, mut batches_since_ckpt, mut last_flush_ns)
+    let final_flush = flush_writer_pending(mut pending, mut batches_since_ckpt, mut last_flush_ns, mut last_flush_err)
     let final_ckpt = try checkpoint_sql(true)
     match final_flush {
         .Err(e) => fail e

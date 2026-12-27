@@ -64,7 +64,6 @@ priv fn run_maintenance_loop(
         match stop_rx.recv_timeout(MAINTENANCE_TICK_NS) {
             .Err(.Timeout) => {
                 arahkan.gateway.QuotaRuntime.flush_due()
-                arahkan.gateway.QuotaRuntime.poll_due()
                 let now_ms = arahkan.gateway.wall_ms()
                 if now_ms >= last_prune_ms && (now_ms - last_prune_ms) >= PRUNE_INTERVAL_MS {
                     last_prune_ms = now_ms
@@ -76,6 +75,22 @@ priv fn run_maintenance_loop(
                             | arahkan.ledger.QuotaStoreError.QueueFull => 0
                     }
                 }
+            }
+            .Ok(()) | .Err(.Closed) => break
+        }
+    }
+}
+
+priv fn run_poll_loop(
+    move stop_rx: std.sync.Receiver<()>,
+) needs {
+    arahkan.gateway.QuotaRuntime,
+} {
+    defer std.sync.Receiver.release(move stop_rx)
+    loop {
+        match stop_rx.recv_timeout(MAINTENANCE_TICK_NS) {
+            .Err(.Timeout) => {
+                arahkan.gateway.QuotaRuntime.poll_due()
             }
             .Ok(()) | .Err(.Closed) => break
         }
@@ -117,6 +132,7 @@ priv fn serve_daemon_inner(
             stop_ch.with_receiver { rx =>
                 scope {
                     let maint = fork { run_maintenance_loop(rx.share(), retention_days) }
+                    let poller = fork { run_poll_loop(rx.share()) }
                     try {
                         let listener = arahkan.gateway.bind_address(host, port)?
                         std.sys.Stdio.eprintln("arahkan-daemon: listening on http://${host}:${port}")
@@ -132,10 +148,10 @@ priv fn serve_daemon_inner(
                             conflict_msg = .Some("$err")
                         }
                     }
-                    let _ = stop_sink.try_send(())
                     std.sync.Sink.close(stop_sink)
                     std.sync.Sink.release(move stop_sink)
                     std.tasks.Task.join_ok(move maint)
+                    std.tasks.Task.join_ok(move poller)
                 }
             }
             std.sync.Channel.release(move stop_ch)

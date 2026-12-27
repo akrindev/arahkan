@@ -30,6 +30,7 @@ pub struct PollAccountState {
     pub next_poll_at_ms: u64
     pub pending_trigger: bool
     pub trigger_due_ms: u64
+    pub trigger_gen: u64 = 0
 }
 
 pub struct PollSchedulerState {
@@ -145,15 +146,20 @@ pub fn PollSchedulerState.request_trigger(
         return
     }
     let updated = existing
+    let was_paused = updated.mode is .Paused
     if trigger is .UiOpen || trigger is .Burst || trigger is .RateLimited429 {
         updated.last_activity_ms = now_ms
         updated.mode = .Active
+        if was_paused || updated.next_poll_at_ms == 0 {
+            updated.next_poll_at_ms = sat_add_u64(now_ms, POLL_ACTIVE_INTERVAL_MS)
+        }
     }
     let due = sat_add_u64(now_ms, POLL_DEBOUNCE_MS)
     if !updated.pending_trigger || due < updated.trigger_due_ms {
         updated.pending_trigger = true
         updated.trigger_due_ms = due
     }
+    updated.trigger_gen = updated.trigger_gen.saturating_add(1)
     s.accounts.insert(account_id.clone(), move updated)
 }
 
@@ -192,12 +198,14 @@ pub fn PollSchedulerState.due_accounts(mut s: PollSchedulerState, now_ms: u64) -
         if next_mode is .Disabled {
             updated.pending_trigger = false
             updated.trigger_due_ms = 0
+            updated.next_poll_at_ms = 0
             s.accounts.insert(key.clone(), move updated)
             continue
         }
         if next_mode is .Paused {
             updated.pending_trigger = false
             updated.trigger_due_ms = 0
+            updated.next_poll_at_ms = 0
             s.accounts.insert(key.clone(), move updated)
             continue
         }
@@ -211,9 +219,17 @@ pub fn PollSchedulerState.due_accounts(mut s: PollSchedulerState, now_ms: u64) -
     due
 }
 
-pub fn PollSchedulerState.mark_polled(
+pub fn PollSchedulerState.trigger_gen(s: PollSchedulerState, account_id: str) -> u64 {
+    match s.accounts.get_view(account_id) {
+        .Some(st) => st.trigger_gen
+        .None => 0
+    }
+}
+
+pub fn PollSchedulerState.mark_polled_gen(
     mut s: PollSchedulerState,
     account_id: str,
+    claimed_gen: u64,
     now_ms: u64,
 ) {
     let .Some(existing) = s.accounts.lookup(account_id) else {
@@ -221,8 +237,10 @@ pub fn PollSchedulerState.mark_polled(
     }
     let updated = existing
     updated.last_poll_ms = now_ms
-    updated.pending_trigger = false
-    updated.trigger_due_ms = 0
+    if updated.trigger_gen == claimed_gen {
+        updated.pending_trigger = false
+        updated.trigger_due_ms = 0
+    }
     let mode = compute_mode(updated, now_ms)
     updated.mode = mode
     updated.next_poll_at_ms = match mode {
@@ -231,6 +249,15 @@ pub fn PollSchedulerState.mark_polled(
         .Paused | .Disabled => 0
     }
     s.accounts.insert(account_id.clone(), move updated)
+}
+
+pub fn PollSchedulerState.mark_polled(
+    mut s: PollSchedulerState,
+    account_id: str,
+    now_ms: u64,
+) {
+    let gen = s.trigger_gen(account_id)
+    s.mark_polled_gen(account_id, gen, now_ms)
 }
 
 pub fn PollSchedulerState.account_state(

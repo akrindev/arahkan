@@ -78,6 +78,24 @@ test "EventCoalescer coalesces bursts to 4 Hz and checks 15 s heartbeat" {
     assert !c.is_heartbeat_due(1000, 15_999)
     assert c.is_heartbeat_due(1000, 16_000)
     assert c.is_heartbeat_due(1000, 20_000)
+
+    // clear_pending drops stale queued routine snapshots after a newer critical snapshot.
+    c.queue_delta("{\"stale\":true}", 20_100)
+    c.clear_pending(20_100)
+    assert c.flush_due(25_000) == .None
+}
+
+test "EventRing generation IDs force snapshot recovery across daemon restarts" {
+    let ring = EventRing.new(4, 777)
+    let seq = ring.push(EventKind.wire_name(.ProfileChanged), "{}")
+    assert seq == 1
+    assert ring.format_wire_id(seq) == "777-1"
+    // Matching generation parses to exact sequence number.
+    assert ring.parse_cursor("777-1") == .Some(1)
+    // Mismatched generation or legacy un-prefixed cursor forces snapshot recovery.
+    assert ring.parse_cursor("555-1") == .None
+    assert ring.parse_cursor("1") == .None
+    assert ring.replay_since(ring.parse_cursor("555-1")) == .NeedSnapshot
 }
 
 test "format_sse_record and format_heartbeat follow SSE framing" {
