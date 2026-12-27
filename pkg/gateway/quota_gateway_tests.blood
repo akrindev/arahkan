@@ -39,7 +39,7 @@ test "Control Plane reads require the configured bearer and expose only quota me
     let rt = RouterRuntime.from_config(cfg)
     let rt_q = RouterRuntime.share(rt)
     provide {
-        std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(),
+        std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(), OAuthRuntime.Off, OAuthLogin.Off,
         arahkan.ledger.QuotaStore.Memory(), WidgetSnapshotSink.Memory(), http.SseHub.None,
         GatewayExchangeWithRuntime(cfg, move rt),
         QuotaRuntime.Live(cfg, move rt_q, arahkan.quota.compiled_in_limit_feed()),
@@ -84,7 +84,7 @@ test "Gateway warns at 80 percent, fails over capped accounts and stops at the m
     let rt = RouterRuntime.from_config(cfg)
     let rt_q = RouterRuntime.share(rt)
     provide {
-        std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(),
+        std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(), OAuthRuntime.Off, OAuthLogin.Off,
         arahkan.ledger.QuotaStore.Memory(), WidgetSnapshotSink.Memory(), http.SseHub.None,
         GatewayExchangeWithRuntime(cfg, move rt),
         QuotaRuntime.Live(cfg, move rt_q, arahkan.quota.compiled_in_limit_feed()),
@@ -122,7 +122,7 @@ test "Streaming SSE inference records usage, triggers immediate widget flush, an
     let rt = RouterRuntime.from_config(cfg)
     let rt_q = RouterRuntime.share(rt)
     provide {
-        std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(),
+        std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(), OAuthRuntime.Off, OAuthLogin.Off,
         arahkan.ledger.QuotaStore.Memory(), WidgetSnapshotSink.Memory(), http.SseHub.None,
         GatewayExchangeWithRuntime(cfg, move rt),
         QuotaRuntime.Live(cfg, move rt_q, arahkan.quota.compiled_in_limit_feed()),
@@ -250,7 +250,7 @@ model = "gpt-4.1"
     let rt = RouterRuntime.from_config(cfg)
     let rt_q = RouterRuntime.share(rt)
     provide {
-        std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(),
+        std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(), OAuthRuntime.Off, OAuthLogin.Off,
         arahkan.ledger.QuotaStore.Memory(), WidgetSnapshotSink.Memory(), http.SseHub.None,
         GatewayExchangeWithRuntime(cfg, move rt),
         QuotaRuntime.Live(cfg, move rt_q, arahkan.quota.compiled_in_limit_feed()),
@@ -300,7 +300,7 @@ test "QuotaRuntime.Live subscribes to active http.SseHub without holding mutex a
     } {
         let rt = RouterRuntime.from_config(cfg)
         provide {
-            SecretStore.Memory(), UpstreamTransport.Memory(),
+            SecretStore.Memory(), UpstreamTransport.Memory(), OAuthRuntime.Off, OAuthLogin.Off,
             arahkan.ledger.QuotaStore.Memory(), WidgetSnapshotSink.Memory(),
             QuotaRuntime.Live(cfg, move rt, arahkan.quota.compiled_in_limit_feed()),
         } {

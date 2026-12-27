@@ -97,12 +97,81 @@ priv fn run_poll_loop(
     }
 }
 
+priv fn run_oauth_loop(
+    move stop_rx: std.sync.Receiver<()>,
+    account_id: str,
+) needs {
+    arahkan.gateway.OAuthLogin,
+    arahkan.gateway.OAuthRuntime,
+    arahkan.gateway.QuotaRuntime,
+    std.sys.Clock,
+} {
+    defer std.sync.Receiver.release(move stop_rx)
+    loop {
+        match stop_rx.recv_timeout(MAINTENANCE_TICK_NS) {
+            .Err(.Timeout) => {
+                arahkan.gateway.OAuthRuntime.refresh_due(account_id, arahkan.gateway.wall_ms())
+                if arahkan.gateway.OAuthRuntime.take_reauth_event(account_id) {
+                    arahkan.gateway.QuotaRuntime.sync_account_auth(account_id)
+                }
+                arahkan.gateway.OAuthLogin.poll_due(account_id)
+            }
+            .Ok(()) | .Err(.Closed) => break
+        }
+    }
+}
+
+priv fn needs_oauth_callback(config: arahkan.domain.GatewayConfig) -> bool {
+    for account in config.accounts {
+        if (try arahkan.gateway.oauth_client(config, account.id)) is .Ok(client) && client.authorize_url.is_some() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn release_callback_socket(
+    move socket: std.sync.Shared<std.sync.Mutex<Option<std.os.Fd>>>,
+) needs { std.sys.Net } {
+    std.sync.Shared.release_mutex_with(move socket, { move unclaimed =>
+        match move unclaimed {
+            .Some(listener) => std.sys.Net.close_quiet(move listener)
+            .None => ()
+        }
+    })
+}
+
+priv fn run_callback_listener(
+    move socket: std.sync.Shared<std.sync.Mutex<Option<std.os.Fd>>>,
+    receive: std.sync.Receiver<()>,
+) -> bool needs {
+    arahkan.gateway.OAuthLogin,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    defer release_callback_socket(move socket)
+    let claimed = std.sync.Shared.with_mutex(socket, { mut slot => std.mem.replace(mut slot, .None) })
+    let .Some(listener) = move claimed else { return true }
+    try {
+        arahkan.gateway.serve_oauth_callback(move listener, receive.share())?
+        true
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("arahkan-daemon: OAuth callback listener failed")
+            false
+        }
+    }
+}
+
 priv fn serve_daemon_inner(
     config: arahkan.domain.GatewayConfig,
     feed: arahkan.quota.LimitFeedV1,
 ) -> u8 needs {
     arahkan.gateway.UpstreamTransport,
     arahkan.gateway.SecretStore,
+    arahkan.gateway.OAuthCrypto,
     arahkan.ledger.QuotaStore,
     arahkan.gateway.WidgetSnapshotSink,
     http.SseHub,
@@ -115,12 +184,28 @@ priv fn serve_daemon_inner(
 } {
     let host = config.host.clone()
     let port = config.port
+    let callback_binding: (Option<std.os.Fd>, u16) = if needs_oauth_callback(config) {
+        match try arahkan.gateway.open_oauth_callback() {
+            .Ok((listener, actual_port)) => (.Some(move listener), actual_port)
+            .Err(_) => {
+                std.sys.Stdio.eprintln("arahkan-daemon: failed to bind OAuth loopback callback")
+                return 1u8
+            }
+        }
+    } else {
+        (.None, 0u16)
+    }
+    let (callback_listener, callback_port) = move callback_binding
+    let callback_socket = std.sync.Shared.new_mutex(move callback_listener)
+    defer release_callback_socket(move callback_socket)
     let rt = arahkan.gateway.RouterRuntime.from_config(config)
     let rt_q = arahkan.gateway.RouterRuntime.share(rt)
     let result_code: u8 = 0u8
     try {
         provide {
+            arahkan.gateway.OAuthRuntime.Live(config),
             arahkan.gateway.QuotaRuntime.Live(config, move rt_q, feed),
+            arahkan.gateway.OAuthLogin.Live(config, callback_port),
             arahkan.gateway.GatewayExchangeWithRuntime(config, move rt),
         } {
             let stop_ch: std.sync.Channel<()> = std.sync.Channel.new(1)
@@ -133,6 +218,15 @@ priv fn serve_daemon_inner(
                 scope {
                     let maint = fork { run_maintenance_loop(rx.share(), retention_days) }
                     let poller = fork { run_poll_loop(rx.share()) }
+                    let callback = fork { run_callback_listener(callback_socket.share(), rx) }
+                    let oauth_tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                    for index in 0..config.accounts.len() {
+                        let account = config.accounts[index]
+                        if account.enabled && account.oauth.is_some() {
+                            let task = fork { run_oauth_loop(rx.share(), config.accounts[index].id) }
+                            Vec.push_linear(mut oauth_tasks, move task)
+                        }
+                    }
                     try {
                         let listener = arahkan.gateway.bind_address(host, port)?
                         std.sys.Stdio.eprintln("arahkan-daemon: listening on http://${host}:${port}")
@@ -152,6 +246,10 @@ priv fn serve_daemon_inner(
                     std.sync.Sink.release(move stop_sink)
                     std.tasks.Task.join_ok(move maint)
                     std.tasks.Task.join_ok(move poller)
+                    Vec.drain_with(move oauth_tasks, { move task => std.tasks.Task.join_ok(move task) })
+                    if !std.tasks.Task.join_ok(move callback) {
+                        conflict_msg = .Some("OAuth callback listener failed")
+                    }
                 }
             }
             std.sync.Channel.release(move stop_ch)
@@ -185,6 +283,7 @@ priv fn run_with_widget_sink(
 ) -> u8 needs {
     arahkan.gateway.UpstreamTransport,
     arahkan.gateway.SecretStore,
+    arahkan.gateway.OAuthCrypto,
     arahkan.ledger.QuotaStore,
     http.SseHub,
     std.sys.Fs,
@@ -224,6 +323,7 @@ priv fn run_daemon_in_current_sqlite(
     sql.sqlite.Sqlite,
     arahkan.gateway.UpstreamTransport,
     arahkan.gateway.SecretStore,
+    arahkan.gateway.OAuthCrypto,
     http.SseHub,
     std.sys.Fs,
     std.sys.Net,
@@ -267,6 +367,7 @@ priv fn run_daemon_server(
 ) -> u8 needs {
     arahkan.gateway.UpstreamTransport,
     arahkan.gateway.SecretStore,
+    arahkan.gateway.OAuthCrypto,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Poll,
@@ -374,6 +475,7 @@ pub fn main() -> u8 {
             arahkan.platform_security_desktop.LinuxLibSecretFfi,
             arahkan.platform_security_desktop.SecretStore.Platform(move secret_cfg),
             arahkan.tls_ffi.TlsTransport.Rustls(tls_cfg.clone()),
+            arahkan.tls_ffi.OAuthCrypto.AwsLc,
             arahkan.gateway.UpstreamTransport.Live(tls_cfg),
         } {
             let feed = try {

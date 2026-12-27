@@ -15,6 +15,7 @@ pub enum TlsError {
     CertVerifyFailed
     ReadFailed
     WriteFailed
+    TimedOut
     Closed
     NotConfigured
 }
@@ -23,6 +24,8 @@ pub enum TlsError {
 pub struct TlsConfig {
     pub custom_ca_bundle: Option<str> = .None
     pub allow_h2: bool = true
+    /// Absolute monotonic deadline for this connection's TLS I/O.
+    pub deadline_ns: Option<u64> = .None
 }
 
 // Linear TLS connection handle wrapping an opaque native handle (0 for in-memory test doubles)
@@ -32,6 +35,7 @@ pub linear struct TlsSession {
     priv fd: std.os.Fd
     priv negotiated: TlsAlpn
     priv closed: bool
+    priv deadline_ns: Option<u64> = .None
 }
 
 pub fn TlsSession.from_opaque(handle: u64, move fd: std.os.Fd, negotiated: TlsAlpn) -> TlsSession {
@@ -58,19 +62,82 @@ pub fn TlsSession.set_closed(mut session: TlsSession, closed: bool) {
     session.closed = closed
 }
 
+pub fn TlsSession.use_deadline(mut session: TlsSession, deadline_ns: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(session.fd, true)?
+    session.deadline_ns = .Some(deadline_ns)
+}
+
+pub fn TlsSession.deadline_expired(session: TlsSession) -> bool needs { std.sys.Clock } {
+    session.deadline_ns is .Some(deadline_ns) && std.sys.Clock.now() >= deadline_ns
+}
+
+priv fn check_tls_deadline(session: TlsSession) needs { std.sys.Clock } fails { std.sys.IoError } {
+    if session.deadline_expired() {
+        fail std.sys.IoError { kind: .TimedOut, path: "" }
+    }
+}
+
+priv fn retry_tls_socket(err: std.sys.IoError) -> bool {
+    err.kind is .WouldBlock || (err.kind is .Other { code } && code == std.os.EINTR)
+}
+
+priv fn wait_tls_socket(
+    fd: std.os.BorrowedFd,
+    interest: std.sys.Interest,
+    deadline_ns: u64,
+) needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register_fd(mut poll, fd, std.sys.Token { raw: 1 }, interest)?
+    let events: Vec<std.sys.PollEvent> = []
+    match http.poll.wait_until(mut poll, mut events, .Some(deadline_ns))? {
+        .Ready => ()
+        .TimedOut => fail std.sys.IoError { kind: .TimedOut, path: "" }
+        .Cancelled => fail std.sys.IoError { kind: .Other { code: std.os.EINTR }, path: "" }
+    }
+}
+
 pub fn TlsSession.recv_upto(
     session: TlsSession,
     mut into: std.bytes.Bytes,
     max_bytes: u64,
-) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
-    std.sys.Net.recv_upto(session.fd, mut into, max_bytes)?
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(deadline_ns) = session.deadline_ns else {
+        return std.sys.Net.recv_upto(session.fd, mut into, max_bytes)?
+    }
+    loop {
+        check_tls_deadline(session)?
+        match try std.sys.Net.recv_upto(session.fd, mut into, max_bytes) {
+            .Ok(n) => return n
+            .Err(err) if retry_tls_socket(err) => ()
+            .Err(err) => fail err
+        }
+        wait_tls_socket(session.fd.borrow(), std.sys.Interest.of(.Readable), deadline_ns)?
+    }
 }
 
 pub fn TlsSession.send(
     session: TlsSession,
     data: [u8],
-) needs { std.sys.Net } fails { std.sys.IoError } {
-    std.sys.Net.send(session.fd, data)?
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(deadline_ns) = session.deadline_ns else {
+        std.sys.Net.send(session.fd, data)?
+        return
+    }
+    let bytes = std.bytes.Bytes.with_capacity(data.len())
+    bytes.push_bytes(data)
+    let offset: u64 = 0
+    while offset < bytes.len() {
+        check_tls_deadline(session)?
+        match try std.sys.Net.send_from(session.fd, bytes, offset) {
+            .Ok(n) if n > 0 => { offset += n }
+            .Ok(_) => fail std.sys.IoError { kind: .BrokenPipe, path: "" }
+            .Err(err) if retry_tls_socket(err) => {
+                wait_tls_socket(session.fd.borrow(), std.sys.Interest.of(.Writable), deadline_ns)?
+            }
+            .Err(err) => fail err
+        }
+    }
 }
 
 pub fn TlsSession.into_raw_parts(move session: TlsSession) -> (u64, std.os.Fd, TlsAlpn) {
@@ -185,7 +252,7 @@ pub layer TlsTransport.Memory(policy: MemoryTlsPolicy): TlsTransport needs { std
             fail .Closed
         }
         try {
-            TlsSession.recv_upto(session, mut out, max_bytes)?
+            std.sys.Net.recv_upto(session.fd, mut out, max_bytes)?
         } catch {
             std.sys.IoError { .. } => fail .ReadFailed
         }
@@ -199,7 +266,7 @@ pub layer TlsTransport.Memory(policy: MemoryTlsPolicy): TlsTransport needs { std
             return
         }
         try {
-            TlsSession.send(session, data)?
+            std.sys.Net.send(session.fd, data)?
         } catch {
             std.sys.IoError { .. } => fail .WriteFailed
         }

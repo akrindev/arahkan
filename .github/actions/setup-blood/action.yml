@@ -1,27 +1,23 @@
 name: Setup Blood Toolchain
-description: Installs pinned Blood v0.0.23 with fail-closed SHA256SUMS.txt verification and partitioned read-only PR caches.
+description: Installs the Blood version pinned in workspace.blood with fail-closed SHA256SUMS.txt verification and partitioned read-only PR caches.
 
 inputs:
-  version:
-    description: Blood compiler version (X.Y.Z, without leading v)
-    required: false
-    default: "0.0.23"
   installer_ref:
     description: Pinned anomalyco/blood commit SHA for install.sh and install.ps1
     required: false
-    default: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+    default: "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a"
   install_sh_sha256:
     description: Expected SHA-256 digest of tools/install/install.sh at installer_ref
     required: false
-    default: "efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3"
+    default: "274a4dcb8b763c0f565110f77aa764f26b1d46dd071cbed569ecf195ede8adb3"
   install_ps1_sha256:
     description: Expected SHA-256 digest of tools/install/install.ps1 at installer_ref
     required: false
-    default: "68054b2c7d02595580bd62ad697130fba586b082cade2b52a941c9aac8bab69a"
+    default: "d9d321a1b85fa34f6dd2ba8ebcf2ab4229d657381c043e84cebd7d6b281574df"
   windows_archive_sha256:
     description: Expected SHA-256 digest of blood-<version>-windows-x86_64.zip
     required: false
-    default: "5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc"
+    default: "4ccd1918b849cb54553112a2b00e8241a4e9b2b5f195dd6adef20937a86e1ab2"
   save_caches:
     description: Whether to save immutable toolchain and package caches on miss (true only on trusted push to main)
     required: false
@@ -44,12 +40,24 @@ outputs:
 runs:
   using: composite
   steps:
+    - name: Resolve Blood version from workspace.blood
+      id: release
+      shell: bash
+      run: |
+        set -euo pipefail
+        version=$(sed -nE 's|^[[:space:]]*toolchain:[[:space:]]*"([0-9]+[.][0-9]+[.][0-9]+)"[[:space:]]*,?[[:space:]]*(//.*)?$|\1|p' workspace.blood)
+        if [[ ! "$version" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]; then
+          echo "::error::workspace.blood must pin one stable Blood version"
+          exit 1
+        fi
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+
     - name: Configure Blood cache and store paths (POSIX)
       id: paths_posix
       if: runner.os != 'Windows'
       shell: bash
       env:
-        BLOOD_VER: ${{ inputs.version }}
+        BLOOD_VER: ${{ steps.release.outputs.version }}
       run: |
         set -euo pipefail
         cache_dir="${RUNNER_TEMP}/blood-cache"
@@ -75,7 +83,7 @@ runs:
       if: runner.os == 'Windows'
       shell: pwsh
       env:
-        BLOOD_VER: ${{ inputs.version }}
+        BLOOD_VER: ${{ steps.release.outputs.version }}
       run: |
         $ErrorActionPreference = 'Stop'
         $cacheDir = "C:\blood-ci-cache"
@@ -113,7 +121,7 @@ runs:
         WIN_TC: ${{ steps.paths_win.outputs.toolchain_path }}
         WIN_PKGS: ${{ steps.paths_win.outputs.pkgs_path }}
         WIN_OBJS: ${{ steps.paths_win.outputs.objs_path }}
-        BLOOD_VER: ${{ inputs.version }}
+        BLOOD_VER: ${{ steps.release.outputs.version }}
         LOCK_HASH: ${{ hashFiles('package.lock') }}
       run: |
         set -euo pipefail
@@ -147,16 +155,16 @@ runs:
 
     - name: Restore immutable Blood toolchain cache (read-only)
       id: cache_toolchain
-      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.paths.outputs.toolchain_path }}
-        key: blood-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}
+        key: blood-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.release.outputs.version }}
 
     - name: Install Blood toolchain on cache miss (POSIX, fail-closed SHA-256)
       if: runner.os != 'Windows'
       shell: bash
       env:
-        BLOOD_VER: ${{ inputs.version }}
+        BLOOD_VER: ${{ steps.release.outputs.version }}
         INSTALLER_REF: ${{ inputs.installer_ref }}
         INSTALL_SH_SHA256: ${{ inputs.install_sh_sha256 }}
       run: |
@@ -188,13 +196,12 @@ runs:
           fi
         fi
         echo "${root}/bin" >> "$GITHUB_PATH"
-        "${root}/bin/blood" --version
 
     - name: Install Blood toolchain on cache miss (Windows, fail-closed SHA-256)
       if: runner.os == 'Windows'
       shell: pwsh
       env:
-        BLOOD_VER: ${{ inputs.version }}
+        BLOOD_VER: ${{ steps.release.outputs.version }}
         INSTALLER_REF: ${{ inputs.installer_ref }}
         INSTALL_PS1_SHA256: ${{ inputs.install_ps1_sha256 }}
         WIN_ARCHIVE_SHA256: ${{ inputs.windows_archive_sha256 }}
@@ -233,26 +240,37 @@ runs:
           throw "Blood executable missing at $bloodExe"
         }
         (Join-Path $installRoot "bin") | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-        & $bloodExe --version
-        if ($LASTEXITCODE -ne 0) { throw "blood --version failed ($LASTEXITCODE)" }
+
+    - name: Verify Blood version
+      shell: bash
+      env:
+        BLOOD_VER: ${{ steps.release.outputs.version }}
+      run: |
+        set -euo pipefail
+        version=$(blood --version)
+        if [[ "$version" != "blood $BLOOD_VER" && "$version" != "blood $BLOOD_VER "* ]]; then
+          echo "::error::Expected Blood $BLOOD_VER, got $version"
+          exit 1
+        fi
+        echo "$version"
 
     - name: Save immutable Blood toolchain cache (main push only)
       if: inputs.save_caches == 'true' && steps.cache_toolchain.outputs.cache-hit != 'true'
-      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.paths.outputs.toolchain_path }}
-        key: blood-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}
+        key: blood-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.release.outputs.version }}
 
     - name: Restore locked package cache v1/pkgs (read-only)
       id: cache_pkgs
       if: hashFiles('package.lock') != ''
-      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.paths.outputs.pkgs_path }}
-        key: blood-pkgs-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}-${{ hashFiles('package.lock') }}
+        key: blood-pkgs-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.release.outputs.version }}-${{ hashFiles('package.lock') }}
 
     - name: Restore compiled objects and BLOOD_DB cache (read-only)
-      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
           ${{ steps.paths.outputs.objs_path }}
@@ -285,7 +303,7 @@ runs:
 
     - name: Save locked package cache v1/pkgs (main push only)
       if: inputs.save_caches == 'true' && hashFiles('package.lock') != '' && steps.cache_pkgs.outputs.cache-hit != 'true'
-      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.paths.outputs.pkgs_path }}
-        key: blood-pkgs-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}-${{ hashFiles('package.lock') }}
+        key: blood-pkgs-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.release.outputs.version }}-${{ hashFiles('package.lock') }}

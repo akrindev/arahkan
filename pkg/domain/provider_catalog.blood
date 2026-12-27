@@ -1,0 +1,33 @@
+namespace arahkan.domain
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum QuotaHeaderParser {
+    OpenAi
+    Anthropic
+    Disabled
+}
+
+/// Built-in inference endpoints and API key auth are trusted independently of the Limit Feed.
+pub fn builtin_provider(id: str) -> Option<ProviderConfig> {
+    match id {
+        "openai" => .Some(ProviderConfig {
+            id: "openai",
+            dialect: .OpenAiChat,
+            base_url: "https://api.openai.com",
+            auth_kind: .Bearer,
+        })
+        "anthropic" => .Some(ProviderConfig {
+            id: "anthropic",
+            dialect: .AnthropicMessages,
+            base_url: "https://api.anthropic.com",
+            auth_kind: .XApiKey,
+        })
+        "gemini" => .Some(ProviderConfig {
+            id: "gemini",
+            dialect: .Gemini,
+            base_url: "https://generativelanguage.googleapis.com",
+            auth_kind: .XGoogApiKey,
+        })
+        _ => .None
+    }
+}

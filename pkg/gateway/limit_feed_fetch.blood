@@ -33,6 +33,13 @@ priv fn get_metadata(
     let stream = UpstreamTransport.open(req, move auth) catch {
         err => fail .Transport { err }
     }
+    read_metadata(move stream, max_bytes)?
+}
+
+priv fn read_metadata(
+    move stream: UpstreamStream,
+    max_bytes: u64,
+) -> (Vec<arahkan.domain.HeaderPair>, Vec<u8>) needs { UpstreamTransport } fails { MetadataFetchError } {
     defer UpstreamTransport.close(move stream)
     if stream.head.status != 200 {
         fail .HttpStatus { status: stream.head.status }
@@ -147,7 +154,7 @@ priv fn refresh_remote_limit_feed(
     let _ = metadata_endpoint(url)?
     let headers: Vec<arahkan.domain.HeaderPair> = [arahkan.domain.HeaderPair { name: "Accept", value: "application/json" }]
     if cached is .Some(previous) && !previous.etag.is_empty() {
-        headers.push(arahkan.domain.HeaderPair { name: "If-None-Match", value: previous.etag })
+        headers.push(arahkan.domain.HeaderPair { name: "If-None-Match", value: previous.etag.clone() })
     }
     let req = UpstreamRequest { method: .Get, url: url.clone(), headers, body: [] }
     let (response_headers, payload) = get_metadata(req, .None, arahkan.quota.LIMIT_FEED_MAX_BYTES)?
@@ -180,5 +187,5 @@ pub fn load_limit_feed(
     if remote.is_none() {
         remote = cached.map({ move c => c.feed })
     }
-    arahkan.quota.resolve_limit_feed(arahkan.quota.compiled_in_limit_feed(), remote, config.limit_overrides)?
+    arahkan.quota.resolve_limit_feed(arahkan.quota.compiled_in_limit_feed(), remote, config.limit_overrides, config.providers)?
 }

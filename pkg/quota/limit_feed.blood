@@ -16,16 +16,29 @@ pub struct LimitFeedWindowDef {
 pub struct LimitFeedModel {
     pub model_id: str
     pub max_context_tokens: u64 = 0
-    pub input_usd_per_million: str = "0"
-    pub output_usd_per_million: str = "0"
-    pub cached_input_usd_per_million: str = "0"
+    pub capabilities: Option<LimitFeedCapabilities> = .None
+    @std.Json(omit_empty)
+    pub input_usd_per_million: Option<str> = .None
+    @std.Json(omit_empty)
+    pub output_usd_per_million: Option<str> = .None
+    @std.Json(omit_empty)
+    pub cached_input_usd_per_million: Option<str> = .None
     pub windows: Vec<LimitFeedWindowDef> = []
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct LimitFeedCapabilities {
+    pub tools: bool = false
+    pub vision: bool = false
+    pub structured_output: bool = false
+    pub reasoning: bool = false
 }
 
 @derive(Eq, Show, std.Json)
 pub struct LimitFeedProvider {
     pub provider_id: str
     pub display_name: str
+    pub quota_headers: Option<arahkan.domain.QuotaHeaderParser> = .None
     pub models: Vec<LimitFeedModel> = []
 }
 
@@ -42,9 +55,10 @@ pub struct LimitFeedV1 {
 priv fn metadata_key(parent: str, key: str) -> bool {
     match parent {
         "" => key == "schema_version" || key == "updated_at_ms" || key == "etag" || key == "providers"
-        "providers" => key == "provider_id" || key == "display_name" || key == "models"
-        "models" => key == "model_id" || key == "max_context_tokens" || key == "windows"
+        "providers" => key == "provider_id" || key == "display_name" || key == "models" || key == "quota_headers"
+        "models" => key == "model_id" || key == "max_context_tokens" || key == "windows" || key == "capabilities"
             || key == "input_usd_per_million" || key == "output_usd_per_million" || key == "cached_input_usd_per_million"
+        "capabilities" => key == "tools" || key == "vision" || key == "structured_output" || key == "reasoning"
         "windows" => key == "scope" || key == "metric" || key == "kind" || key == "period_sec" || key == "limit_units"
         _ => false
     }
@@ -64,6 +78,12 @@ priv fn validate_metadata(input: std.json.Cursor, parent: str) fails { std.json.
                 let .Some(child) = children.next_elem()? else { break }
                 validate_metadata(child, key)?
             }
+        } else if key == "capabilities" {
+            if !(field.value.kind()? is .Null) {
+                validate_metadata(field.value, key)?
+            }
+        } else if parent == "models" && key.ends_with("_usd_per_million") {
+            let _ = field.value.as_str()?
         } else if field.value.kind()? is .Object {
             // std.Json additionally accepts a wrapped unit variant {"Name":{}}.
             let wrapper = field.value
@@ -87,9 +107,9 @@ priv fn validate_model(model: LimitFeedModel) fails { Error } {
     if model.model_id.trim_view().is_empty() {
         fail .InvalidSchema { message: "empty Limit Feed model_id" }
     }
-    validate_rate(model.input_usd_per_million)?
-    validate_rate(model.output_usd_per_million)?
-    validate_rate(model.cached_input_usd_per_million)?
+    if model.input_usd_per_million is .Some(rate) { validate_rate(rate)? }
+    if model.output_usd_per_million is .Some(rate) { validate_rate(rate)? }
+    if model.cached_input_usd_per_million is .Some(rate) { validate_rate(rate)? }
     let seen = Set.new()
     for w in model.windows {
         if ((w.kind is .Rolling || w.kind is .Fixed) && w.period_sec == 0) || w.period_sec > std.u64.MAX / 1000 {
@@ -110,13 +130,15 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
             LimitFeedProvider {
                 provider_id: "openai",
                 display_name: "OpenAI",
+                quota_headers: .Some(.OpenAi),
                 models: [
                     LimitFeedModel {
                         model_id: "gpt-4.1",
                         max_context_tokens: 1_047_576,
-                        input_usd_per_million: "2.00",
-                        output_usd_per_million: "8.00",
-                        cached_input_usd_per_million: "0.50",
+                        capabilities: .Some(LimitFeedCapabilities { tools: true, vision: true, structured_output: true }),
+                        input_usd_per_million: .Some("2.00"),
+                        output_usd_per_million: .Some("8.00"),
+                        cached_input_usd_per_million: .Some("0.50"),
                         windows: [
                             LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 500 },
                             LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 30_000 },
@@ -125,9 +147,10 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                     LimitFeedModel {
                         model_id: "gpt-4.1-mini",
                         max_context_tokens: 1_047_576,
-                        input_usd_per_million: "0.40",
-                        output_usd_per_million: "1.60",
-                        cached_input_usd_per_million: "0.10",
+                        capabilities: .Some(LimitFeedCapabilities { tools: true, vision: true, structured_output: true }),
+                        input_usd_per_million: .Some("0.40"),
+                        output_usd_per_million: .Some("1.60"),
+                        cached_input_usd_per_million: .Some("0.10"),
                         windows: [
                             LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 500 },
                             LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 200_000 },
@@ -136,9 +159,10 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                     LimitFeedModel {
                         model_id: "gpt-4o",
                         max_context_tokens: 128_000,
-                        input_usd_per_million: "2.50",
-                        output_usd_per_million: "10.00",
-                        cached_input_usd_per_million: "1.25",
+                        capabilities: .Some(LimitFeedCapabilities { tools: true, vision: true, structured_output: true }),
+                        input_usd_per_million: .Some("2.50"),
+                        output_usd_per_million: .Some("10.00"),
+                        cached_input_usd_per_million: .Some("1.25"),
                         windows: [
                             LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 500 },
                             LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 30_000 },
@@ -149,13 +173,15 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
             LimitFeedProvider {
                 provider_id: "anthropic",
                 display_name: "Anthropic",
+                quota_headers: .Some(.Anthropic),
                 models: [
                     LimitFeedModel {
                         model_id: "claude-sonnet-4",
                         max_context_tokens: 200_000,
-                        input_usd_per_million: "3.00",
-                        output_usd_per_million: "15.00",
-                        cached_input_usd_per_million: "0.30",
+                        capabilities: .Some(LimitFeedCapabilities { tools: true, vision: true, reasoning: true }),
+                        input_usd_per_million: .Some("3.00"),
+                        output_usd_per_million: .Some("15.00"),
+                        cached_input_usd_per_million: .Some("0.30"),
                         windows: [
                             LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 50 },
                             LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 40_000 },
@@ -165,9 +191,10 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                     LimitFeedModel {
                         model_id: "claude-3-5-haiku",
                         max_context_tokens: 200_000,
-                        input_usd_per_million: "0.80",
-                        output_usd_per_million: "4.00",
-                        cached_input_usd_per_million: "0.08",
+                        capabilities: .Some(LimitFeedCapabilities { tools: true }),
+                        input_usd_per_million: .Some("0.80"),
+                        output_usd_per_million: .Some("4.00"),
+                        cached_input_usd_per_million: .Some("0.08"),
                         windows: [
                             LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 50 },
                             LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 50_000 },
@@ -182,9 +209,12 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                     LimitFeedModel {
                         model_id: "gemini-2.5-pro",
                         max_context_tokens: 1_048_576,
-                        input_usd_per_million: "1.25",
-                        output_usd_per_million: "10.00",
-                        cached_input_usd_per_million: "0.3125",
+                        capabilities: .Some(LimitFeedCapabilities {
+                            tools: true, vision: true, structured_output: true, reasoning: true,
+                        }),
+                        input_usd_per_million: .Some("1.25"),
+                        output_usd_per_million: .Some("10.00"),
+                        cached_input_usd_per_million: .Some("0.3125"),
                         windows: [
                             LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 150 },
                             LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 250_000 },
@@ -193,9 +223,12 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                     LimitFeedModel {
                         model_id: "gemini-2.5-flash",
                         max_context_tokens: 1_048_576,
-                        input_usd_per_million: "0.15",
-                        output_usd_per_million: "0.60",
-                        cached_input_usd_per_million: "0.0375",
+                        capabilities: .Some(LimitFeedCapabilities {
+                            tools: true, vision: true, structured_output: true, reasoning: true,
+                        }),
+                        input_usd_per_million: .Some("0.15"),
+                        output_usd_per_million: .Some("0.60"),
+                        cached_input_usd_per_million: .Some("0.0375"),
                         windows: [
                             LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 1000 },
                             LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 1_000_000 },
@@ -275,10 +308,31 @@ priv fn merge_provider(mut target: Vec<LimitFeedProvider>, incoming: LimitFeedPr
         return
     }
     let existing_prov = target[pidx].clone()
+    existing_prov.display_name = incoming.display_name.clone()
+    if incoming.quota_headers is .Some(parser) {
+        existing_prov.quota_headers = .Some(parser)
+    }
     for model in incoming.models {
         match find_model_idx(existing_prov.models, model.model_id) {
             .Some(midx) => {
-                existing_prov.models[midx] = model.clone()
+                let previous = existing_prov.models[midx]
+                let merged = model.clone()
+                if merged.capabilities.is_none() {
+                    merged.capabilities = previous.capabilities
+                }
+                if merged.max_context_tokens == 0 {
+                    merged.max_context_tokens = previous.max_context_tokens
+                }
+                if merged.input_usd_per_million.is_none() {
+                    merged.input_usd_per_million = previous.input_usd_per_million.clone()
+                }
+                if merged.output_usd_per_million.is_none() {
+                    merged.output_usd_per_million = previous.output_usd_per_million.clone()
+                }
+                if merged.cached_input_usd_per_million.is_none() {
+                    merged.cached_input_usd_per_million = previous.cached_input_usd_per_million.clone()
+                }
+                existing_prov.models[midx] = merged
             }
             .None => {
                 existing_prov.models.push(model.clone())
@@ -288,21 +342,39 @@ priv fn merge_provider(mut target: Vec<LimitFeedProvider>, incoming: LimitFeedPr
     target[pidx] = existing_prov
 }
 
+priv fn ensure_provider(mut providers: Vec<LimitFeedProvider>, id: str) -> u64 {
+    if find_provider_idx(providers, id) is .Some(i) {
+        return i
+    }
+    let index = providers.len()
+    providers.push(LimitFeedProvider { provider_id: id.clone(), display_name: id.clone() })
+    index
+}
+
+priv fn apply_local_provider(mut providers: Vec<LimitFeedProvider>, local: arahkan.domain.ProviderConfig) {
+    let index = ensure_provider(mut providers, local.id)
+    if local.quota_headers is .Some(parser) {
+        providers[index].quota_headers = .Some(parser)
+    }
+    if local.models.is_empty() {
+        return
+    }
+    let models: Vec<LimitFeedModel> = Vec.with_capacity(local.models.len())
+    for model_id in local.models {
+        if find_model_idx(providers[index].models, model_id) is .Some(model_index) {
+            models.push(providers[index].models[model_index].clone())
+        } else {
+            models.push(LimitFeedModel { model_id: model_id.clone() })
+        }
+    }
+    providers[index].models = move models
+}
+
 priv fn apply_local_override(
     mut providers: Vec<LimitFeedProvider>,
     ov: arahkan.domain.LimitOverrideConfig,
 ) fails { Error } {
-    let pidx = match find_provider_idx(providers, ov.provider_id) {
-        .Some(i) => i
-        .None => {
-            providers.push(LimitFeedProvider {
-                provider_id: ov.provider_id.clone(),
-                display_name: ov.provider_id.clone(),
-                models: [],
-            })
-            providers.len() - 1
-        }
-    }
+    let pidx = ensure_provider(mut providers, ov.provider_id)
     let prov = providers[pidx].clone()
     let midx = match find_model_idx(prov.models, ov.model_id) {
         .Some(i) => i
@@ -314,15 +386,15 @@ priv fn apply_local_override(
     let model = prov.models[midx].clone()
     if ov.input_usd_per_million is .Some(v) {
         validate_rate(v)?
-        model.input_usd_per_million = v.clone()
+        model.input_usd_per_million = .Some(v.clone())
     }
     if ov.output_usd_per_million is .Some(v) {
         validate_rate(v)?
-        model.output_usd_per_million = v.clone()
+        model.output_usd_per_million = .Some(v.clone())
     }
     if ov.cached_input_usd_per_million is .Some(v) {
         validate_rate(v)?
-        model.cached_input_usd_per_million = v.clone()
+        model.cached_input_usd_per_million = .Some(v.clone())
     }
     if ov.rpm_limit is .Some(lim) {
         upsert_window_def(
@@ -369,6 +441,7 @@ pub fn resolve_limit_feed(
     compiled: LimitFeedV1,
     cached_remote: Option<LimitFeedV1>,
     local_overrides: [arahkan.domain.LimitOverrideConfig],
+    local_providers: [arahkan.domain.ProviderConfig] = [],
 ) -> LimitFeedV1 fails { Error } {
     let resolved = compiled.clone()
     if cached_remote is .Some(rem) {
@@ -382,27 +455,43 @@ pub fn resolve_limit_feed(
             merge_provider(mut resolved.providers, prov)
         }
     }
+    for provider in local_providers {
+        apply_local_provider(mut resolved.providers, provider)
+    }
     for ov in local_overrides {
         apply_local_override(mut resolved.providers, ov)?
     }
     resolved
 }
 
-pub fn find_feed_model(feed: LimitFeedV1, provider_id: str, model_id: str) -> Option<view LimitFeedModel> from { feed } {
+pub fn find_feed_provider(feed: LimitFeedV1, provider_id: str) -> Option<view LimitFeedProvider> from { feed } {
     let .Some(pidx) = find_provider_idx(feed.providers, provider_id) else {
         return .None
     }
-    let .Some(midx) = find_model_idx(feed.providers[pidx].models, model_id) else {
+    feed.providers.get_view(pidx)
+}
+
+pub fn find_quota_header_parser(feed: LimitFeedV1, provider_id: str) -> Option<arahkan.domain.QuotaHeaderParser> {
+    let .Some(provider) = find_feed_provider(feed, provider_id) else { return .None }
+    provider.quota_headers
+}
+
+pub fn find_feed_model(feed: LimitFeedV1, provider_id: str, model_id: str) -> Option<view LimitFeedModel> from { feed } {
+    let .Some(provider) = find_feed_provider(feed, provider_id) else { return .None }
+    let .Some(midx) = find_model_idx(provider.models, model_id) else {
         return .None
     }
-    feed.providers[pidx].models.get_view(midx)
+    provider.models.get_view(midx)
 }
 
 pub fn find_model_pricing(feed: LimitFeedV1, provider_id: str, model_id: str) -> Option<ModelPricing> {
     let .Some(m) = find_feed_model(feed, provider_id, model_id) else { return .None }
+    let .Some(input) = m.input_usd_per_million else { return .None }
+    let .Some(output) = m.output_usd_per_million else { return .None }
+    let .Some(cached_input) = m.cached_input_usd_per_million else { return .None }
     .Some(ModelPricing {
-        input_usd_per_million: m.input_usd_per_million.clone(),
-        output_usd_per_million: m.output_usd_per_million.clone(),
-        cached_input_usd_per_million: m.cached_input_usd_per_million.clone(),
+        input_usd_per_million: input.clone(),
+        output_usd_per_million: output.clone(),
+        cached_input_usd_per_million: cached_input.clone(),
     })
 }

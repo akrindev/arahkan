@@ -7,6 +7,7 @@ use std::slice;
 use std::sync::Arc;
 
 use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
+use aws_lc_rs::digest::{digest, SHA256};
 use aws_lc_rs::hkdf::{KeyType, Salt, HKDF_SHA256};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use rustls::client::WebPkiServerVerifier;
@@ -883,6 +884,33 @@ pub extern "C" fn arahkan_hkdf_sha256(
             set_last_error("HKDF-SHA256 fill failed");
             return ARAHKAN_TLS_ERR_CRYPTO;
         }
+        ARAHKAN_TLS_OK
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn arahkan_tls_sha256(
+    input_ptr: *const u8,
+    input_len: usize,
+    out_ptr: *mut u8,
+    out_len: usize,
+) -> i32 {
+    guard_i32(|| {
+        clear_last_error();
+        let Some(input) = (unsafe { opt_slice(input_ptr, input_len) }) else {
+            set_last_error("null input buffer in arahkan_tls_sha256");
+            return ARAHKAN_TLS_ERR_INVALID_ARG;
+        };
+        let hash = digest(&SHA256, input);
+        let Some(out) = (unsafe { opt_slice_mut(out_ptr, out_len) }) else {
+            set_last_error("null output buffer in arahkan_tls_sha256");
+            return ARAHKAN_TLS_ERR_INVALID_ARG;
+        };
+        if out.len() != hash.as_ref().len() {
+            set_last_error("invalid SHA-256 output length");
+            return ARAHKAN_TLS_ERR_INVALID_ARG;
+        }
+        out.copy_from_slice(hash.as_ref());
         ARAHKAN_TLS_OK
     })
 }

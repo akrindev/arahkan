@@ -4,7 +4,7 @@ namespace arahkan.gateway
 test "Usage polling authenticates to the Provider origin and stamps Quota Windows locally" {
     let cfg = test_gateway_config()?
     cfg.providers[0].usage_path = .Some("/billing/usage")
-    provide { SecretStore.Memory(), UpstreamTransport.Memory() } {
+    provide { SecretStore.Memory(), UpstreamTransport.Memory(), OAuthRuntime.Off } {
         SecretStore.put("openai:primary", arahkan.domain.SecretBytes.from_str("sample-token"))?
         UpstreamTransportCtrl.push_auth_response(.Bearer, "sample-token", metadata_head(200), [
             std.bytes.of_str(r#"{"windows":[{"metric":"Credits","kind":"Balance","limit_units":100,"remaining_units":80},"#),

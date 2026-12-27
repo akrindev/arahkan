@@ -158,22 +158,7 @@ pub fn select_targets(
         let m = ctx.metrics.lookup(metrics_key(acct.id, rt.model_id)) ?? TargetMetrics {}
         candidates.push(Candidate {
             order_idx: i,
-            target: ResolvedTarget {
-                route_name: route.name.clone(),
-                provider_id: prov.id.clone(),
-                dialect: prov.dialect,
-                base_url: prov.base_url.clone(),
-                auth_kind: prov.auth_kind,
-                extra_headers: prov.extra_headers.clone(),
-                account_id: acct.id.clone(),
-                secret_ref: acct.secret_ref.clone(),
-                model_id: rt.model_id.clone(),
-                priority: rt.priority,
-                weight: rt.weight,
-                is_free_tier: rt.is_free_tier,
-                cost_per_million_micro_usd: rt.cost_per_million_micro_usd,
-                capabilities: rt.capabilities,
-            },
+            target: resolved_target(route.name, rt, acct, prov),
             ewma_latency_ms: m.ewma_latency_ms,
             latency_samples: m.latency_samples,
             quota_remaining_permille: m.quota_remaining_permille,

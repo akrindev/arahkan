@@ -36,7 +36,7 @@ pub fn fetch_usage_windows(
     config: arahkan.domain.GatewayConfig,
     account_id: str,
     now_ms: u64,
-) -> Vec<arahkan.quota.Window> needs { UpstreamTransport, SecretStore } fails { MetadataFetchError } {
+) -> Vec<arahkan.quota.Window> needs { UpstreamTransport, SecretStore, OAuthRuntime } fails { MetadataFetchError } {
     let .Some(account) = config.find_account(account_id) else { fail .InvalidEndpoint }
     if !account.enabled || !account.poll_usage {
         return []
@@ -51,10 +51,11 @@ pub fn fetch_usage_windows(
         }
     }
     let req = UpstreamRequest { method: .Get, url, headers, body: [] }
-    let auth = resolve_upstream_auth(provider.auth_kind, account.secret_ref) catch {
-        _ => fail .MissingCredential
+    let stream = open_account_request(req, account.id, account.secret_ref, provider.auth_kind, account.oauth.is_some(), now_ms) catch {
+        AccountRequestError.Transport { err } => fail .Transport { err }
+        AccountRequestError.Credential | AccountRequestError.OAuthRejected => fail .MissingCredential
     }
-    let (_, payload) = get_metadata(req, move auth, 256 * 1024)?
+    let (_, payload) = read_metadata(move stream, 256 * 1024)?
     let report = std.json.decode_bytes<UsageReport>(payload) catch {
         _ => fail .BadPayload
     }

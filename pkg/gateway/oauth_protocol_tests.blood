@@ -1,0 +1,176 @@
+namespace arahkan.gateway
+
+priv const OAUTH_BASIC_FIXTURE: str = "Y2xpZW50K2lkJTNBOnMlMkIlMjY="
+
+priv layer OAuthRefreshFixture: UpstreamTransport {
+    fn open(req: UpstreamRequest, move auth: UpstreamAuth) -> UpstreamStream fails { TransportError } {
+        let response = r#"{"token_type":"bEaReR","access_token":"replacement","refresh_token":"rotated","expires_in":3600}"#
+        memory_transport_open([
+            MemoryExchange {
+                match_url: "https://issuer.example/token",
+                require_auth_kind: .Some(.Basic),
+                require_auth_secret: .Some(OAUTH_BASIC_FIXTURE),
+                require_body_exact: .Some("grant_type=refresh_token&refresh_token=prior%2B%26%3D"),
+                response_head: UpstreamResponseHead { status: 200, content_type: "application/json", headers: [] },
+                chunks: [std.bytes.of_str(response)],
+            },
+            MemoryExchange {
+                match_url: "https://issuer.example/token",
+                require_headers: [arahkan.domain.HeaderPair { name: "Content-Type", value: "application/x-www-form-urlencoded" }],
+                require_auth_kind: .Some(.None),
+                require_body_exact: .Some("grant_type=refresh_token&refresh_token=prior%2B%26%3D&client_id=client+id&client_secret=s%2B%26"),
+                response_head: UpstreamResponseHead { status: 200, content_type: "application/json", headers: [] },
+                chunks: [std.bytes.of_str(response)],
+            },
+        ], req, move auth)?
+    }
+
+    fn read_chunk(mut session: UpstreamStream) -> Option<Vec<u8>> fails { TransportError } {
+        session.next_inline()?
+    }
+
+    fn close(move session: UpstreamStream) {
+        UpstreamStream.close_inline(move session)
+    }
+}
+
+priv layer OAuthClientSecretFixture: SecretStore {
+    fn get(secret_ref: str) -> arahkan.domain.SecretBytes fails { SecretError } {
+        memory_secret_lookup([SecretEntry.from_str("vault:oauth-client", "s+&")], .None, secret_ref)?
+    }
+
+    fn put(_secret_ref: str, move secret: arahkan.domain.SecretBytes) fails { SecretError } {
+        arahkan.domain.SecretBytes.zeroize(move secret)
+        fail .AccessDenied
+    }
+
+    fn delete(_secret_ref: str) fails { SecretError } {
+        fail .AccessDenied
+    }
+}
+
+test "OAuth refresh with client_secret_post encodes the form and carries forward account metadata" {
+    let client = OAuthClient {
+        token_url: "https://issuer.example/token",
+        client_id: "client id",
+        client_secret_ref: .Some("vault:oauth-client"),
+        client_secret_auth: .Post,
+    }
+    let previous = OAuthTokenBundle {
+        access_token: "expired",
+        refresh_token: "prior+&=",
+        expires_at: 100,
+        scopes: ["inference"],
+        account_hint: "example",
+    }
+    defer OAuthTokenBundle.zeroize(move previous)
+    provide { OAuthRefreshFixture, OAuthClientSecretFixture } {
+        let next = oauth_refresh(client, previous, 1_000)?
+        defer OAuthTokenBundle.zeroize(move next)
+        assert next.access_token == "replacement"
+        assert next.refresh_token == "rotated"
+        assert next.expires_at == 3_601_000
+        assert next.scopes == ["inference"]
+        assert next.account_hint == "example"
+        let secret = next.to_secret()
+        defer arahkan.domain.SecretBytes.zeroize(move secret)
+        let restored = OAuthTokenBundle.from_secret(secret)?
+        defer OAuthTokenBundle.zeroize(move restored)
+        assert restored.refresh_token == "rotated"
+    }
+}
+
+test "OAuth refresh defaults to HTTP Basic for a configured client secret" {
+    let client = OAuthClient {
+        token_url: "https://issuer.example/token",
+        client_id: "client id:",
+        client_secret_ref: .Some("vault:oauth-client"),
+    }
+    let previous = OAuthTokenBundle { access_token: "expired", refresh_token: "prior+&=", expires_at: 100 }
+    defer OAuthTokenBundle.zeroize(move previous)
+    provide { OAuthRefreshFixture, OAuthClientSecretFixture } {
+        let next = oauth_refresh(client, previous, 1_000)?
+        defer OAuthTokenBundle.zeroize(move next)
+        assert next.refresh_token == "rotated"
+    }
+
+    let auth = UpstreamAuth.Basic { secret: arahkan.domain.SecretBytes.from_str(OAUTH_BASIC_FIXTURE) }
+    defer UpstreamAuth.zeroize(move auth)
+    let req = UpstreamRequest { method: .Post, url: client.token_url.clone(), headers: [], body: [] }
+    let endpoint = http.parse_url(req.url)?
+    let wire = build_http1_request(req, auth, endpoint)?
+    defer zeroize_bytes_buf(mut wire)
+    assert std.text.from_utf8_slice(wire.view_of())?.contains("Authorization: Basic $OAUTH_BASIC_FIXTURE\r\n")
+    let fields = build_h2_request_fields(req, auth, endpoint)?
+    let authorization = std.bytes.of_str("authorization")
+    let value = std.bytes.of_str("Basic $OAUTH_BASIC_FIXTURE")
+    assert (for field in fields {
+        if field.name == authorization {
+            break field.value == value && field.never_index
+        }
+    } else { false })
+}
+
+test "OAuth authorization encodes PKCE state and the exact loopback redirect" {
+    let client = OAuthClient {
+        token_url: "https://issuer.example/token",
+        authorize_url: .Some("https://issuer.example/authorize?audience=api"),
+        client_id: "public client",
+        scopes: ["inference", "account/read"],
+    }
+    let redirect = "http://127.0.0.1:31001/oauth/callback"
+    let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    let state = "nonce"
+    let url = oauth_authorize_url(client, redirect, challenge, state)?
+    assert url == "https://issuer.example/authorize?audience=api&response_type=code&client_id=public%20client&redirect_uri=http%3A%2F%2F127.0.0.1%3A31001%2Foauth%2Fcallback&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&state=nonce&scope=inference%20account%2Fread"
+    assert (try oauth_authorize_url(client, "https://example.invalid/oauth/callback", challenge, state)) == .Err(.InvalidEndpoint)
+}
+
+@tag("native")
+test "OAuth device verification reports protocol status and leaves credential forms out of transport recordings" {
+    let client = OAuthClient {
+        token_url: "https://issuer.example/token",
+        device_url: .Some("https://issuer.example/device"),
+        client_id: "public",
+    }
+    provide { UpstreamTransport.Memory(), OAuthClientSecretFixture } {
+        let challenge = r#"{"device_code":"private-device","user_code":"DEMO-CODE","verification_uri":"https://issuer.example/activate","expires_in":600}"#
+        UpstreamTransportCtrl.push_response(
+            UpstreamResponseHead { status: 200, content_type: "application/json", headers: [] },
+            [std.bytes.of_str(challenge)],
+        )
+        let device = oauth_start_device(client, 1_000)?
+        defer zeroize_oauth_text(move device.device_code)
+        assert device.user_code == "DEMO-CODE"
+        assert device.interval_ms == 5_000
+        assert device.expires_at == 601_000
+        UpstreamTransportCtrl.push_response(
+            UpstreamResponseHead { status: 400, content_type: "application/json", headers: [] },
+            [std.bytes.of_str(r#"{"error":"slow_down"}"#)],
+        )
+        assert (try oauth_poll_device(client, device.device_code, 6_000)) is .Err(.SlowDown)
+        UpstreamTransportCtrl.push_response(
+            UpstreamResponseHead {
+                status: 302,
+                content_type: "application/json",
+                headers: [arahkan.domain.HeaderPair { name: "Location", value: "https://untrusted.example/token" }],
+            },
+            [],
+        )
+        assert (try oauth_poll_device(client, device.device_code, 16_000)) is .Err(.InvalidResponse)
+        UpstreamTransportCtrl.push_response(
+            UpstreamResponseHead { status: 200, content_type: "application/json", headers: [] },
+            [std.bytes.of_str(r#"{"token_type":"bearer","access_token":"device-access"}"#)],
+        )
+        let bundle = oauth_poll_device(client, device.device_code, 26_000)?
+        defer OAuthTokenBundle.zeroize(move bundle)
+        assert bundle.expires_at == std.u64.MAX
+        let requests = UpstreamTransportCtrl.recorded_requests()
+        assert requests.len() == 4
+        assert requests[0].url == "https://issuer.example/device"
+        for request in requests {
+            assert request.method is .Post
+            assert request.body.is_empty()
+        }
+    }
+}

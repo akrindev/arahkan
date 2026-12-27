@@ -121,6 +121,7 @@ int32_t arahkan_hkdf_sha256(
     uint8_t *out_ptr,
     size_t out_len
 );
+int32_t arahkan_tls_sha256(const uint8_t *input_ptr, size_t input_len, uint8_t *out_ptr, size_t out_len);
 int32_t arahkan_random_bytes(uint8_t *out_ptr, size_t out_len);
 
 #ifdef __cplusplus

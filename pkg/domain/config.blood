@@ -3,7 +3,9 @@ namespace arahkan.domain
 @derive(Copy, Eq, Show)
 pub enum AuthKind {
     Bearer
+    Basic
     XApiKey
+    XGoogApiKey
     None
 }
 
@@ -63,6 +65,23 @@ pub const MAX_RAW_RETENTION_DAYS: u32 = 3650
 pub const DEFAULT_BUDGET_SOFT_WARNING_PCT: u8 = 80
 
 @derive(Eq, Show)
+pub struct OAuthProviderConfig {
+    pub token_url: str
+    pub authorize_url: Option<str> = .None
+    pub device_url: Option<str> = .None
+    pub client_id: str = ""
+    pub scopes: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct OAuthAccountConfig {
+    pub client_id: Option<str> = .None
+    pub client_secret_ref: Option<str> = .None
+    pub client_secret_auth: OAuthClientAuth = .Basic
+    pub scopes: Option<Vec<str>> = .None
+}
+
+@derive(Eq, Show)
 pub struct ProviderConfig {
     pub id: str
     pub dialect: Dialect
@@ -70,6 +89,9 @@ pub struct ProviderConfig {
     pub auth_kind: AuthKind = .Bearer
     pub extra_headers: Vec<HeaderPair> = []
     pub usage_path: Option<str> = .None
+    pub models: Vec<str> = []
+    pub quota_headers: Option<QuotaHeaderParser> = .None
+    pub oauth: Option<OAuthProviderConfig> = .None
 }
 
 @derive(Eq, Show)
@@ -83,6 +105,13 @@ pub struct UpstreamAccountConfig {
     pub monthly_budget_usd: Option<str> = .None
     pub budget_soft_warning_pct: u8 = DEFAULT_BUDGET_SOFT_WARNING_PCT
     pub budget_hard_cap: bool = true
+    pub oauth: Option<OAuthAccountConfig> = .None
+}
+
+pub fn UpstreamAccountConfig.display_label(account: UpstreamAccountConfig, privacy_mode: bool) -> str {
+    if privacy_mode { return "Upstream Account" }
+    if account.label.is_empty() { return account.id.clone() }
+    account.label.clone()
 }
 
 @derive(Eq, Show)
@@ -132,6 +161,7 @@ pub struct GatewayConfig {
     pub default_profile: RouteProfile = .Balanced
     pub custom_ca_bundle: Option<str> = .None
     pub control_secret_ref: Option<str> = .None
+    pub privacy_mode: bool = false
     pub ledger_path: Option<str> = .None
     pub widget_snapshot_path: Option<str> = .None
     pub raw_retention_days: u32 = DEFAULT_RAW_RETENTION_DAYS
@@ -329,6 +359,26 @@ priv fn optional_bool(table: toml.Value, key: str, default_val: bool, path: str)
     }
 }
 
+priv fn optional_nonempty_str(table: toml.Value, key: str, path: str) -> Option<str> fails { ConfigError } {
+    if table.get(key).is_none() { return .None }
+    .Some(require_str(table, key, path)?)
+}
+
+priv fn string_list(table: toml.Value, key: str, path: str) -> Option<Vec<str>> fails { ConfigError } {
+    let .Some(value) = table.get(key) else { return .None }
+    let .Array { items } = value else { fail config_error(path, "expected an array of strings") }
+    let values: Vec<str> = []
+    let seen = Set.new<str>()
+    for item in items {
+        let .Str { v } = item else { fail config_error(path, "expected a string") }
+        if v.trim_view().is_empty() || !seen.insert(v.clone()) {
+            fail config_error(path, "entries must be non-empty and unique")
+        }
+        values.push(v.clone())
+    }
+    .Some(values)
+}
+
 priv fn parse_dialect(raw: str, path: str) -> Dialect fails { ConfigError } {
     match raw {
         "openai_chat" => .OpenAiChat
@@ -343,8 +393,9 @@ priv fn parse_auth_kind(raw: str, path: str) -> AuthKind fails { ConfigError } {
     match raw {
         "bearer" => .Bearer
         "x_api_key" => .XApiKey
+        "x_goog_api_key" => .XGoogApiKey
         "none" => .None
-        _ => fail config_error(path, "unsupported auth_kind '$raw' (expected bearer, x_api_key, or none)")
+        _ => fail config_error(path, "unsupported auth_kind '$raw' (expected bearer, x_api_key, x_goog_api_key, or none)")
     }
 }
 
@@ -377,7 +428,7 @@ priv fn normalize_base_url(raw: str, path: str) -> str fails { ConfigError } {
         if b <= 32 || b >= 127 {
             fail config_error(path, "base_url must contain printable ASCII characters without whitespace")
         }
-        if b == '?' || b == '#' || b == '@' {
+        if b == '?' || b == '#' || b == '@' || b == '\\' {
             fail config_error(path, "base_url must not contain userinfo, query parameters, or fragments")
         }
     }
@@ -402,6 +453,38 @@ priv fn normalize_base_url(raw: str, path: str) -> str fails { ConfigError } {
         fail config_error(path, "base_url must include a non-empty host before port or path")
     }
     trimmed[0..end].clone()
+}
+
+priv fn parse_provider_oauth(
+    table: toml.Value,
+    path: str,
+    base_url: str,
+    auth_kind: AuthKind,
+) -> Option<OAuthProviderConfig> fails { ConfigError } {
+    let .Some(oauth) = table.get("oauth") else { return .None }
+    if !(auth_kind is .Bearer) || !base_url.starts_with("https://") {
+        fail config_error(path, "OAuth requires a Bearer Provider with an HTTPS base_url")
+    }
+    reject_unknown_keys(oauth, ["authorize_url", "token_url", "device_url", "client_id", "scopes"], path)?
+    let token_path = "$path.token_url"
+    let token_url = validate_https_url(require_str(oauth, "token_url", token_path)?, token_path)?
+    let authorize_url = parse_optional_https_url(oauth, "authorize_url", "$path.authorize_url")?
+    let device_url = parse_optional_https_url(oauth, "device_url", "$path.device_url")?
+    if authorize_url.is_none() && device_url.is_none() {
+        fail config_error(path, "OAuth requires authorize_url or device_url")
+    }
+    .Some(OAuthProviderConfig {
+        token_url,
+        authorize_url,
+        device_url,
+        client_id: optional_nonempty_str(oauth, "client_id", "$path.client_id")? ?? "",
+        scopes: string_list(oauth, "scopes", "$path.scopes")? ?? [],
+    })
+}
+
+priv fn parse_optional_https_url(table: toml.Value, key: str, path: str) -> Option<str> fails { ConfigError } {
+    let .Some(raw) = optional_nonempty_str(table, key, path)? else { return .None }
+    .Some(validate_https_url(raw, path)?)
 }
 
 priv fn parse_extra_headers(table: toml.Value, path: str) -> Vec<HeaderPair> fails { ConfigError } {
@@ -458,7 +541,11 @@ priv fn parse_providers(doc: toml.Value) -> Vec<ProviderConfig> fails { ConfigEr
     }
     for i in 0..items.len() {
         let prefix = "providers[$i]"
-        reject_unknown_keys(items[i], ["id", "dialect", "base_url", "auth_kind", "extra_headers", "usage_path"], prefix)?
+        reject_unknown_keys(
+            items[i],
+            ["id", "dialect", "base_url", "auth_kind", "extra_headers", "usage_path", "models", "quota_headers", "oauth"],
+            prefix,
+        )?
         let id = require_str(items[i], "id", "$prefix.id")?
         if !seen.insert(id.clone()) {
             fail config_error("$prefix.id", "duplicate Provider id '$id'")
@@ -478,16 +565,23 @@ priv fn parse_providers(doc: toml.Value) -> Vec<ProviderConfig> fails { ConfigEr
             }
             usage_path = .Some(path)
         }
-        providers.push(ProviderConfig { id, dialect, base_url, auth_kind, extra_headers, usage_path })
+        let models = string_list(items[i], "models", "$prefix.models")? ?? []
+        let quota_headers: Option<QuotaHeaderParser> = match optional_str(items[i], "quota_headers", "", "$prefix.quota_headers")? {
+            "" => .None
+            "openai" => .Some(.OpenAi)
+            "anthropic" => .Some(.Anthropic)
+            "none" => .Some(.Disabled)
+            _ => fail config_error("$prefix.quota_headers", "expected openai, anthropic, or none")
+        }
+        let oauth = parse_provider_oauth(items[i], "$prefix.oauth", base_url, auth_kind)?
+        providers.push(ProviderConfig { id, dialect, base_url, auth_kind, extra_headers, usage_path, models, quota_headers, oauth })
     }
     providers
 }
 
-priv fn find_provider_auth(providers: [ProviderConfig], id: str) -> Option<AuthKind> {
-    for p in providers {
-        if p.id == id {
-            return .Some(p.auth_kind)
-        }
+priv fn find_provider_idx(providers: [ProviderConfig], id: str) -> Option<u64> {
+    for i in 0..providers.len() {
+        if providers[i].id == id { return .Some(i) }
     }
     .None
 }
@@ -564,25 +658,79 @@ priv fn validate_https_url(raw: str, path: str) -> str fails { ConfigError } {
         if b <= 32 || b >= 127 {
             fail config_error(path, "URL must contain printable ASCII characters without whitespace")
         }
-        if b == '@' || b == '#' {
-            fail config_error(path, "URL must not contain userinfo or fragments")
+        if b == '@' || b == '#' || b == '\\' {
+            fail config_error(path, "URL must not contain userinfo, fragments, or backslashes")
         }
     }
     let scheme_len: u64 = 8
     if !trimmed.starts_with("https://") {
-        fail config_error(path, "limit_feed_url must start with https://")
+        fail config_error(path, "URL must start with https://")
     }
     if trimmed.len() <= scheme_len {
-        fail config_error(path, "limit_feed_url must include a host")
+        fail config_error(path, "URL must include a host")
     }
     let first_host_byte = trimmed.byte(scheme_len)
     if first_host_byte == '/' || first_host_byte == ':' || first_host_byte == '?' {
-        fail config_error(path, "limit_feed_url must include a non-empty host")
+        fail config_error(path, "URL must include a non-empty host")
     }
     trimmed.clone()
 }
 
-priv fn parse_accounts(doc: toml.Value, providers: [ProviderConfig]) -> Vec<UpstreamAccountConfig> fails { ConfigError } {
+priv fn parse_account_oauth(
+    table: toml.Value,
+    provider: ProviderConfig,
+    path: str,
+    secret_ref: str,
+) -> Option<OAuthAccountConfig> fails { ConfigError } {
+    let .Some(oauth) = table.get("oauth") else { return .None }
+    let .Some(provider_oauth) = provider.oauth else {
+        fail config_error(path, "Provider does not configure OAuth")
+    }
+    if secret_ref.starts_with("env:") || secret_ref.starts_with("file:") {
+        fail config_error(path, "OAuth token bundles require a writable SecretStore reference")
+    }
+    reject_unknown_keys(oauth, ["client_id", "client_secret_ref", "client_secret_auth", "scopes"], path)?
+    let client_id = optional_nonempty_str(oauth, "client_id", "$path.client_id")?
+    if client_id.is_none() && provider_oauth.client_id.is_empty() {
+        fail config_error("$path.client_id", "OAuth requires a client ID on the Provider or Upstream Account")
+    }
+    let client_secret_auth: OAuthClientAuth = match optional_str(
+        oauth, "client_secret_auth", "client_secret_basic", "$path.client_secret_auth",
+    )? {
+        "client_secret_basic" => .Basic
+        "client_secret_post" => .Post
+        _ => fail config_error("$path.client_secret_auth", "expected client_secret_basic or client_secret_post")
+    }
+    .Some(OAuthAccountConfig {
+        client_id,
+        client_secret_ref: optional_nonempty_str(oauth, "client_secret_ref", "$path.client_secret_ref")?,
+        client_secret_auth,
+        scopes: string_list(oauth, "scopes", "$path.scopes")?,
+    })
+}
+
+priv fn validate_oauth_secret_refs(accounts: [UpstreamAccountConfig], control_ref: Option<str>) fails { ConfigError } {
+    let bundles = Set.new<str>()
+    for account in accounts {
+        if account.oauth.is_some() && !bundles.insert(account.secret_ref.clone()) {
+            fail config_error("accounts", "OAuth Upstream Accounts require distinct token bundle references")
+        }
+    }
+    if control_ref is .Some(ref) && bundles.contains(ref) {
+        fail config_error("gateway.control_secret_ref", "must differ from all OAuth token bundle references")
+    }
+    for account in accounts {
+        if account.oauth is .Some(oauth) {
+            if oauth.client_secret_ref is .Some(ref) && bundles.contains(ref) {
+                fail config_error("accounts", "OAuth client secret references must differ from all token bundle references")
+            }
+        } else if bundles.contains(account.secret_ref) {
+            fail config_error("accounts", "API key references must differ from all OAuth token bundle references")
+        }
+    }
+}
+
+priv fn parse_accounts(doc: toml.Value, mut providers: Vec<ProviderConfig>) -> Vec<UpstreamAccountConfig> fails { ConfigError } {
     let accounts: Vec<UpstreamAccountConfig> = []
     let seen = Set.new()
     let .Some(val) = doc.get("accounts") else {
@@ -606,6 +754,7 @@ priv fn parse_accounts(doc: toml.Value, providers: [ProviderConfig]) -> Vec<Upst
                 "monthly_budget_usd",
                 "budget_soft_warning_pct",
                 "budget_hard_cap",
+                "oauth",
             ],
             prefix,
         )?
@@ -614,11 +763,18 @@ priv fn parse_accounts(doc: toml.Value, providers: [ProviderConfig]) -> Vec<Upst
             fail config_error("$prefix.id", "duplicate Upstream Account id '$id'")
         }
         let provider_id = require_str(items[i], "provider", "$prefix.provider")?
-        let .Some(auth_kind) = find_provider_auth(providers, provider_id) else {
-            fail config_error("$prefix.provider", "references unknown Provider '$provider_id'")
+        let provider_idx = match find_provider_idx(providers, provider_id) {
+            .Some(idx) => idx
+            .None => {
+                let .Some(builtin) = builtin_provider(provider_id) else {
+                    fail config_error("$prefix.provider", "references unknown Provider '$provider_id'")
+                }
+                providers.push(move builtin)
+                providers.len() - 1
+            }
         }
         let secret_ref = optional_str(items[i], "secret_ref", "", "$prefix.secret_ref")?
-        if !(auth_kind is .None) && secret_ref.trim_view().is_empty() {
+        if !(providers[provider_idx].auth_kind is .None) && secret_ref.trim_view().is_empty() {
             fail config_error("$prefix.secret_ref", "Upstream Account '$id' requires secret_ref for Provider '$provider_id'")
         }
         let label = optional_str(items[i], "label", "", "$prefix.label")?
@@ -632,6 +788,7 @@ priv fn parse_accounts(doc: toml.Value, providers: [ProviderConfig]) -> Vec<Upst
             "$prefix.budget_soft_warning_pct",
         )?
         let budget_hard_cap = optional_bool(items[i], "budget_hard_cap", true, "$prefix.budget_hard_cap")?
+        let oauth = parse_account_oauth(items[i], providers[provider_idx], "$prefix.oauth", secret_ref)?
         accounts.push(UpstreamAccountConfig {
             id,
             provider_id,
@@ -642,6 +799,7 @@ priv fn parse_accounts(doc: toml.Value, providers: [ProviderConfig]) -> Vec<Upst
             monthly_budget_usd,
             budget_soft_warning_pct,
             budget_hard_cap,
+            oauth,
         })
     }
     accounts
@@ -899,6 +1057,7 @@ pub fn parse_config(text: str) -> GatewayConfig fails { ConfigError } {
     let default_profile: RouteProfile = .Balanced
     let custom_ca_bundle: Option<str> = .None
     let control_secret_ref: Option<str> = .None
+    let privacy_mode = false
     let ledger_path: Option<str> = .None
     let widget_snapshot_path: Option<str> = .None
     let raw_retention_days: u32 = DEFAULT_RAW_RETENTION_DAYS
@@ -913,6 +1072,7 @@ pub fn parse_config(text: str) -> GatewayConfig fails { ConfigError } {
                 "default_profile",
                 "custom_ca_bundle",
                 "control_secret_ref",
+                "privacy_mode",
                 "ledger_path",
                 "widget_snapshot_path",
                 "raw_retention_days",
@@ -944,6 +1104,7 @@ pub fn parse_config(text: str) -> GatewayConfig fails { ConfigError } {
         if gw_val.get("control_secret_ref").is_some() {
             control_secret_ref = .Some(require_str(gw_val, "control_secret_ref", "gateway.control_secret_ref")?.trim())
         }
+        privacy_mode = optional_bool(gw_val, "privacy_mode", false, "gateway.privacy_mode")?
         if gw_val.get("ledger_path") is .Some(_) {
             let lp = require_str(gw_val, "ledger_path", "gateway.ledger_path")?
             ledger_path = .Some(lp.trim())
@@ -975,7 +1136,8 @@ pub fn parse_config(text: str) -> GatewayConfig fails { ConfigError } {
     let budgets = parse_budgets(doc)?
     let limit_overrides = parse_limit_overrides(doc)?
     let providers = parse_providers(doc)?
-    let accounts = parse_accounts(doc, providers)?
+    let accounts = parse_accounts(doc, mut providers)?
+    validate_oauth_secret_refs(accounts, control_secret_ref)?
     let routes = parse_routes(doc, accounts)?
     GatewayConfig {
         host,
@@ -983,6 +1145,7 @@ pub fn parse_config(text: str) -> GatewayConfig fails { ConfigError } {
         default_profile,
         custom_ca_bundle,
         control_secret_ref,
+        privacy_mode,
         ledger_path,
         widget_snapshot_path,
         raw_retention_days,

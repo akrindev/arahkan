@@ -10,7 +10,7 @@ Arahkan is a native multiplatform AI router and inference gateway written in Blo
 
 ## Toolchain
 
-- Primary language: **Blood** (`v0.0.23+`). Consult the `blood` skill (`~/.agents/skills/blood/SKILL.md`) before writing or reviewing `.blood` files.
+- Primary language: **Blood**. Use the version pinned in `workspace.blood` and consult the matching Blood release's `blood` skill (`~/.agents/skills/blood/SKILL.md`) before writing or reviewing `.blood` files.
 - Inner loop: `blood test`; finish gate: `blood check` + `blood lint` + `blood build`.
 
 ## Agent skills

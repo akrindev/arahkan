@@ -3,19 +3,47 @@ set -euo pipefail
 
 BIN="${1:-target/arahkan-daemon}"
 PORT="${2:-8787}"
-OUT_DIR="${RUNNER_TEMP:-/tmp}"
-HEALTH_OUT="${OUT_DIR}/arahkan-health-$$.json"
+
+if [[ ! "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] || (( PORT > 65535 )); then
+  echo "ERROR: smoke test port must be between 1 and 65535" >&2
+  exit 1
+fi
 
 mkdir -p "$(dirname "$BIN")"
 blood build arahkan.daemon.main -o "$BIN"
 
-"$BIN" &
-pid=$!
-cleanup() {
+SMOKE_DIR=$(mktemp -d "${RUNNER_TEMP:-/tmp}/arahkan-smoke.XXXXXX")
+CONFIG="${SMOKE_DIR}/arahkan.toml"
+HEALTH_OUT="${SMOKE_DIR}/health.json"
+pid=""
+
+stop_daemon() {
+  local status=0
   kill -TERM "$pid" 2>/dev/null || true
-  rm -f "$HEALTH_OUT"
+  for _ in {1..25}; do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      break
+    fi
+    sleep 0.2
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -KILL "$pid" 2>/dev/null || true
+  fi
+  wait "$pid" || status=$?
+  pid=""
+  return "$status"
+}
+
+cleanup() {
+  if [ -n "$pid" ]; then stop_daemon || true; fi
+  rm -f "$CONFIG" "$HEALTH_OUT"
+  rmdir "$SMOKE_DIR"
 }
 trap cleanup EXIT
+
+printf '[gateway]\nhost = "127.0.0.1"\nport = %s\n' "$PORT" > "$CONFIG"
+"$BIN" --config "$CONFIG" &
+pid=$!
 
 ready=0
 for _ in $(seq 1 25); do
@@ -45,5 +73,4 @@ if [ "$head_code" != "200" ]; then
   exit 1
 fi
 
-kill -TERM "$pid"
-wait "$pid"
+stop_daemon

@@ -51,6 +51,9 @@ pub shareable service QuotaRuntime default QuotaRuntime.Off {
     fn switch_profile(profile: arahkan.domain.RouteProfile) {
         let _ = profile
     }
+    fn sync_account_auth(account_id: str) {
+        let _ = account_id
+    }
     fn on_close(conn_id: http.ConnId) {
         let _ = conn_id
     }
@@ -83,6 +86,7 @@ priv struct QuotaState {
     priv coalescer: EventCoalescer
     priv widget_debouncer: WidgetSnapshotDebouncer
     priv widget_dirty: bool = false
+    priv needs_reauth: Set<str>
     priv profile: arahkan.domain.RouteProfile
     priv current_month_start_ms: i64 = 0
     priv spend_restored: bool = true
@@ -419,6 +423,7 @@ priv fn initial_quota_state(
         coalescer: EventCoalescer.new(),
         widget_debouncer: WidgetSnapshotDebouncer.new(),
         widget_dirty: false,
+        needs_reauth: Set.new(),
         profile: config.default_profile,
         current_month_start_ms: month_start,
         spend_restored,
@@ -466,7 +471,20 @@ priv fn build_snapshot(
     now_ms: u64,
 ) -> arahkan.quota.SnapshotV1 {
     let warnings = compute_budget_warnings(config, st)
-    st.engine.build_snapshot(st.ring.latest_seq(), now_ms, profile_name(st.profile), warnings)
+    let snapshot = st.engine.build_snapshot(st.ring.latest_seq(), now_ms, profile_name(st.profile), warnings)
+    for account in config.accounts {
+        if st.needs_reauth.contains(account.id) {
+            snapshot.needs_reauth.push(account_reauth_notice(account, config.privacy_mode))
+        }
+    }
+    snapshot
+}
+
+priv fn account_reauth_notice(account: arahkan.domain.UpstreamAccountConfig, privacy_mode: bool) -> arahkan.quota.AccountReauthNotice {
+    arahkan.quota.AccountReauthNotice {
+        account_id: account.id.clone(),
+        label: account.display_label(privacy_mode),
+    }
 }
 
 priv fn abs_diff_u32(a: u32, b: u32) -> u64 {
@@ -569,7 +587,7 @@ pub layer QuotaRuntime.Live(
     config: arahkan.domain.GatewayConfig,
     move router: RouterRuntime,
     feed: arahkan.quota.LimitFeedV1,
-): QuotaRuntime needs { std.sys.Clock, SecretStore, UpstreamTransport, arahkan.ledger.QuotaStore, WidgetSnapshotSink, http.SseHub } {
+): QuotaRuntime needs { std.sys.Clock, SecretStore, UpstreamTransport, OAuthRuntime, arahkan.ledger.QuotaStore, WidgetSnapshotSink, http.SseHub } {
     let router_slot: std.sync.Mutex<RouterRuntime> = std.sync.Mutex.new(move router)
     defer release_router_slot(move router_slot)
     let state: std.sync.Mutex<QuotaState> = initial_quota_state(config, feed)
@@ -577,6 +595,27 @@ pub layer QuotaRuntime.Live(
 
     fn current_wall_ms(_fallback_ms: u64) -> u64 {
         wall_ms()
+    }
+
+    fn sync_account_auth(account_id: str) {
+        let .Some(account) = config.find_account(account_id) else { return }
+        let payload = std.json.encode(account_reauth_notice(account, config.privacy_mode))
+        let record: Option<SseEventRecord> = std.sync.Mutex.with(state, { mut st =>
+            let needs_reauth = OAuthRuntime.needs_reauth(account_id)
+            if needs_reauth == st.needs_reauth.contains(account_id) { return .None }
+            let kind: EventKind = if needs_reauth {
+                let _ = st.needs_reauth.insert(account_id.clone())
+                .AccountNeedsReauth
+            } else {
+                let _ = st.needs_reauth.remove(account_id)
+                .AccountReauthenticated
+            }
+            let event = EventKind.wire_name(kind)
+            let id = st.ring.push(event, payload)
+            st.widget_dirty = true
+            .Some(SseEventRecord { id, wire_id: st.ring.format_wire_id(id), event, data: payload.clone() })
+        })
+        if record is .Some(frame) { emit_sse_frame(frame) }
     }
 
     fn control(meta: http.RequestMeta, req: http.Request) -> http.Outcome {
@@ -706,6 +745,7 @@ pub layer QuotaRuntime.Live(
                 obs.response_headers,
                 obs.usage,
                 now_ms,
+                arahkan.quota.find_quota_header_parser(feed, obs.provider_id),
             )
             if missing_pricing && (has_account_budget(config, obs.account_id) || config.budgets.global_monthly_usd.is_some()) {
                 if has_account_budget(config, obs.account_id) {
@@ -832,6 +872,7 @@ pub layer QuotaRuntime.Live(
                     headers,
                     arahkan.domain.TokenUsage {},
                     now_ms,
+                    arahkan.quota.find_quota_header_parser(feed, provider_id),
                 )
             }
             let headroom_updates = collect_account_headroom_updates(config, st, account_id)

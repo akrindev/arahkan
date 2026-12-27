@@ -1,0 +1,7 @@
+namespace arahkan.domain
+
+@derive(Copy, Eq, Show)
+pub enum OAuthClientAuth {
+    Basic
+    Post
+}

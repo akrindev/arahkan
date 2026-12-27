@@ -1,0 +1,225 @@
+namespace arahkan.gateway
+
+priv fn oauth_route_fixture() -> arahkan.domain.GatewayConfig fails { arahkan.domain.ConfigError } {
+    arahkan.domain.parse_config(r#"
+[gateway]
+control_secret_ref = "vault:control"
+privacy_mode = true
+
+[[providers]]
+id = "issuer"
+dialect = "openai_chat"
+base_url = "https://api.example"
+
+[providers.oauth]
+token_url = "https://issuer.example/token"
+device_url = "https://issuer.example/device"
+client_id = "public-client"
+
+[[accounts]]
+id = "primary"
+provider = "issuer"
+secret_ref = "vault:primary"
+label = "Private account label"
+
+[accounts.oauth]
+
+[[accounts]]
+id = "backup"
+provider = "issuer"
+secret_ref = "vault:backup"
+
+[[routes]]
+name = "smart"
+[[routes.targets]]
+account = "primary"
+model = "upstream-model"
+priority = 1
+[[routes.targets]]
+account = "backup"
+model = "upstream-model"
+priority = 2
+"#)?
+}
+
+priv fn seed_primary_oauth(expires_at: u64) needs { OAuthRuntime } fails { OAuthError } {
+    OAuthRuntime.store("primary", OAuthTokenBundle {
+        access_token: "initial-access",
+        refresh_token: "initial-refresh",
+        expires_at,
+    })?
+}
+
+priv fn script_refresh(status: u16, body: str) needs { UpstreamTransportCtrl } {
+    UpstreamTransportCtrl.push_auth_response(
+        .None,
+        "",
+        UpstreamResponseHead { status, content_type: "application/json", headers: [] },
+        [std.bytes.of_str(body)],
+    )
+}
+
+priv fn script_inference(secret: str, status: u16) needs { UpstreamTransportCtrl } {
+    UpstreamTransportCtrl.push_auth_response(
+        .Bearer,
+        secret,
+        UpstreamResponseHead { status, content_type: "application/json", headers: [] },
+        [std.bytes.of_str(r#"{"choices":[]}"#)],
+    )
+}
+
+priv fn access_matches(now_ms: u64, expected: str) -> bool needs { OAuthRuntime } fails { OAuthError } {
+    let OAuthCredential { secret, .. } = OAuthRuntime.access("primary", now_ms, .None)?
+    defer arahkan.domain.SecretBytes.zeroize(move secret)
+    let expected_bytes = std.bytes.of_str(expected)
+    secret.as_bytes() == expected_bytes.view_of()
+}
+
+priv const ROTATED_REPLY: str = r#"{"access_token":"rotated-access","token_type":"Bearer","refresh_token":"rotated-refresh","expires_in":3600}"#
+
+priv layer RefreshWithVaultFault: UpstreamTransport needs { SecretStoreCtrl } {
+    fn open(req: UpstreamRequest, move auth: UpstreamAuth) -> UpstreamStream fails { TransportError } {
+        SecretStoreCtrl.fail_next(.Unavailable)
+        memory_transport_open([
+            MemoryExchange {
+                match_url: "https://issuer.example/token",
+                response_head: UpstreamResponseHead { status: 200, content_type: "application/json", headers: [] },
+                chunks: [std.bytes.of_str(ROTATED_REPLY)],
+            },
+        ], req, move auth)?
+    }
+
+    fn read_chunk(mut stream: UpstreamStream) -> Option<Vec<u8>> fails { TransportError } {
+        stream.next_inline()?
+    }
+
+    fn close(move stream: UpstreamStream) {
+        UpstreamStream.close_inline(move stream)
+    }
+}
+
+@tag("native")
+test "OAuth retries saving a rotated bundle after a vault error without spending the grant again" {
+    let config = oauth_route_fixture()?
+    provide { std.sys.Clock.Test, SecretStore.Memory(), RefreshWithVaultFault, OAuthRuntime.Live(config) } {
+        std.sys.Clock.Test.set_step(std.time.nanos(0))
+        let start = wall_ms()
+        seed_primary_oauth(start + 3_600_000)?
+        let initial = OAuthRuntime.access("primary", start, .None)?
+        let OAuthCredential { secret, generation } = move initial
+        arahkan.domain.SecretBytes.zeroize(move secret)
+
+        let attempt = try OAuthRuntime.access("primary", start, .Some(generation))
+        match move attempt {
+            .Err(.Unavailable) => ()
+            .Err(_) => assert false
+            .Ok(credential) => {
+                let OAuthCredential { secret: unexpected, .. } = move credential
+                arahkan.domain.SecretBytes.zeroize(move unexpected)
+                assert false
+            }
+        }
+        OAuthRuntime.refresh_due("primary", start + 15_000)
+        assert access_matches(start + 15_000, "rotated-access")?
+    }
+}
+
+@tag("native")
+test "OAuth refresh at five minutes is single flight and writes the rotated bundle before dispatch" {
+    let config = oauth_route_fixture()?
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks, SecretStore.Memory(), UpstreamTransport.Memory(), OAuthRuntime.Live(config) } {
+        std.sys.Clock.Test.set_step(std.time.nanos(0))
+        let start = wall_ms()
+        seed_primary_oauth(start + 300_001)?
+        assert access_matches(start, "initial-access")?
+        assert UpstreamTransportCtrl.recorded_requests().is_empty()
+        script_refresh(200, ROTATED_REPLY)
+
+        scope {
+            let first = fork { access_matches(start + 1, "rotated-access") ?? false }
+            let second = fork { access_matches(start + 1, "rotated-access") ?? false }
+            assert std.tasks.Task.join_ok(move first)
+            assert std.tasks.Task.join_ok(move second)
+        }
+
+        let requests = UpstreamTransportCtrl.recorded_requests()
+        assert requests.len() == 1
+        assert requests[0].url == "https://issuer.example/token"
+        assert requests[0].body.is_empty()
+        let stored = SecretStore.get("vault:primary")?
+        defer arahkan.domain.SecretBytes.zeroize(move stored)
+        let bundle = OAuthTokenBundle.from_secret(stored)?
+        defer OAuthTokenBundle.zeroize(move bundle)
+        assert bundle.access_token == "rotated-access"
+        assert bundle.refresh_token == "rotated-refresh"
+
+        script_refresh(200, r#"{"access_token":"background-access","token_type":"Bearer","expires_in":3600}"#)
+        OAuthRuntime.refresh_due("primary", bundle.expires_at - 300_000)
+        assert UpstreamTransportCtrl.recorded_requests().len() == 2
+        let persisted = SecretStore.get("vault:primary")?
+        defer arahkan.domain.SecretBytes.zeroize(move persisted)
+        let background = OAuthTokenBundle.from_secret(persisted)?
+        defer OAuthTokenBundle.zeroize(move background)
+        assert background.access_token == "background-access"
+        assert background.refresh_token == "rotated-refresh"
+    }
+}
+
+priv fn request_oauth_route() -> http.TestRes needs { http.Exchange } {
+    http.call_exchange(http.TestReq.post("/v1/chat/completions")
+        .body_json(r#"{"model":"smart","messages":[]}"#))
+}
+
+@tag("native")
+test "OAuth inference retries one 401 and publishes a redacted event when a later grant is revoked" {
+    let config = oauth_route_fixture()?
+    let rt = RouterRuntime.from_config(config)
+    let rt_q = RouterRuntime.share(rt)
+    let feed = arahkan.quota.compiled_in_limit_feed()
+    provide {
+        std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(), OAuthRuntime.Live(config), OAuthLogin.Off,
+        arahkan.ledger.QuotaStore.Memory(), WidgetSnapshotSink.Memory(), http.SseHub.None,
+        QuotaRuntime.Live(config, move rt_q, feed), GatewayExchangeWithRuntime(config, move rt),
+    } {
+        std.sys.Clock.Test.set_step(std.time.nanos(0))
+        seed_primary_oauth(wall_ms() + 3_600_000)?
+        SecretStore.put("vault:backup", arahkan.domain.SecretBytes.from_str("backup-key"))?
+        SecretStore.put("vault:control", arahkan.domain.SecretBytes.from_str("control-key"))?
+
+        script_inference("initial-access", 401)
+        script_refresh(200, ROTATED_REPLY)
+        script_inference("rotated-access", 200)
+        assert request_oauth_route().status == 200
+        assert UpstreamTransportCtrl.recorded_requests().len() == 3
+
+        let snapshot = http.call_exchange(http.TestReq.get("/api/v1/events").bearer("control-key"))
+        let first_line = snapshot.body_text()?.lines()[0]
+        let cursor = first_line[4..].clone()
+        script_inference("rotated-access", 401)
+        script_refresh(400, r#"{"error":"invalid_grant"}"#)
+        script_inference("backup-key", 200)
+        assert request_oauth_route().status == 200
+        assert OAuthRuntime.needs_reauth("primary")
+
+        script_inference("backup-key", 200)
+        assert request_oauth_route().status == 200
+        assert UpstreamTransportCtrl.recorded_requests().len() == 7
+        let replayed = http.call_exchange(http.TestReq.get("/api/v1/events").bearer("control-key").header("Last-Event-ID", cursor))
+        let events = replayed.body_text()?
+        assert events.split("event: account.needs_reauth").len() == 2
+        assert events.contains("Upstream Account")
+        assert !events.contains("Private account label")
+        assert !events.contains("rotated-access")
+        assert !events.contains("rotated-refresh")
+        let snapshot_response = http.call_exchange(http.TestReq.get("/api/v1/snapshot").bearer("control-key"))
+        let current = snapshot_response.json<arahkan.quota.SnapshotV1>()?
+        assert current.needs_reauth.len() == 1
+        assert current.needs_reauth[0].account_id == "primary"
+        assert current.needs_reauth[0].label == "Upstream Account"
+        std.sys.Clock.Test.advance(std.time.seconds(5))
+        QuotaRuntime.flush_due()
+        let .Some(widget_bytes) = WidgetSnapshotSinkCtrl.last_snapshot() else { assert false; return }
+        let widget = std.json.decode_bytes<arahkan.quota.SnapshotV1>(widget_bytes)?
+        assert widget.needs_reauth == current.needs_reauth
+    }
+}

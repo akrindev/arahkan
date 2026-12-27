@@ -95,6 +95,9 @@ pub fn load_env_and_file_env_secrets(
     for acct in config.accounts {
         if acct.enabled {
             let _ = refs.insert(acct.secret_ref.clone())
+            if acct.oauth is .Some(oauth) && oauth.client_secret_ref is .Some(reference) {
+                let _ = refs.insert(reference.clone())
+            }
         }
     }
     for secret_ref in refs.items_view() {

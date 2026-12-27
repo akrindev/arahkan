@@ -1,0 +1,17 @@
+namespace arahkan.tls_ffi
+
+@tag("native")
+test "AWS-LC computes the RFC 7636 S256 challenge and generates independent verifier and state" {
+    provide { TlsFfi, OAuthCrypto.AwsLc } {
+        let sample = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+        assert pkce_challenge(sample)? == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        let proof = arahkan.gateway.OAuthCrypto.new_proof()?
+        let arahkan.gateway.OAuthProof { verifier, state, challenge } = move proof
+        defer arahkan.gateway.zeroize_oauth_text(move verifier)
+        defer arahkan.gateway.zeroize_oauth_text(move state)
+        assert verifier.len() == 43
+        assert verifier != state
+        assert state.len() == 43
+        assert challenge == pkce_challenge(verifier)?
+    }
+}
