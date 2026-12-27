@@ -16,16 +16,26 @@ pub struct LimitFeedWindowDef {
 pub struct LimitFeedModel {
     pub model_id: str
     pub max_context_tokens: u64 = 0
+    pub capabilities: Option<LimitFeedCapabilities> = .None
     pub input_usd_per_million: str = "0"
     pub output_usd_per_million: str = "0"
     pub cached_input_usd_per_million: str = "0"
     pub windows: Vec<LimitFeedWindowDef> = []
 }
 
+@derive(Copy, Eq, Show, std.Json)
+pub struct LimitFeedCapabilities {
+    pub tools: bool = false
+    pub vision: bool = false
+    pub structured_output: bool = false
+    pub reasoning: bool = false
+}
+
 @derive(Eq, Show, std.Json)
 pub struct LimitFeedProvider {
     pub provider_id: str
     pub display_name: str
+    pub quota_headers: Option<arahkan.domain.QuotaHeaderParser> = .None
     pub models: Vec<LimitFeedModel> = []
 }
 
@@ -42,9 +52,10 @@ pub struct LimitFeedV1 {
 priv fn metadata_key(parent: str, key: str) -> bool {
     match parent {
         "" => key == "schema_version" || key == "updated_at_ms" || key == "etag" || key == "providers"
-        "providers" => key == "provider_id" || key == "display_name" || key == "models"
-        "models" => key == "model_id" || key == "max_context_tokens" || key == "windows"
+        "providers" => key == "provider_id" || key == "display_name" || key == "models" || key == "quota_headers"
+        "models" => key == "model_id" || key == "max_context_tokens" || key == "windows" || key == "capabilities"
             || key == "input_usd_per_million" || key == "output_usd_per_million" || key == "cached_input_usd_per_million"
+        "capabilities" => key == "tools" || key == "vision" || key == "structured_output" || key == "reasoning"
         "windows" => key == "scope" || key == "metric" || key == "kind" || key == "period_sec" || key == "limit_units"
         _ => false
     }
@@ -63,6 +74,10 @@ priv fn validate_metadata(input: std.json.Cursor, parent: str) fails { std.json.
             loop {
                 let .Some(child) = children.next_elem()? else { break }
                 validate_metadata(child, key)?
+            }
+        } else if key == "capabilities" {
+            if !(field.value.kind()? is .Null) {
+                validate_metadata(field.value, key)?
             }
         } else if field.value.kind()? is .Object {
             // std.Json additionally accepts a wrapped unit variant {"Name":{}}.
@@ -110,10 +125,12 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
             LimitFeedProvider {
                 provider_id: "openai",
                 display_name: "OpenAI",
+                quota_headers: .Some(.OpenAi),
                 models: [
                     LimitFeedModel {
                         model_id: "gpt-4.1",
                         max_context_tokens: 1_047_576,
+                        capabilities: .Some(LimitFeedCapabilities { tools: true, vision: true, structured_output: true }),
                         input_usd_per_million: "2.00",
                         output_usd_per_million: "8.00",
                         cached_input_usd_per_million: "0.50",
@@ -125,6 +142,7 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                     LimitFeedModel {
                         model_id: "gpt-4.1-mini",
                         max_context_tokens: 1_047_576,
+                        capabilities: .Some(LimitFeedCapabilities { tools: true, vision: true, structured_output: true }),
                         input_usd_per_million: "0.40",
                         output_usd_per_million: "1.60",
                         cached_input_usd_per_million: "0.10",
@@ -136,6 +154,7 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                     LimitFeedModel {
                         model_id: "gpt-4o",
                         max_context_tokens: 128_000,
+                        capabilities: .Some(LimitFeedCapabilities { tools: true, vision: true, structured_output: true }),
                         input_usd_per_million: "2.50",
                         output_usd_per_million: "10.00",
                         cached_input_usd_per_million: "1.25",
@@ -149,10 +168,12 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
             LimitFeedProvider {
                 provider_id: "anthropic",
                 display_name: "Anthropic",
+                quota_headers: .Some(.Anthropic),
                 models: [
                     LimitFeedModel {
                         model_id: "claude-sonnet-4",
                         max_context_tokens: 200_000,
+                        capabilities: .Some(LimitFeedCapabilities { tools: true, vision: true, reasoning: true }),
                         input_usd_per_million: "3.00",
                         output_usd_per_million: "15.00",
                         cached_input_usd_per_million: "0.30",
@@ -165,6 +186,7 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                     LimitFeedModel {
                         model_id: "claude-3-5-haiku",
                         max_context_tokens: 200_000,
+                        capabilities: .Some(LimitFeedCapabilities { tools: true }),
                         input_usd_per_million: "0.80",
                         output_usd_per_million: "4.00",
                         cached_input_usd_per_million: "0.08",
@@ -182,6 +204,9 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                     LimitFeedModel {
                         model_id: "gemini-2.5-pro",
                         max_context_tokens: 1_048_576,
+                        capabilities: .Some(LimitFeedCapabilities {
+                            tools: true, vision: true, structured_output: true, reasoning: true,
+                        }),
                         input_usd_per_million: "1.25",
                         output_usd_per_million: "10.00",
                         cached_input_usd_per_million: "0.3125",
@@ -193,6 +218,9 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                     LimitFeedModel {
                         model_id: "gemini-2.5-flash",
                         max_context_tokens: 1_048_576,
+                        capabilities: .Some(LimitFeedCapabilities {
+                            tools: true, vision: true, structured_output: true, reasoning: true,
+                        }),
                         input_usd_per_million: "0.15",
                         output_usd_per_million: "0.60",
                         cached_input_usd_per_million: "0.0375",
@@ -275,10 +303,21 @@ priv fn merge_provider(mut target: Vec<LimitFeedProvider>, incoming: LimitFeedPr
         return
     }
     let existing_prov = target[pidx].clone()
+    existing_prov.display_name = incoming.display_name.clone()
+    if incoming.quota_headers is .Some(parser) {
+        existing_prov.quota_headers = .Some(parser)
+    }
     for model in incoming.models {
         match find_model_idx(existing_prov.models, model.model_id) {
             .Some(midx) => {
-                existing_prov.models[midx] = model.clone()
+                let merged = model.clone()
+                if merged.capabilities.is_none() {
+                    merged.capabilities = existing_prov.models[midx].capabilities
+                }
+                if merged.max_context_tokens == 0 {
+                    merged.max_context_tokens = existing_prov.models[midx].max_context_tokens
+                }
+                existing_prov.models[midx] = merged
             }
             .None => {
                 existing_prov.models.push(model.clone())
@@ -288,21 +327,39 @@ priv fn merge_provider(mut target: Vec<LimitFeedProvider>, incoming: LimitFeedPr
     target[pidx] = existing_prov
 }
 
+priv fn ensure_provider(mut providers: Vec<LimitFeedProvider>, id: str) -> u64 {
+    if find_provider_idx(providers, id) is .Some(i) {
+        return i
+    }
+    let index = providers.len()
+    providers.push(LimitFeedProvider { provider_id: id.clone(), display_name: id.clone() })
+    index
+}
+
+priv fn apply_local_provider(mut providers: Vec<LimitFeedProvider>, local: arahkan.domain.ProviderConfig) {
+    let index = ensure_provider(mut providers, local.id)
+    if local.quota_headers is .Some(parser) {
+        providers[index].quota_headers = .Some(parser)
+    }
+    if local.models.is_empty() {
+        return
+    }
+    let models: Vec<LimitFeedModel> = Vec.with_capacity(local.models.len())
+    for model_id in local.models {
+        if find_model_idx(providers[index].models, model_id) is .Some(model_index) {
+            models.push(providers[index].models[model_index].clone())
+        } else {
+            models.push(LimitFeedModel { model_id: model_id.clone() })
+        }
+    }
+    providers[index].models = move models
+}
+
 priv fn apply_local_override(
     mut providers: Vec<LimitFeedProvider>,
     ov: arahkan.domain.LimitOverrideConfig,
 ) fails { Error } {
-    let pidx = match find_provider_idx(providers, ov.provider_id) {
-        .Some(i) => i
-        .None => {
-            providers.push(LimitFeedProvider {
-                provider_id: ov.provider_id.clone(),
-                display_name: ov.provider_id.clone(),
-                models: [],
-            })
-            providers.len() - 1
-        }
-    }
+    let pidx = ensure_provider(mut providers, ov.provider_id)
     let prov = providers[pidx].clone()
     let midx = match find_model_idx(prov.models, ov.model_id) {
         .Some(i) => i
@@ -369,6 +426,7 @@ pub fn resolve_limit_feed(
     compiled: LimitFeedV1,
     cached_remote: Option<LimitFeedV1>,
     local_overrides: [arahkan.domain.LimitOverrideConfig],
+    local_providers: [arahkan.domain.ProviderConfig] = [],
 ) -> LimitFeedV1 fails { Error } {
     let resolved = compiled.clone()
     if cached_remote is .Some(rem) {
@@ -382,20 +440,33 @@ pub fn resolve_limit_feed(
             merge_provider(mut resolved.providers, prov)
         }
     }
+    for provider in local_providers {
+        apply_local_provider(mut resolved.providers, provider)
+    }
     for ov in local_overrides {
         apply_local_override(mut resolved.providers, ov)?
     }
     resolved
 }
 
-pub fn find_feed_model(feed: LimitFeedV1, provider_id: str, model_id: str) -> Option<view LimitFeedModel> from { feed } {
+pub fn find_feed_provider(feed: LimitFeedV1, provider_id: str) -> Option<view LimitFeedProvider> from { feed } {
     let .Some(pidx) = find_provider_idx(feed.providers, provider_id) else {
         return .None
     }
-    let .Some(midx) = find_model_idx(feed.providers[pidx].models, model_id) else {
+    feed.providers.get_view(pidx)
+}
+
+pub fn find_quota_header_parser(feed: LimitFeedV1, provider_id: str) -> Option<arahkan.domain.QuotaHeaderParser> {
+    let .Some(provider) = find_feed_provider(feed, provider_id) else { return .None }
+    provider.quota_headers
+}
+
+pub fn find_feed_model(feed: LimitFeedV1, provider_id: str, model_id: str) -> Option<view LimitFeedModel> from { feed } {
+    let .Some(provider) = find_feed_provider(feed, provider_id) else { return .None }
+    let .Some(midx) = find_model_idx(provider.models, model_id) else {
         return .None
     }
-    feed.providers[pidx].models.get_view(midx)
+    provider.models.get_view(midx)
 }
 
 pub fn find_model_pricing(feed: LimitFeedV1, provider_id: str, model_id: str) -> Option<ModelPricing> {

@@ -450,17 +450,22 @@ pub fn EngineState.reconcile_live_headers(
     headers: [arahkan.domain.HeaderPair],
     usage: arahkan.domain.TokenUsage,
     now_ms: u64,
+    parser: Option<arahkan.domain.QuotaHeaderParser> = .None,
 ) -> Option<u64> {
     let _ = s.tick_staleness_and_resets_changed(now_ms)
     s.record_optimistic_usage(account_id, target_model, usage, now_ms)
     let idx = account_index(mut s, account_id)
     let accounts: [Vec<Window>] = s.accounts.values_view_mut()
-    apply_header(mut accounts[idx], provider_id, account_id, target_model, .Requests, headers, "x-ratelimit-", "-requests", now_ms)
-    apply_header(mut accounts[idx], provider_id, account_id, target_model, .Tokens, headers, "x-ratelimit-", "-tokens", now_ms)
-    apply_header(mut accounts[idx], provider_id, account_id, target_model, .Requests, headers, "anthropic-ratelimit-requests-", "", now_ms)
-    apply_header(mut accounts[idx], provider_id, account_id, target_model, .Tokens, headers, "anthropic-ratelimit-tokens-", "", now_ms)
-    apply_header(mut accounts[idx], provider_id, account_id, target_model, .InputTokens, headers, "anthropic-ratelimit-input-tokens-", "", now_ms)
-    apply_header(mut accounts[idx], provider_id, account_id, target_model, .OutputTokens, headers, "anthropic-ratelimit-output-tokens-", "", now_ms)
+    if parser.is_none() || parser is .Some(.OpenAi) {
+        apply_header(mut accounts[idx], provider_id, account_id, target_model, .Requests, headers, "x-ratelimit-", "-requests", now_ms)
+        apply_header(mut accounts[idx], provider_id, account_id, target_model, .Tokens, headers, "x-ratelimit-", "-tokens", now_ms)
+    }
+    if parser.is_none() || parser is .Some(.Anthropic) {
+        apply_header(mut accounts[idx], provider_id, account_id, target_model, .Requests, headers, "anthropic-ratelimit-requests-", "", now_ms)
+        apply_header(mut accounts[idx], provider_id, account_id, target_model, .Tokens, headers, "anthropic-ratelimit-tokens-", "", now_ms)
+        apply_header(mut accounts[idx], provider_id, account_id, target_model, .InputTokens, headers, "anthropic-ratelimit-input-tokens-", "", now_ms)
+        apply_header(mut accounts[idx], provider_id, account_id, target_model, .OutputTokens, headers, "anthropic-ratelimit-output-tokens-", "", now_ms)
+    }
     let _ = status
     numeric_header(headers, "retry-after").map { move secs => secs.saturating_mul(1000) }
 }

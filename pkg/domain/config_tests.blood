@@ -459,3 +459,67 @@ model_id = "m"
         assert (try parse_config("[budgets]\nglobal_monthly_usd = \"${invalid}\"")).is_err()
     }
 }
+
+test "Provider configuration keeps OAuth account overrides local and requires distinct writable bundles" {
+    let source = r#"
+[gateway]
+privacy_mode = true
+control_secret_ref = "vault:control"
+
+[[providers]]
+id = "issuer"
+dialect = "anthropic_messages"
+base_url = "https://api.example"
+models = ["custom-model"]
+quota_headers = "anthropic"
+
+[providers.oauth]
+token_url = "https://issuer.example/token"
+device_url = "https://issuer.example/device"
+client_id = "public-client"
+scopes = ["read"]
+
+[[accounts]]
+id = "first"
+provider = "issuer"
+secret_ref = "vault:first"
+label = "Example account"
+
+[accounts.oauth]
+client_id = "custom-client"
+client_secret_ref = "env:OAUTH_CLIENT_TEST"
+scopes = ["predict"]
+
+[[accounts]]
+id = "second"
+provider = "issuer"
+secret_ref = "vault:second"
+
+[accounts.oauth]
+
+[[accounts]]
+id = "default"
+provider = "openai"
+secret_ref = "vault:openai"
+
+[[accounts]]
+id = "google"
+provider = "gemini"
+secret_ref = "vault:gemini"
+"#
+    let cfg = parse_config(source)?
+    assert cfg.privacy_mode
+    assert cfg.accounts[0].display_label(cfg.privacy_mode) == "Upstream Account"
+    assert cfg.accounts[0].display_label(false) == "Example account"
+    assert cfg.accounts[0].oauth is .Some(first) && first.scopes == .Some(["predict"])
+    assert cfg.accounts[1].oauth is .Some(second) && second.client_id.is_none()
+    assert cfg.providers[0].models == ["custom-model"]
+    assert cfg.providers[0].quota_headers == .Some(.Anthropic)
+    assert cfg.find_provider("openai") is .Some(openai) && openai.base_url == "https://api.openai.com"
+    assert cfg.find_provider("gemini") is .Some(gemini) && gemini.auth_kind == .XGoogApiKey
+    assert (try parse_config(source.replace("vault:second", "vault:first"))).is_err()
+    assert (try parse_config(source.replace("vault:second", "env:READ_ONLY"))).is_err()
+    assert (try parse_config(source.replace("env:OAUTH_CLIENT_TEST", "vault:second"))).is_err()
+    assert (try parse_config(source.replace("https://api.example", "http://api.example"))).is_err()
+    assert (try parse_config(source.replace("https://issuer.example/token", "http://issuer.example/token"))).is_err()
+}

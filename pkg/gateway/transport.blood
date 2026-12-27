@@ -21,6 +21,7 @@ pub linear enum UpstreamAuth {
     None
     Bearer { secret: arahkan.domain.SecretBytes }
     XApiKey { secret: arahkan.domain.SecretBytes }
+    XGoogApiKey { secret: arahkan.domain.SecretBytes }
 }
 
 pub fn UpstreamAuth.none() -> UpstreamAuth {
@@ -31,7 +32,7 @@ pub fn UpstreamAuth.zeroize(move auth: UpstreamAuth) {
     match move auth {
         .None => ()
         .Bearer { secret } => arahkan.domain.SecretBytes.zeroize(move secret)
-        .XApiKey { secret } => arahkan.domain.SecretBytes.zeroize(move secret)
+        .XApiKey { secret } | .XGoogApiKey { secret } => arahkan.domain.SecretBytes.zeroize(move secret)
     }
 }
 
@@ -40,6 +41,7 @@ pub fn UpstreamAuth.kind(auth: UpstreamAuth) -> arahkan.domain.AuthKind {
         .None => .None
         .Bearer { .. } => .Bearer
         .XApiKey { .. } => .XApiKey
+        .XGoogApiKey { .. } => .XGoogApiKey
     }
 }
 
@@ -48,16 +50,18 @@ pub fn UpstreamAuth.matches_bytes(auth: UpstreamAuth, expected_kind: arahkan.dom
         .None => expected_kind is .None && expected_secret.is_empty()
         .Bearer { secret } => expected_kind is .Bearer && secret.as_bytes() == expected_secret
         .XApiKey { secret } => expected_kind is .XApiKey && secret.as_bytes() == expected_secret
+        .XGoogApiKey { secret } => expected_kind is .XGoogApiKey && secret.as_bytes() == expected_secret
     }
 }
 
-// Non-secret outgoing upstream request metadata (safe to inspect and record in tests).
+// Outgoing upstream request. OAuth form bodies are sensitive and omitted from recordings.
 @derive(Eq)
 pub struct UpstreamRequest {
     pub method: http.Method
     pub url: str
     pub headers: Vec<arahkan.domain.HeaderPair>
     pub body: Vec<u8>
+    pub sensitive_body: bool = false
     pub connect_timeout_ms: u64 = arahkan.domain.DEFAULT_CONNECT_TIMEOUT_MS
     pub idle_timeout_ms: u64 = arahkan.domain.DEFAULT_IDLE_TIMEOUT_MS
 }
@@ -301,7 +305,7 @@ pub layer UpstreamTransport.Memory(): UpstreamTransport, UpstreamTransportCtrl {
                     method: req.method,
                     url: req.url.clone(),
                     headers: req.headers.clone(),
-                    body: req.body.clone(),
+                    body: if req.sensitive_body { [] } else { req.body.clone() },
                     auth_kind,
                     auth_matched: false,
                 })
@@ -318,7 +322,7 @@ pub layer UpstreamTransport.Memory(): UpstreamTransport, UpstreamTransportCtrl {
                 method: req.method,
                 url: req.url.clone(),
                 headers: req.headers.clone(),
-                body: req.body.clone(),
+                body: if req.sensitive_body { [] } else { req.body.clone() },
                 auth_kind,
                 auth_matched: matched,
             })
@@ -519,6 +523,11 @@ priv fn is_transport_managed_header(name: str) -> bool {
         || name.eq_ignore_ascii_case("transfer-encoding")
         || name.eq_ignore_ascii_case("authorization")
         || name.eq_ignore_ascii_case("x-api-key")
+        || name.eq_ignore_ascii_case("x-goog-api-key")
+}
+
+priv fn api_key_header(auth: UpstreamAuth) -> str {
+    if auth is .XGoogApiKey { "x-goog-api-key" } else { "x-api-key" }
 }
 
 priv fn build_http1_request(
@@ -562,12 +571,13 @@ priv fn build_http1_request(
             wire.push_bytes(secret.as_bytes())
             wire.push_str("\r\n")
         }
-        .XApiKey { secret } => {
+        .XApiKey { secret } | .XGoogApiKey { secret } => {
             if !secret.is_valid_header_value() {
                 zeroize_bytes_buf(mut wire)
                 fail .InvalidHeader
             }
-            wire.push_str("x-api-key: ")
+            wire.push_str(api_key_header(auth))
+            wire.push_str(": ")
             wire.push_bytes(secret.as_bytes())
             wire.push_str("\r\n")
         }
@@ -1048,12 +1058,12 @@ priv fn build_h2_request_fields(
                 never_index: true,
             })
         }
-        .XApiKey { secret } => {
+        .XApiKey { secret } | .XGoogApiKey { secret } => {
             if !secret.is_valid_header_value() {
                 fail .InvalidHeader
             }
             fields.push(http.H2Field {
-                name: std.bytes.of_str("x-api-key"),
+                name: std.bytes.of_str(api_key_header(auth)),
                 value: secret.as_bytes().to_vec(),
                 never_index: true,
             })
@@ -1123,15 +1133,15 @@ priv fn compact_pending(mut pending: std.bytes.Bytes, off: u64) -> std.bytes.Byt
 
 priv fn flush_tls_out(mut session: TlsSession, mut out: std.bytes.Bytes) needs { TlsTransport } fails { TransportError } {
     if out.len() > 0 {
+        defer {
+            zeroize_bytes_buf(mut out)
+            out.clear()
+        }
         try {
             TlsTransport.write_all(mut session, out.view_of())?
         } catch {
-            err => {
-                out.clear()
-                fail .TlsFailed { err }
-            }
+            err => fail .TlsFailed { err }
         }
-        out.clear()
     }
 }
 

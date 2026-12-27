@@ -18,6 +18,7 @@ pub struct ResolvedTarget {
     pub extra_headers: Vec<arahkan.domain.HeaderPair>
     pub account_id: str
     pub secret_ref: str
+    pub oauth: bool = false
     pub model_id: str
     pub priority: u32
     pub weight: u32 = 1
@@ -29,6 +30,31 @@ pub struct ResolvedTarget {
 priv struct RankedTarget {
     priv order_idx: u64
     priv target: ResolvedTarget
+}
+
+priv fn resolved_target(
+    name: str,
+    target: arahkan.domain.RouteTargetConfig,
+    account: arahkan.domain.UpstreamAccountConfig,
+    provider: arahkan.domain.ProviderConfig,
+) -> ResolvedTarget {
+    ResolvedTarget {
+        route_name: name.clone(),
+        provider_id: provider.id.clone(),
+        dialect: provider.dialect,
+        base_url: provider.base_url.clone(),
+        auth_kind: provider.auth_kind,
+        extra_headers: provider.extra_headers.clone(),
+        account_id: account.id.clone(),
+        secret_ref: if account.oauth.is_some() { "" } else { account.secret_ref.clone() },
+        oauth: account.oauth.is_some(),
+        model_id: target.model_id.clone(),
+        priority: target.priority,
+        weight: target.weight,
+        is_free_tier: target.is_free_tier,
+        cost_per_million_micro_usd: target.cost_per_million_micro_usd,
+        capabilities: target.capabilities,
+    }
 }
 
 pub fn is_same_dialect(client_dialect: arahkan.domain.Dialect, target: ResolvedTarget) -> bool {
@@ -56,22 +82,7 @@ pub fn resolve_route_targets(
         }
         ranked.push(RankedTarget {
             order_idx: i,
-            target: ResolvedTarget {
-                route_name: route.name.clone(),
-                provider_id: prov.id.clone(),
-                dialect: prov.dialect,
-                base_url: prov.base_url.clone(),
-                auth_kind: prov.auth_kind,
-                extra_headers: prov.extra_headers.clone(),
-                account_id: acct.id.clone(),
-                secret_ref: acct.secret_ref.clone(),
-                model_id: rt.model_id.clone(),
-                priority: rt.priority,
-                weight: rt.weight,
-                is_free_tier: rt.is_free_tier,
-                cost_per_million_micro_usd: rt.cost_per_million_micro_usd,
-                capabilities: rt.capabilities,
-            },
+            target: resolved_target(route.name, rt, acct, prov),
         })
     }
     if ranked.is_empty() {

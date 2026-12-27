@@ -103,6 +103,7 @@ pub shareable extern service TlsFfi {
         info: [u8],
         mut out: [u8],
     ) -> i32 = "arahkan_hkdf_sha256"
+    fn sha256(input: [u8], mut out: [u8]) -> i32 = "arahkan_tls_sha256"
     fn random_bytes(mut out: [u8]) -> i32 = "arahkan_random_bytes"
 }
 

@@ -81,7 +81,7 @@ priv fn take_flight(
     found
 }
 
-pub layer GatewayApp(config: arahkan.domain.GatewayConfig): http.App needs { UpstreamTransport, SecretStore, std.sys.Clock, QuotaRuntime } {
+pub layer GatewayApp(config: arahkan.domain.GatewayConfig): http.App needs { UpstreamTransport, SecretStore, std.sys.Clock, QuotaRuntime, OAuthRuntime } {
     let runtime: RouterRuntime = RouterRuntime.from_config(config)
     defer RouterRuntime.release(move runtime)
 
@@ -109,7 +109,7 @@ pub layer GatewayApp(config: arahkan.domain.GatewayConfig): http.App needs { Ups
 pub layer GatewayExchangeWithRuntime(
     config: arahkan.domain.GatewayConfig,
     move runtime: RouterRuntime,
-): http.Exchange needs { UpstreamTransport, SecretStore, std.sys.Clock, QuotaRuntime } {
+): http.Exchange needs { UpstreamTransport, SecretStore, std.sys.Clock, QuotaRuntime, OAuthRuntime, OAuthLogin } {
     let flights: std.sync.Mutex<Vec<FlightEntry>> = std.sync.Mutex.new(Vec.new_linear<FlightEntry>())
     defer release_flights(move flights)
     defer RouterRuntime.release(move runtime)
@@ -123,6 +123,7 @@ pub layer GatewayExchangeWithRuntime(
         b.add(.Post, "/v1/messages", 5)?
         b.add(.Get, "/api/v1/snapshot", 6)?
         b.add(.Get, "/api/v1/events", 7)?
+        b.add(.Post, "/api/v1/oauth", 8)?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -132,6 +133,9 @@ pub layer GatewayExchangeWithRuntime(
         let path = std.text.from_utf8_slice(req.path()) ?? ""
         if path == "/api/v1/snapshot" || path == "/api/v1/events" {
             return QuotaRuntime.control(meta, req)
+        }
+        if path == "/api/v1/oauth" {
+            return .Reply(OAuthLogin.control(req))
         }
         let now_ms = wall_ms()
         match begin_request_with_runtime(config, .Some(RouterRuntime.share(runtime)), now_ms, req.method(), path, req.body_bytes()) {
@@ -203,7 +207,7 @@ pub layer GatewayExchangeWithRuntime(
 
 // Incremental HTTP/1.1 Gateway server exchange: replies synchronously for buffered JSON endpoints
 // and streams SSE responses chunk-by-chunk via `http.Outcome.Pull` without whole-stream buffering.
-pub layer GatewayExchange(config: arahkan.domain.GatewayConfig): http.Exchange needs { UpstreamTransport, SecretStore, std.sys.Clock, QuotaRuntime } {
+pub layer GatewayExchange(config: arahkan.domain.GatewayConfig): http.Exchange needs { UpstreamTransport, SecretStore, std.sys.Clock, QuotaRuntime, OAuthRuntime, OAuthLogin } {
     let runtime: RouterRuntime = RouterRuntime.from_config(config)
     let flights: std.sync.Mutex<Vec<FlightEntry>> = std.sync.Mutex.new(Vec.new_linear<FlightEntry>())
     defer release_flights(move flights)
@@ -218,6 +222,7 @@ pub layer GatewayExchange(config: arahkan.domain.GatewayConfig): http.Exchange n
         b.add(.Post, "/v1/messages", 5)?
         b.add(.Get, "/api/v1/snapshot", 6)?
         b.add(.Get, "/api/v1/events", 7)?
+        b.add(.Post, "/api/v1/oauth", 8)?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -227,6 +232,9 @@ pub layer GatewayExchange(config: arahkan.domain.GatewayConfig): http.Exchange n
         let path = std.text.from_utf8_slice(req.path()) ?? ""
         if path == "/api/v1/snapshot" || path == "/api/v1/events" {
             return QuotaRuntime.control(meta, req)
+        }
+        if path == "/api/v1/oauth" {
+            return .Reply(OAuthLogin.control(req))
         }
         let now_ms = wall_ms()
         match begin_request_with_runtime(config, .Some(RouterRuntime.share(runtime)), now_ms, req.method(), path, req.body_bytes()) {

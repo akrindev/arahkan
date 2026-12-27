@@ -238,6 +238,7 @@ priv fn is_gateway_managed_request_header(name: str) -> bool {
         || name.eq_ignore_ascii_case("accept")
         || name.eq_ignore_ascii_case("authorization")
         || name.eq_ignore_ascii_case("x-api-key")
+        || name.eq_ignore_ascii_case("x-goog-api-key")
 }
 
 priv fn build_upstream_headers(
@@ -285,14 +286,65 @@ priv fn resolve_upstream_auth(
             }
             .Bearer { secret: move secret }
         }
-        .XApiKey => {
+        .XApiKey | .XGoogApiKey => {
             let secret = SecretStore.get(secret_ref)?
             if !secret.is_valid_header_value() {
                 arahkan.domain.SecretBytes.zeroize(move secret)
                 fail .InvalidRef
             }
-            .XApiKey { secret: move secret }
+            if kind is .XGoogApiKey { .XGoogApiKey { secret: move secret } } else { .XApiKey { secret: move secret } }
         }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum AccountRequestError {
+    Credential
+    OAuthRejected
+    Transport { err: TransportError }
+}
+
+priv fn open_oauth_request(
+    req: UpstreamRequest,
+    account_id: str,
+    now_ms: u64,
+) -> UpstreamStream needs { OAuthRuntime, UpstreamTransport } fails { AccountRequestError } {
+    let rejected_generation: Option<u64> = .None
+    for attempt in 0..2 {
+        let credential = OAuthRuntime.access(account_id, now_ms, rejected_generation) catch {
+            _ => fail .Credential
+        }
+        let OAuthCredential { secret, generation } = move credential
+        let stream = UpstreamTransport.open(req, .Bearer { secret: move secret }) catch {
+            err => fail .Transport { err }
+        }
+        if stream.head.status != 401 {
+            return move stream
+        }
+        UpstreamTransport.close(move stream)
+        if attempt == 0 {
+            rejected_generation = .Some(generation)
+        }
+    }
+    fail .OAuthRejected
+}
+
+priv fn open_account_request(
+    req: UpstreamRequest,
+    account_id: str,
+    secret_ref: str,
+    auth_kind: arahkan.domain.AuthKind,
+    oauth: bool,
+    now_ms: u64,
+) -> UpstreamStream needs { OAuthRuntime, SecretStore, UpstreamTransport } fails { AccountRequestError } {
+    if oauth {
+        return open_oauth_request(req, account_id, now_ms)?
+    }
+    let auth = resolve_upstream_auth(auth_kind, secret_ref) catch {
+        _ => fail .Credential
+    }
+    UpstreamTransport.open(req, move auth) catch {
+        err => fail .Transport { err }
     }
 }
 
@@ -664,7 +716,8 @@ priv fn attempt_target(
     body: [u8],
     connect_timeout_ms: u64,
     idle_timeout_ms: u64,
-) -> TargetAttempt needs { UpstreamTransport, SecretStore } {
+    now_ms: u64,
+) -> TargetAttempt needs { UpstreamTransport, SecretStore, OAuthRuntime } {
     let is_embeddings = clean_path == "/v1/embeddings"
     let same_dialect = arahkan.router.is_same_dialect(client_dialect, target)
     if is_embeddings && !same_dialect {
@@ -713,23 +766,6 @@ priv fn attempt_target(
         move translated.body
     }
 
-    let auth = try {
-        resolve_upstream_auth(target.auth_kind, target.secret_ref)?
-    } catch {
-        err => {
-            return .PreFirstByteFailure {
-                response: client_error_response(
-                    client_dialect,
-                    503,
-                    "server_error",
-                    "credential_unavailable",
-                    "Upstream Account '${target.account_id}' credential could not be resolved ($err)",
-                ),
-                failure: .Some(.AuthFailure),
-            }
-        }
-    }
-
     let upstream_path = if same_dialect {
         clean_path.clone()
     } else {
@@ -745,9 +781,26 @@ priv fn attempt_target(
     }
 
     let stream = try {
-        UpstreamTransport.open(upstream_req, move auth)?
+        open_account_request(upstream_req, target.account_id, target.secret_ref, target.auth_kind, target.oauth, now_ms)?
     } catch {
-        err => {
+        AccountRequestError.Credential | AccountRequestError.OAuthRejected => {
+            let failure: Option<arahkan.router.FailureKind> = if target.oauth && OAuthRuntime.needs_reauth(target.account_id) {
+                .None
+            } else {
+                .Some(.AuthFailure)
+            }
+            return .PreFirstByteFailure {
+                response: client_error_response(
+                    client_dialect,
+                    503,
+                    "server_error",
+                    "credential_unavailable",
+                    "Upstream Account credential is unavailable",
+                ),
+                failure,
+            }
+        }
+        AccountRequestError.Transport { err } => {
             return .PreFirstByteFailure {
                 response: client_error_response(
                     client_dialect,
@@ -1096,7 +1149,7 @@ priv fn handle_inference_stateless(
     method: http.Method,
     clean_path: str,
     body: [u8],
-) -> Decision needs { UpstreamTransport, SecretStore } {
+) -> Decision needs { UpstreamTransport, SecretStore, OAuthRuntime } {
     let (meta, connect_timeout_ms, idle_timeout_ms, required_caps) = match prepare_inference(config, client_dialect, method, clean_path, body) {
         .Ok(v) => v
         .Err(resp) => return .Buffered(DispatchResult { response: move resp, observation: .None })
@@ -1113,7 +1166,7 @@ priv fn handle_inference_stateless(
     }
     let last_failure: Option<http.Response> = .None
     for target in move targets {
-        match attempt_target(move target, client_dialect, meta, clean_path, body, connect_timeout_ms, idle_timeout_ms) {
+        match attempt_target(move target, client_dialect, meta, clean_path, body, connect_timeout_ms, idle_timeout_ms, 0) {
             .Buffered { result, .. } => return .Buffered(result)
             .Streaming(active) => return .Streaming(move active)
             .PreFirstByteFailure { response, .. } => {
@@ -1152,7 +1205,7 @@ priv fn handle_inference_with_runtime(
     method: http.Method,
     clean_path: str,
     body: [u8],
-) -> Decision needs { UpstreamTransport, SecretStore, QuotaRuntime } {
+) -> Decision needs { UpstreamTransport, SecretStore, QuotaRuntime, OAuthRuntime } {
     let (meta, connect_timeout_ms, idle_timeout_ms, required_caps) = match prepare_inference(config, client_dialect, method, clean_path, body) {
         .Ok(v) => v
         .Err(resp) => return .Buffered(DispatchResult { response: move resp, observation: .None })
@@ -1179,6 +1232,7 @@ priv fn handle_inference_with_runtime(
     let last_failure: Option<http.Response> = .None
     let skipped_by_budget = false
     for target in move targets {
+        if target.oauth && OAuthRuntime.needs_reauth(target.account_id) { continue }
         match QuotaRuntime.check_budget_before_dispatch(target.account_id, now_ms) {
             .GlobalHardCapped => {
                 QuotaRuntime.record_limit_event(
@@ -1202,7 +1256,10 @@ priv fn handle_inference_with_runtime(
         if !rt.begin_probe(target.provider_id, target.account_id, target.model_id, now_ms) {
             continue
         }
-        let res = attempt_target(target.clone(), client_dialect, meta, clean_path, body, connect_timeout_ms, idle_timeout_ms)
+        let res = attempt_target(target.clone(), client_dialect, meta, clean_path, body, connect_timeout_ms, idle_timeout_ms, now_ms)
+        if target.oauth && OAuthRuntime.take_reauth_event(target.account_id) {
+            QuotaRuntime.account_needs_reauth(target.account_id)
+        }
         match move res {
             .Buffered { result, failure } => {
                 match failure {
@@ -1281,7 +1338,7 @@ pub fn begin_request_with_runtime(
     method: http.Method,
     request_path: str,
     body: [u8],
-) -> Decision needs { UpstreamTransport, SecretStore, QuotaRuntime } {
+) -> Decision needs { UpstreamTransport, SecretStore, QuotaRuntime, OAuthRuntime } {
     let clean_path = arahkan.protocol.strip_query(request_path).to_owned()
     match arahkan.protocol.classify_path(clean_path) {
         .Health => {
@@ -1337,7 +1394,7 @@ pub fn begin_request(
     method: http.Method,
     request_path: str,
     body: [u8],
-) -> Decision needs { UpstreamTransport, SecretStore } {
+) -> Decision needs { UpstreamTransport, SecretStore, OAuthRuntime } {
     let clean_path = arahkan.protocol.strip_query(request_path).to_owned()
     match arahkan.protocol.classify_path(clean_path) {
         .Health => match method {
@@ -1391,7 +1448,7 @@ pub fn dispatch_request_with_runtime(
     method: http.Method,
     request_path: str,
     body: [u8],
-) -> DispatchResult needs { UpstreamTransport, SecretStore, QuotaRuntime } {
+) -> DispatchResult needs { UpstreamTransport, SecretStore, QuotaRuntime, OAuthRuntime } {
     match begin_request_with_runtime(config, move rt_opt, now_ms, method, request_path, body) {
         .Buffered(result) => result
         .Streaming(active) => {
@@ -1411,7 +1468,7 @@ pub fn dispatch_request(
     method: http.Method,
     request_path: str,
     body: [u8],
-) -> DispatchResult needs { UpstreamTransport, SecretStore } {
+) -> DispatchResult needs { UpstreamTransport, SecretStore, OAuthRuntime } {
     match begin_request(config, method, request_path, body) {
         .Buffered(result) => result
         .Streaming(active) => collect_sse_stream(move active)

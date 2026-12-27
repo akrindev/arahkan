@@ -1,0 +1,309 @@
+namespace arahkan.gateway
+
+priv const OAUTH_REFRESH_LEAD_MS: u64 = 300_000
+priv const OAUTH_REFRESH_BACKOFF_MS: u64 = 15_000
+
+pub fn oauth_client(
+    config: arahkan.domain.GatewayConfig,
+    account_id: str,
+) -> OAuthClient fails { OAuthError } {
+    let .Some(account) = config.find_account(account_id) else { fail .NotConfigured }
+    if !account.enabled { fail .NotConfigured }
+    let .Some(overrides) = account.oauth else { fail .NotConfigured }
+    let .Some(provider) = config.find_provider(account.provider_id) else { fail .NotConfigured }
+    let .Some(oauth) = provider.oauth else { fail .NotConfigured }
+    if !(provider.auth_kind is .Bearer) || !provider.base_url.starts_with("https://") || account.secret_ref.is_empty() {
+        fail .InvalidClient
+    }
+    let client_id = overrides.client_id.clone() ?? oauth.client_id.clone()
+    if client_id.is_empty() { fail .InvalidClient }
+    OAuthClient {
+        token_url: oauth.token_url.clone(),
+        authorize_url: oauth.authorize_url.clone(),
+        device_url: oauth.device_url.clone(),
+        client_id,
+        client_secret_ref: overrides.client_secret_ref.clone(),
+        scopes: overrides.scopes.clone() ?? oauth.scopes.clone(),
+    }
+}
+
+pub linear struct OAuthCredential {
+    pub secret: arahkan.domain.SecretBytes
+    pub generation: u64
+}
+
+pub shareable service OAuthRuntime default OAuthRuntime.Off {
+    fn store(account_id: str, move bundle: OAuthTokenBundle) fails { OAuthError }
+    fn access(account_id: str, now_ms: u64, rejected_generation: Option<u64>) -> OAuthCredential fails { OAuthError }
+    fn needs_reauth(account_id: str) -> bool { false }
+    fn take_reauth_event(account_id: str) -> bool { false }
+    fn refresh_due(now_ms: u64) {}
+}
+
+pub layer OAuthRuntime.Off: OAuthRuntime {
+    fn store(_account_id: str, move bundle: OAuthTokenBundle) fails { OAuthError } {
+        OAuthTokenBundle.zeroize(move bundle)
+        fail .NotConfigured
+    }
+    fn access(_account_id: str, _now_ms: u64, _rejected_generation: Option<u64>) -> OAuthCredential fails { OAuthError } {
+        fail .NotConfigured
+    }
+}
+
+priv struct OAuthAccountState {
+    priv generation: u64 = 0
+    priv needs_reauth: bool = false
+    priv reauth_event: bool = false
+    priv next_refresh_ms: u64 = 0
+    priv next_attempt_ms: u64 = 0
+    priv last_rejected_generation: Option<u64> = .None
+    priv pending: Option<OAuthTokenBundle> = .None
+}
+
+priv linear struct OAuthAccountSlot {
+    priv account_id: str
+    priv secret_ref: str
+    priv client: OAuthClient
+    priv state: std.sync.Shared<std.sync.Mutex<OAuthAccountState>>
+}
+
+priv fn release_oauth_slots(move registry: std.sync.Mutex<Vec<OAuthAccountSlot>>) {
+    Vec.drain_with(std.sync.Mutex.into_inner(move registry), { move slot =>
+        let OAuthAccountSlot { state, .. } = move slot
+        std.sync.Shared.release_mutex_with(move state, { move account =>
+            let .Some(pending) = move account.pending else { return }
+            OAuthTokenBundle.zeroize(move pending)
+        })
+    })
+}
+
+priv fn oauth_slot(
+    registry: std.sync.Mutex<Vec<OAuthAccountSlot>>, account_id: str,
+) -> Option<OAuthAccountSlot> {
+    std.sync.Mutex.with(registry, { slots =>
+        for entry in Vec.view_linear(slots) {
+            if entry.account_id == account_id {
+                return .Some(OAuthAccountSlot {
+                    account_id: entry.account_id.clone(),
+                    secret_ref: entry.secret_ref.clone(),
+                    client: entry.client.clone(),
+                    state: entry.state.share(),
+                })
+            }
+        }
+        .None
+    })
+}
+
+priv fn release_oauth_slot(move slot: OAuthAccountSlot) {
+    let OAuthAccountSlot { state, .. } = move slot
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn mark_needs_reauth(mut state: OAuthAccountState) {
+    if !state.needs_reauth {
+        state.needs_reauth = true
+        state.reauth_event = true
+    }
+}
+
+priv fn read_oauth_bundle(secret_ref: str) -> OAuthTokenBundle needs { SecretStore } fails { OAuthError } {
+    let secret = SecretStore.get(secret_ref) catch {
+        SecretError.NotFound => fail .MissingCredential
+        _ => fail .Unavailable
+    }
+    defer arahkan.domain.SecretBytes.zeroize(move secret)
+    OAuthTokenBundle.from_secret(secret)?
+}
+
+priv fn write_oauth_bundle(secret_ref: str, bundle: OAuthTokenBundle) needs { SecretStore } fails { OAuthError } {
+    if !bundle.is_valid() { fail .InvalidResponse }
+    let secret = OAuthTokenBundle.to_secret(bundle)
+    if secret.len() > OAUTH_MAX_BODY_BYTES {
+        arahkan.domain.SecretBytes.zeroize(move secret)
+        fail .InvalidResponse
+    }
+    SecretStore.put(secret_ref, move secret) catch {
+        _ => fail .Unavailable
+    }
+}
+
+priv fn update_oauth_schedule(mut state: OAuthAccountState, bundle: OAuthTokenBundle, now_ms: u64) {
+    state.generation = state.generation.saturating_add(1)
+    state.needs_reauth = false
+    state.reauth_event = false
+    state.next_attempt_ms = 0
+    state.last_rejected_generation = .None
+    state.next_refresh_ms = bundle.expires_at.saturating_sub(OAUTH_REFRESH_LEAD_MS)
+    if !bundle.refresh_token.is_empty() && state.next_refresh_ms <= now_ms {
+        // Some issuers return TTLs shorter than five minutes. Avoid a refresh
+        // storm while still scheduling the next attempt before token expiry.
+        state.next_attempt_ms = std.num.min(bundle.expires_at, now_ms.saturating_add(OAUTH_REFRESH_BACKOFF_MS))
+    }
+}
+
+priv fn commit_pending_refresh(
+    mut state: OAuthAccountState,
+    secret_ref: str,
+    now_ms: u64,
+) needs { SecretStore } fails { OAuthError } {
+    let taken = std.mem.take(mut state.pending)
+    let .Some(pending) = move taken else { return }
+    write_oauth_bundle(secret_ref, pending) catch {
+        err => {
+            state.pending = .Some(move pending)
+            fail err
+        }
+    }
+    update_oauth_schedule(mut state, pending, now_ms)
+    OAuthTokenBundle.zeroize(move pending)
+}
+
+priv fn oauth_credential(bundle: OAuthTokenBundle, generation: u64) -> OAuthCredential {
+    OAuthCredential { secret: arahkan.domain.SecretBytes.from_str(bundle.access_token), generation }
+}
+
+priv fn refresh_account(
+    mut state: OAuthAccountState,
+    slot: OAuthAccountSlot,
+    now_ms: u64,
+    rejected_generation: Option<u64>,
+) -> OAuthCredential needs { SecretStore, UpstreamTransport } fails { OAuthError } {
+    if state.needs_reauth { fail .InvalidGrant }
+    if state.pending.is_some() {
+        commit_pending_refresh(mut state, slot.secret_ref, now_ms)?
+    }
+
+    let previous = read_oauth_bundle(slot.secret_ref)?
+    defer OAuthTokenBundle.zeroize(move previous)
+
+    let forced = rejected_generation is .Some(generation) && generation == state.generation
+    if forced && rejected_generation == state.last_rejected_generation && now_ms < state.next_attempt_ms {
+        fail .Unavailable
+    }
+    let refresh_at = previous.expires_at.saturating_sub(OAUTH_REFRESH_LEAD_MS)
+    state.next_refresh_ms = refresh_at
+    if previous.refresh_token.is_empty() {
+        state.next_refresh_ms = previous.expires_at
+        if forced || now_ms >= previous.expires_at {
+            mark_needs_reauth(mut state)
+            fail .InvalidGrant
+        }
+    } else if forced || (now_ms >= refresh_at && now_ms >= state.next_attempt_ms) {
+        let bundle = oauth_refresh(slot.client, previous, now_ms) catch {
+            OAuthError.InvalidGrant => {
+                mark_needs_reauth(mut state)
+                fail .InvalidGrant
+            }
+            err => {
+                state.next_attempt_ms = now_ms.saturating_add(OAUTH_REFRESH_BACKOFF_MS)
+                state.last_rejected_generation = rejected_generation
+                if forced || now_ms >= previous.expires_at { fail err }
+                return oauth_credential(previous, state.generation)
+            }
+        }
+        if !bundle.is_valid() {
+            OAuthTokenBundle.zeroize(move bundle)
+            fail .InvalidResponse
+        }
+        // Keep a rotated bundle until the vault accepts it. A retry writes
+        // the same bundle without spending the old grant again.
+        state.pending = .Some(move bundle)
+        commit_pending_refresh(mut state, slot.secret_ref, now_ms)?
+        let saved = read_oauth_bundle(slot.secret_ref)?
+        defer OAuthTokenBundle.zeroize(move saved)
+        return oauth_credential(saved, state.generation)
+    }
+    if now_ms >= previous.expires_at { fail .ExpiredToken }
+    oauth_credential(previous, state.generation)
+}
+
+priv fn new_oauth_registry(config: arahkan.domain.GatewayConfig) -> std.sync.Mutex<Vec<OAuthAccountSlot>> {
+    let slots = Vec.new_linear<OAuthAccountSlot>()
+    for account in config.accounts {
+        let .Ok(client) = try oauth_client(config, account.id) else { continue }
+        Vec.push_linear(mut slots, OAuthAccountSlot {
+            account_id: account.id.clone(),
+            secret_ref: account.secret_ref.clone(),
+            client: move client,
+            state: std.sync.Shared.new_mutex(OAuthAccountState {}),
+        })
+    }
+    std.sync.Mutex.new(move slots)
+}
+
+pub layer OAuthRuntime.Live(config: arahkan.domain.GatewayConfig): OAuthRuntime needs {
+    SecretStore, UpstreamTransport, std.sys.Clock,
+} {
+    let registry: std.sync.Mutex<Vec<OAuthAccountSlot>> = new_oauth_registry(config)
+    defer release_oauth_slots(move registry)
+
+    fn store(account_id: str, move bundle: OAuthTokenBundle) fails { OAuthError } {
+        defer OAuthTokenBundle.zeroize(move bundle)
+        let found = oauth_slot(registry, account_id)
+        let .Some(slot) = move found else { fail .NotConfigured }
+        defer release_oauth_slot(move slot)
+        let now_ms = wall_ms()
+        let result: Result<(), OAuthError> = std.sync.Shared.with_mutex(slot.state, { mut state =>
+            try {
+                write_oauth_bundle(slot.secret_ref, bundle)?
+                match move std.mem.take(mut state.pending) {
+                    .Some(pending) => OAuthTokenBundle.zeroize(move pending)
+                    .None => ()
+                }
+                update_oauth_schedule(mut state, bundle, now_ms)
+            }
+        })
+        result?
+    }
+
+    fn access(account_id: str, now_ms: u64, rejected_generation: Option<u64>) -> OAuthCredential fails { OAuthError } {
+        let found = oauth_slot(registry, account_id)
+        let .Some(slot) = move found else { fail .NotConfigured }
+        defer release_oauth_slot(move slot)
+        let current = if now_ms == 0 { wall_ms() } else { now_ms }
+        let result: Result<OAuthCredential, OAuthError> = std.sync.Shared.with_mutex(slot.state, { mut state =>
+            try refresh_account(mut state, slot, current, rejected_generation)
+        })
+        result?
+    }
+
+    fn needs_reauth(account_id: str) -> bool {
+        let found = oauth_slot(registry, account_id)
+        let .Some(slot) = move found else { return false }
+        defer release_oauth_slot(move slot)
+        std.sync.Shared.with_mutex(slot.state, { state => state.needs_reauth })
+    }
+
+    fn take_reauth_event(account_id: str) -> bool {
+        let found = oauth_slot(registry, account_id)
+        let .Some(slot) = move found else { return false }
+        defer release_oauth_slot(move slot)
+        std.sync.Shared.with_mutex(slot.state, { mut state =>
+            let emit = state.reauth_event
+            state.reauth_event = false
+            emit
+        })
+    }
+
+    fn refresh_due(now_ms: u64) {
+        for account in config.accounts {
+            if account.oauth.is_none() { continue }
+            let found = oauth_slot(registry, account.id)
+            let .Some(slot) = move found else { continue }
+            defer release_oauth_slot(move slot)
+            let _ = std.sync.Shared.try_with_mutex(slot.state, { mut state =>
+                if state.needs_reauth || now_ms < state.next_refresh_ms || now_ms < state.next_attempt_ms { return }
+                match try refresh_account(mut state, slot, now_ms, .None) {
+                    .Ok(credential) => {
+                        let OAuthCredential { secret, .. } = move credential
+                        arahkan.domain.SecretBytes.zeroize(move secret)
+                    }
+                    .Err(_) => {
+                        state.next_attempt_ms = now_ms.saturating_add(OAUTH_REFRESH_BACKOFF_MS)
+                    }
+                }
+            })
+        }
+    }
+}

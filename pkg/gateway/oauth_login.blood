@@ -1,0 +1,528 @@
+namespace arahkan.gateway
+
+priv const OAUTH_CALLBACK_PATH: str = "/oauth/callback"
+priv const LOGIN_REQUEST_LIMIT: u64 = 8192
+priv const CODE_LIFETIME_MS: u64 = 300_000
+
+pub shareable service OAuthLogin default OAuthLogin.Off {
+    fn control(req: http.Request) -> http.Response
+    fn callback(req: http.Request) -> http.Response
+    fn poll_due() {}
+}
+
+pub layer OAuthLogin.Off: OAuthLogin {
+    fn control(_req: http.Request) -> http.Response {
+        http.Response.status_json(404)
+    }
+
+    fn callback(_req: http.Request) -> http.Response {
+        http.Response.status(404)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum LoginPhase {
+    Starting
+    Code
+    Device
+    Exchanging
+    Authenticated
+    Failed
+    Expired
+}
+
+priv struct LoginAttempt {
+    priv phase: LoginPhase
+    priv deadline_ns: u64 = 0
+    priv expires_at_ms: u64 = 0
+    priv authorize_url: str = ""
+    priv state: str = ""
+    priv verifier: str = ""
+    priv device_code: str = ""
+    priv user_code: str = ""
+    priv verification_uri: str = ""
+    priv verification_uri_complete: Option<str> = .None
+    priv interval_ms: u64 = 0
+    priv next_poll_ns: u64 = 0
+}
+
+@derive(std.Json)
+priv struct LoginCommand {
+    priv action: str
+    priv account_id: str
+    priv code: str = ""
+    priv state: str = ""
+}
+
+@derive(std.Json)
+priv struct LoginResponse {
+    priv status: str
+    priv account_label: str = ""
+    @std.Json(omit_empty)
+    priv authorize_url: str = ""
+    @std.Json(omit_empty)
+    priv user_code: str = ""
+    @std.Json(omit_empty)
+    priv verification_uri: str = ""
+    @std.Json(omit_empty)
+    priv verification_uri_complete: Option<str> = .None
+    @std.Json(omit_empty)
+    priv expires_at_ms: Option<u64> = .None
+}
+
+priv fn add_millis(now_ns: u64, millis: u64) -> u64 {
+    now_ns.saturating_add(millis.saturating_mul(1_000_000))
+}
+
+priv fn forget_attempt(move attempt: LoginAttempt) {
+    let LoginAttempt { state, verifier, device_code, .. } = move attempt
+    zeroize_oauth_text(move state)
+    zeroize_oauth_text(move verifier)
+    zeroize_oauth_text(move device_code)
+}
+
+priv fn put_attempt(mut attempts: Map<str, LoginAttempt>, account_id: str, move attempt: LoginAttempt) {
+    if attempts.remove(account_id) is .Some(old) {
+        forget_attempt(move old)
+    }
+    attempts.insert(account_id.clone(), move attempt)
+}
+
+priv fn forget_attempts(move state: std.sync.Mutex<Map<str, LoginAttempt>>) {
+    let attempts = std.sync.Mutex.into_inner(move state)
+    while !attempts.is_empty() {
+        let key = attempts.keys_view()[0].clone()
+        if attempts.remove(key) is .Some(attempt) {
+            forget_attempt(move attempt)
+        }
+    }
+}
+
+priv fn active_attempt(attempt: LoginAttempt) -> bool {
+    attempt.phase == .Code || attempt.phase == .Device
+}
+
+priv fn expire_attempt(mut attempts: Map<str, LoginAttempt>, account_id: str, now_ns: u64) {
+    let .Some(attempt) = attempts.get_view(account_id) else { return }
+    if active_attempt(attempt) && now_ns >= attempt.deadline_ns {
+        put_attempt(mut attempts, account_id, LoginAttempt { phase: .Expired })
+    }
+}
+
+priv fn attempt_view(attempt: LoginAttempt) -> LoginResponse {
+    match attempt.phase {
+        .Starting | .Exchanging => LoginResponse { status: "pending" }
+        .Code => LoginResponse {
+            status: "authorization_required",
+            authorize_url: attempt.authorize_url.clone(),
+            expires_at_ms: .Some(attempt.expires_at_ms),
+        }
+        .Device => LoginResponse {
+            status: "authorization_required",
+            user_code: attempt.user_code.clone(),
+            verification_uri: attempt.verification_uri.clone(),
+            verification_uri_complete: attempt.verification_uri_complete.clone(),
+            expires_at_ms: .Some(attempt.expires_at_ms),
+        }
+        .Authenticated => LoginResponse { status: "authenticated" }
+        .Failed => LoginResponse { status: "failed" }
+        .Expired => LoginResponse { status: "expired" }
+    }
+}
+
+priv fn login_headers(move response: http.Response) -> http.Response {
+    response.with_header("Cache-Control", "no-store")
+        .with_header("Referrer-Policy", "no-referrer")
+        .with_header("X-Content-Type-Options", "nosniff")
+}
+
+priv fn login_error(status: u16) -> http.Response {
+    login_headers(http.Response.status_json(status))
+}
+
+priv fn login_json(status: u16, move view: LoginResponse, label: str) -> http.Response {
+    view.account_label = label.clone()
+    login_headers(http.Response.json(status, view))
+}
+
+priv fn callback_result(status: u16) -> http.Response {
+    let text = if status == 200 {
+        "Authorization complete. You can close this tab."
+    } else {
+        "Authorization did not complete. Return to Arahkan to try again."
+    }
+    login_headers(http.Response.text(status, text))
+}
+
+priv fn allowed_login_origin(config: arahkan.domain.GatewayConfig, req: http.Request) -> bool {
+    let .Some(origin) = req.header("Origin") else {
+        return req.header("Sec-Fetch-Site") != .Some("cross-site")
+    }
+    let .Some(host) = req.header("Host") else { return false }
+    if origin == "https://$host" {
+        return true
+    }
+    let port = config.port
+    let local_host = if port == 80 {
+        host == "127.0.0.1" || host == "localhost" || host == "127.0.0.1:80" || host == "localhost:80"
+    } else {
+        host == "127.0.0.1:$port" || host == "localhost:$port"
+    }
+    local_host && origin == "http://$host"
+}
+
+priv fn nonce_matches(a: str, b: str) -> bool {
+    if a.len() != b.len() || a.is_empty() { return false }
+    let diff: u8 = 0
+    for i in 0..a.len() {
+        diff = diff | (a.byte(i) ^ b.byte(i))
+    }
+    diff == 0
+}
+
+priv struct CallbackQuery {
+    priv state: str
+    priv code: str
+    priv denied: bool
+}
+
+priv fn parse_callback_query(req: http.Request) -> Option<CallbackQuery> {
+    if req.query().len() > LOGIN_REQUEST_LIMIT { return .None }
+    let query = std.text.from_utf8_slice(req.query()) ?? ""
+    let .Ok(pairs) = try http.parse_query_pairs(query) else { return .None }
+    let state: Option<str> = .None
+    let code: Option<str> = .None
+    let denied = false
+    for pair in pairs {
+        let (name, value) = pair
+        if name == "state" {
+            if state.is_some() || value.is_empty() { return .None }
+            state = .Some(value.clone())
+        } else if name == "code" {
+            if code.is_some() || value.is_empty() { return .None }
+            code = .Some(value.clone())
+        } else if name == "error" {
+            if denied || value.is_empty() { return .None }
+            denied = true
+        }
+    }
+    let .Some(valid_state) = state else { return .None }
+    if denied == code.is_some() { return .None }
+    .Some(CallbackQuery { state: valid_state.clone(), code: code ?? "", denied })
+}
+
+priv fn claim_code(
+    mut attempts: Map<str, LoginAttempt>,
+    account_id: str,
+    state: str,
+    now_ns: u64,
+) -> Option<LoginAttempt> {
+    expire_attempt(mut attempts, account_id, now_ns)
+    let .Some(attempt) = attempts.get_view(account_id) else { return .None }
+    if attempt.phase != .Code || !nonce_matches(attempt.state, state) { return .None }
+    let claimed = attempts.remove(account_id)
+    attempts.insert(account_id.clone(), LoginAttempt { phase: .Exchanging })
+    move claimed
+}
+
+priv fn complete_login(
+    attempts: std.sync.Mutex<Map<str, LoginAttempt>>,
+    account_id: str,
+    move bundle: OAuthTokenBundle,
+) -> bool needs { OAuthRuntime } {
+    let saved = (try OAuthRuntime.store(account_id, move bundle)).is_ok()
+    std.sync.Mutex.with(attempts, { mut pending =>
+        put_attempt(mut pending, account_id, LoginAttempt { phase: if saved { .Authenticated } else { .Failed } })
+    })
+    saved
+}
+
+priv fn exchange_login_code(
+    attempts: std.sync.Mutex<Map<str, LoginAttempt>>,
+    config: arahkan.domain.GatewayConfig,
+    account_id: str,
+    redirect_uri: str,
+    code: str,
+    move attempt: LoginAttempt,
+) -> bool needs { OAuthRuntime, UpstreamTransport, SecretStore, std.sys.Clock } {
+    defer forget_attempt(move attempt)
+    let result = try {
+        let client = oauth_client(config, account_id)?
+        oauth_exchange_code(client, code, attempt.verifier, redirect_uri, wall_ms())?
+    }
+    match move result {
+        .Ok(bundle) => complete_login(attempts, account_id, move bundle)
+        .Err(_) => {
+            std.sync.Mutex.with(attempts, { mut pending =>
+                put_attempt(mut pending, account_id, LoginAttempt { phase: .Failed })
+            })
+            false
+        }
+    }
+}
+
+priv fn create_login_attempt(
+    client: OAuthClient,
+    action: str,
+    redirect_uri: str,
+) -> LoginAttempt needs { OAuthCrypto, UpstreamTransport, SecretStore, std.sys.Clock } fails { OAuthError } {
+    let now_ms = wall_ms()
+    let now_ns = std.sys.Clock.now()
+    if action == "start_code" {
+        let proof = OAuthCrypto.new_proof()?
+        let OAuthProof { state, verifier, challenge } = move proof
+        errdefer {
+            zeroize_oauth_text(move state)
+            zeroize_oauth_text(move verifier)
+        }
+        let authorize_url = oauth_authorize_url(client, redirect_uri, challenge, state)?
+        return LoginAttempt {
+            phase: .Code,
+            authorize_url: move authorize_url,
+            state: move state,
+            verifier: move verifier,
+            deadline_ns: add_millis(now_ns, CODE_LIFETIME_MS),
+            expires_at_ms: now_ms.saturating_add(CODE_LIFETIME_MS),
+        }
+    }
+    let device = oauth_start_device(client, now_ms)?
+    let OAuthDeviceAuthorization {
+        device_code, user_code, verification_uri, verification_uri_complete, interval_ms, expires_at,
+    } = move device
+    LoginAttempt {
+        phase: .Device,
+        device_code: move device_code,
+        user_code: move user_code,
+        verification_uri: move verification_uri,
+        verification_uri_complete: move verification_uri_complete,
+        interval_ms,
+        deadline_ns: add_millis(now_ns, expires_at.saturating_sub(now_ms)),
+        expires_at_ms: expires_at,
+        next_poll_ns: add_millis(std.sys.Clock.now(), interval_ms),
+    }
+}
+
+priv fn poll_login_device(
+    attempts: std.sync.Mutex<Map<str, LoginAttempt>>,
+    config: arahkan.domain.GatewayConfig,
+    account_id: str,
+) needs { OAuthRuntime, UpstreamTransport, SecretStore, std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    let claimed: Option<LoginAttempt> = std.sync.Mutex.with(attempts, { mut pending =>
+        expire_attempt(mut pending, account_id, now_ns)
+        let .Some(attempt) = pending.get_view(account_id) else { return .None }
+        if attempt.phase != .Device || now_ns < attempt.next_poll_ns { return .None }
+        let pulled = pending.remove(account_id)
+        pending.insert(account_id.clone(), LoginAttempt { phase: .Exchanging })
+        move pulled
+    })
+    let .Some(attempt) = move claimed else { return }
+    let result = try {
+        let client = oauth_client(config, account_id)?
+        oauth_poll_device(client, attempt.device_code, wall_ms())?
+    }
+    match move result {
+        .Ok(bundle) => {
+            forget_attempt(move attempt)
+            let _ = complete_login(attempts, account_id, move bundle)
+        }
+        .Err(err) => {
+            let now = std.sys.Clock.now()
+            if now >= attempt.deadline_ns || err == .ExpiredToken {
+                forget_attempt(move attempt)
+                std.sync.Mutex.with(attempts, { mut pending =>
+                    put_attempt(mut pending, account_id, LoginAttempt { phase: .Expired })
+                })
+                return
+            }
+            match err {
+                .AuthorizationPending => ()
+                .SlowDown => { attempt.interval_ms = attempt.interval_ms.saturating_add(5000) }
+                .Unavailable => { attempt.interval_ms = attempt.interval_ms.saturating_mul(2) }
+                _ => {
+                    forget_attempt(move attempt)
+                    std.sync.Mutex.with(attempts, { mut pending =>
+                        put_attempt(mut pending, account_id, LoginAttempt { phase: .Failed })
+                    })
+                    return
+                }
+            }
+            attempt.next_poll_ns = add_millis(now, attempt.interval_ms)
+            std.sync.Mutex.with(attempts, { mut pending => put_attempt(mut pending, account_id, move attempt) })
+        }
+    }
+}
+
+priv fn oauth_callback_host(port: u16) -> str {
+    "127.0.0.1:$port"
+}
+
+priv fn oauth_redirect_uri(host: str) -> str {
+    "http://$host$OAUTH_CALLBACK_PATH"
+}
+
+priv fn new_login_attempts() -> std.sync.Mutex<Map<str, LoginAttempt>> {
+    std.sync.Mutex.new(Map.new<str, LoginAttempt>())
+}
+
+pub layer OAuthLogin.Live(
+    config: arahkan.domain.GatewayConfig,
+    callback_port: u16,
+): OAuthLogin needs { OAuthCrypto, OAuthRuntime, UpstreamTransport, SecretStore, std.sys.Clock } {
+    let attempts: std.sync.Mutex<Map<str, LoginAttempt>> = new_login_attempts()
+    defer forget_attempts(move attempts)
+    let callback_host: str = oauth_callback_host(callback_port)
+    let redirect_uri: str = oauth_redirect_uri(callback_host)
+
+    fn control(req: http.Request) -> http.Response {
+        if !control_authorized(config, req) {
+            return login_error(401).with_header("WWW-Authenticate", "Bearer")
+        }
+        if !allowed_login_origin(config, req) { return login_error(403) }
+        if req.body_bytes().len() > LOGIN_REQUEST_LIMIT { return login_error(413) }
+        let .Ok(input) = try std.json.decode_bytes<LoginCommand>(req.body_bytes()) else { return login_error(400) }
+        let LoginCommand { action, account_id, code, state } = move input
+        defer {
+            zeroize_oauth_text(move code)
+            zeroize_oauth_text(move state)
+        }
+        let .Ok(client) = try oauth_client(config, account_id) else { return login_error(404) }
+        let .Some(account) = config.find_account(account_id) else { return login_error(404) }
+        let label = account.display_label(config.privacy_mode)
+        let now_ns = std.sys.Clock.now()
+
+        match action {
+            "status" => {
+                let view: LoginResponse = std.sync.Mutex.with(attempts, { mut pending =>
+                    expire_attempt(mut pending, account_id, now_ns)
+                    let .Some(attempt) = pending.get_view(account_id) else {
+                        return LoginResponse { status: "idle" }
+                    }
+                    attempt_view(attempt)
+                })
+                if (view.status == "idle" || view.status == "authenticated") && OAuthRuntime.needs_reauth(account_id) {
+                    view.status = "needs_reauth"
+                }
+                login_json(200, move view, label)
+            }
+            "start_code" | "start_device" => {
+                if action == "start_code" && (callback_port == 0 || client.authorize_url.is_none()) {
+                    return login_error(409)
+                }
+                if action == "start_device" && client.device_url.is_none() { return login_error(409) }
+                let claimed = std.sync.Mutex.with(attempts, { mut pending =>
+                    if pending.get_view(account_id) is .Some(attempt) {
+                        if attempt.phase == .Starting || attempt.phase == .Exchanging { return false }
+                    }
+                    put_attempt(mut pending, account_id, LoginAttempt { phase: .Starting })
+                    true
+                })
+                if !claimed { return login_error(409) }
+                let .Ok(attempt) = try create_login_attempt(client, action, redirect_uri) else {
+                    std.sync.Mutex.with(attempts, { mut pending =>
+                        put_attempt(mut pending, account_id, LoginAttempt { phase: .Failed })
+                    })
+                    return login_error(502)
+                }
+                let view = attempt_view(attempt)
+                std.sync.Mutex.with(attempts, { mut pending => put_attempt(mut pending, account_id, move attempt) })
+                login_json(202, move view, label)
+            }
+            "submit_code" => {
+                if code.is_empty() { return login_error(400) }
+                let claimed = std.sync.Mutex.with(attempts, { mut pending =>
+                    claim_code(mut pending, account_id, state, now_ns)
+                })
+                let .Some(attempt) = move claimed else { return login_error(409) }
+                if !exchange_login_code(attempts, config, account_id, redirect_uri, code, move attempt) {
+                    return login_error(502)
+                }
+                login_json(200, LoginResponse { status: "authenticated" }, label)
+            }
+            _ => login_error(400)
+        }
+    }
+
+    fn callback(req: http.Request) -> http.Response {
+        if callback_port == 0 || req.header("Host") != .Some(callback_host.clone()) {
+            return callback_result(400)
+        }
+        let .Some(query) = parse_callback_query(req) else { return callback_result(400) }
+        let CallbackQuery { state, code, denied } = move query
+        defer {
+            zeroize_oauth_text(move code)
+            zeroize_oauth_text(move state)
+        }
+        let now_ns = std.sys.Clock.now()
+        let account_id: Option<str> = std.sync.Mutex.with(attempts, { mut pending =>
+            for id in pending.keys_view() {
+                if pending.get_view(id) is .Some(attempt) {
+                    if attempt.phase == .Code && nonce_matches(attempt.state, state) {
+                        return .Some(id.clone())
+                    }
+                }
+            }
+            .None
+        })
+        let .Some(id) = account_id else { return callback_result(400) }
+        let claimed = std.sync.Mutex.with(attempts, { mut pending =>
+            claim_code(mut pending, id, state, now_ns)
+        })
+        let .Some(attempt) = move claimed else { return callback_result(400) }
+        if denied {
+            forget_attempt(move attempt)
+            std.sync.Mutex.with(attempts, { mut pending =>
+                put_attempt(mut pending, id, LoginAttempt { phase: .Failed })
+            })
+            return callback_result(403)
+        }
+        if !exchange_login_code(attempts, config, id, redirect_uri, code, move attempt) {
+            return callback_result(502)
+        }
+        callback_result(200)
+    }
+
+    fn poll_due() {
+        for account in config.accounts {
+            if account.enabled && account.oauth.is_some() {
+                poll_login_device(attempts, config, account.id)
+            }
+        }
+    }
+}
+
+priv layer OAuthCallbackApp: http.App needs { OAuthLogin } {
+    fn routes(mut router: http.RouterBuilder) fails { http.RouteConflict } {
+        router.add(.Get, OAUTH_CALLBACK_PATH, 0)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return login_headers(answer) }
+        if !(req.method() is .Get) { return callback_result(405) }
+        OAuthLogin.callback(req)
+    }
+}
+
+/// Bind a separate callback-only HTTP listener using an OS-selected port.
+pub fn open_oauth_callback() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = http.listen_on(0x7f00_0001, 0)?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    (move listener, port)
+}
+
+pub fn serve_oauth_callback(
+    move listener: std.os.Fd,
+    move stop: std.sync.Receiver<()>,
+) needs { OAuthLogin, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
+    defer std.sys.Net.close_quiet(move listener)
+    defer std.sync.Receiver.release(move stop)
+    provide { OAuthCallbackApp } {
+        http.serve_on(listener, http.ServeOptions { tick_ms: .Some(25), max_conns: 8, drain_ms: 100 }, { _ =>
+            match stop.try_recv() {
+                .Err(.Empty) => .Continue
+                .Err(.Closed) | .Ok(()) => .Stop
+            }
+        })?
+    }
+}

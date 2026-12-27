@@ -1,0 +1,29 @@
+namespace arahkan.tls_ffi
+
+priv fn pkce_challenge(verifier: str) -> str needs { TlsFfi } fails { arahkan.gateway.OAuthError } {
+    let digest: Vec<u8> = Vec.filled(32, 0u8)
+    let out = digest.items.slice_mut(0, digest.len())
+    if TlsFfi.sha256(verifier, mut out) != TLS_OK {
+        fail .Unavailable
+    }
+    std.enc.base64_str(digest.view_of(), .UrlNoPad)
+}
+
+pub layer OAuthCrypto.AwsLc: arahkan.gateway.OAuthCrypto needs { TlsFfi } {
+    fn new_proof() -> arahkan.gateway.OAuthProof fails { arahkan.gateway.OAuthError } {
+        let entropy = random_bytes(64) catch { _ => fail .Unavailable }
+        defer arahkan.domain.zeroize_bytes(mut entropy)
+        let verifier = std.enc.base64_str(entropy.view_of()[0..32], .UrlNoPad)
+        let challenge = pkce_challenge(verifier) catch {
+            error => {
+                arahkan.gateway.zeroize_oauth_text(move verifier)
+                fail error
+            }
+        }
+        arahkan.gateway.OAuthProof {
+            verifier: move verifier,
+            challenge,
+            state: std.enc.base64_str(entropy.view_of()[32..64], .UrlNoPad),
+        }
+    }
+}

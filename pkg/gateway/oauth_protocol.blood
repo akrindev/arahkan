@@ -1,0 +1,468 @@
+namespace arahkan.gateway
+
+@derive(Copy, Eq, Show)
+pub enum OAuthError {
+    NotConfigured
+    InvalidEndpoint
+    InvalidClient
+    InvalidResponse
+    InvalidGrant
+    AuthorizationPending
+    SlowDown
+    AccessDenied
+    ExpiredToken
+    MissingCredential
+    Unavailable
+}
+
+pub struct OAuthClient {
+    pub token_url: str
+    pub authorize_url: Option<str> = .None
+    pub device_url: Option<str> = .None
+    pub client_id: str
+    pub client_secret_ref: Option<str> = .None
+    pub scopes: Vec<str> = []
+}
+
+// Complete SecretStore record. An OAuth bundle must never be formatted as a log or HTTP response.
+@derive(std.Json)
+pub struct OAuthTokenBundle {
+    pub access_token: str
+    pub refresh_token: str = ""
+    pub expires_at: u64
+    pub scopes: Vec<str> = []
+    pub account_hint: str = ""
+}
+
+pub struct OAuthProof {
+    pub verifier: str
+    pub challenge: str
+    pub state: str
+}
+
+pub struct OAuthDeviceAuthorization {
+    pub device_code: str
+    pub user_code: str
+    pub verification_uri: str
+    pub verification_uri_complete: Option<str> = .None
+    pub interval_ms: u64
+    pub expires_at: u64
+}
+
+pub shareable service OAuthCrypto default OAuthCrypto.Off {
+    fn new_proof() -> OAuthProof fails { OAuthError }
+}
+
+pub layer OAuthCrypto.Off: OAuthCrypto {
+    fn new_proof() -> OAuthProof fails { OAuthError } {
+        fail .Unavailable
+    }
+}
+
+pub fn zeroize_oauth_text(move text: str) {
+    let bytes = std.bytes.Bytes.into_vec(std.text.into_bytes(move text))
+    arahkan.domain.zeroize_bytes(mut bytes)
+}
+
+pub fn OAuthTokenBundle.zeroize(move bundle: OAuthTokenBundle) {
+    let OAuthTokenBundle { access_token, refresh_token, account_hint, .. } = move bundle
+    zeroize_oauth_text(move access_token)
+    zeroize_oauth_text(move refresh_token)
+    zeroize_oauth_text(move account_hint)
+}
+
+pub fn OAuthTokenBundle.to_secret(bundle: OAuthTokenBundle) -> arahkan.domain.SecretBytes {
+    let json = std.json.encode(bundle)
+    let bytes = std.bytes.Bytes.into_vec(std.text.into_bytes(move json))
+    arahkan.domain.SecretBytes.from_bytes(move bytes)
+}
+
+pub fn OAuthTokenBundle.from_secret(secret: arahkan.domain.SecretBytes) -> OAuthTokenBundle fails { OAuthError } {
+    if secret.len() > OAUTH_MAX_BODY_BYTES {
+        fail .InvalidResponse
+    }
+    let bundle = std.json.decode_bytes<OAuthTokenBundle>(secret.as_bytes()) catch {
+        _ => fail .InvalidResponse
+    }
+    if !bundle.is_valid() {
+        OAuthTokenBundle.zeroize(move bundle)
+        fail .InvalidResponse
+    }
+    bundle
+}
+
+priv const OAUTH_MAX_BODY_BYTES: u64 = 64 * 1024
+
+priv fn validate_oauth_endpoint(url: str) fails { OAuthError } {
+    for i in 0..url.len() {
+        let byte = url.byte(i)
+        if byte <= 32 || byte >= 127 {
+            fail .InvalidEndpoint
+        }
+    }
+    let _ = metadata_endpoint(url) catch { _ => fail .InvalidEndpoint }
+}
+
+priv fn validate_client(client: OAuthClient) fails { OAuthError } {
+    if client.client_id.trim_view().is_empty() {
+        fail .InvalidClient
+    }
+}
+
+priv fn validate_redirect(redirect_uri: str) fails { OAuthError } {
+    let pre = "http://127.0.0.1:"
+    let path = "/oauth/callback"
+    if !redirect_uri.starts_with(pre) || !redirect_uri.ends_with(path) || redirect_uri.len() <= pre.len() + path.len() {
+        fail .InvalidEndpoint
+    }
+    let port = redirect_uri[pre.len()..(redirect_uri.len() - path.len())]
+    for i in 0..port.len() {
+        let byte = port.byte(i)
+        if byte < '0' || byte > '9' {
+            fail .InvalidEndpoint
+        }
+    }
+    let number = std.num.parse_u64(port) ?? 0
+    if number == 0 || number > 65535 {
+        fail .InvalidEndpoint
+    }
+}
+
+priv fn append_form(mut form: str, key: str, value: [u8]) {
+    if !form.is_empty() {
+        form.push("&")
+    }
+    form.push(key)
+    form.push("=")
+    std.url.encode_form_bytes(mut form, value)
+}
+
+priv fn append_query(mut url: str, key: str, value: str) {
+    url.push(key)
+    url.push("=")
+    std.url.encode_component(mut url, value)
+}
+
+pub fn oauth_authorize_url(
+    client: OAuthClient,
+    redirect_uri: str,
+    challenge: str,
+    state: str,
+) -> str fails { OAuthError } {
+    validate_client(client)?
+    validate_redirect(redirect_uri)?
+    let .Some(endpoint) = client.authorize_url else { fail .NotConfigured }
+    validate_oauth_endpoint(endpoint)?
+    let url = endpoint.clone()
+    if (try endpoint.find("?")) is .Ok(idx) {
+        let pairs = http.parse_query_pairs(endpoint[(idx + 1)..endpoint.len()]) catch { _ => fail .InvalidEndpoint }
+        for pair in pairs {
+            let (key, _) = pair
+            match key {
+                "response_type" | "client_id" | "redirect_uri" | "code_challenge" | "code_challenge_method"
+                    | "state" | "scope" | "client_secret" | "code" | "code_verifier" | "access_token" | "refresh_token"
+                    | "device_code" => fail .InvalidEndpoint
+                _ => ()
+            }
+        }
+        if !endpoint.ends_with("?") && !endpoint.ends_with("&") {
+            url.push("&")
+        }
+    } else {
+        url.push("?")
+    }
+    append_query(mut url, "response_type", "code")
+    url.push("&")
+    append_query(mut url, "client_id", client.client_id)
+    url.push("&")
+    append_query(mut url, "redirect_uri", redirect_uri)
+    url.push("&")
+    append_query(mut url, "code_challenge", challenge)
+    url.push("&")
+    append_query(mut url, "code_challenge_method", "S256")
+    url.push("&")
+    append_query(mut url, "state", state)
+    if !client.scopes.is_empty() {
+        url.push("&")
+        append_query(mut url, "scope", std.text.join(client.scopes, " "))
+    }
+    url
+}
+
+priv fn append_oauth_client(
+    mut form: str,
+    client: OAuthClient,
+) needs { SecretStore } fails { OAuthError } {
+    append_form(mut form, "client_id", client.client_id)
+    if client.client_secret_ref is .Some(reference) {
+        let secret = SecretStore.get(reference) catch { _ => fail .MissingCredential }
+        defer arahkan.domain.SecretBytes.zeroize(move secret)
+        if secret.is_empty() {
+            fail .MissingCredential
+        }
+        append_form(mut form, "client_secret", secret.as_bytes())
+    }
+}
+
+@derive(std.Json)
+priv struct OAuthEndpointError {
+    priv error: str = ""
+}
+
+priv fn oauth_endpoint_error(code: str) -> OAuthError {
+    match code {
+        "invalid_grant" => .InvalidGrant
+        "invalid_client" | "unauthorized_client" => .InvalidClient
+        "authorization_pending" => .AuthorizationPending
+        "slow_down" => .SlowDown
+        "access_denied" => .AccessDenied
+        "expired_token" => .ExpiredToken
+        "temporarily_unavailable" | "server_error" => .Unavailable
+        _ => .InvalidResponse
+    }
+}
+
+priv fn oauth_post(
+    endpoint: str,
+    client: OAuthClient,
+    move form: str,
+) -> Vec<u8> needs { UpstreamTransport, SecretStore } fails { OAuthError } {
+    try {
+        validate_oauth_endpoint(endpoint)?
+        validate_client(client)?
+        append_oauth_client(mut form, client)?
+    } catch {
+        error => {
+            zeroize_oauth_text(move form)
+            fail error
+        }
+    }
+    let req = UpstreamRequest {
+        method: .Post,
+        url: endpoint.clone(),
+        headers: [
+            arahkan.domain.HeaderPair { name: "Content-Type", value: "application/x-www-form-urlencoded" },
+            arahkan.domain.HeaderPair { name: "Accept", value: "application/json" },
+        ],
+        body: std.bytes.Bytes.into_vec(std.text.into_bytes(move form)),
+        sensitive_body: true,
+    }
+    defer arahkan.domain.zeroize_bytes(mut req.body)
+    if req.body.len() > OAUTH_MAX_BODY_BYTES {
+        fail .InvalidClient
+    }
+    let stream = UpstreamTransport.open(req, .None) catch { _ => fail .Unavailable }
+    defer UpstreamTransport.close(move stream)
+    let status = stream.head.status
+    if status == 429 || status >= 500 {
+        fail .Unavailable
+    }
+    // Never redirect credential-bearing requests. Standard OAuth failures have 400/401 status.
+    if status != 200 && status != 400 && status != 401 && status != 403 {
+        fail .InvalidResponse
+    }
+    let payload: Vec<u8> = Vec.with_capacity(OAUTH_MAX_BODY_BYTES)
+    loop {
+        let part = UpstreamTransport.read_chunk(mut stream) catch {
+            _ => {
+                arahkan.domain.zeroize_bytes(mut payload)
+                fail .Unavailable
+            }
+        }
+        let .Some(chunk) = move part else { break }
+        defer arahkan.domain.zeroize_bytes(mut chunk)
+        if chunk.len() > OAUTH_MAX_BODY_BYTES - payload.len() {
+            arahkan.domain.zeroize_bytes(mut payload)
+            fail .InvalidResponse
+        }
+        for byte in chunk {
+            payload.push(byte)
+        }
+    }
+    let error = std.json.decode_bytes<OAuthEndpointError>(payload) catch {
+        _ => {
+            arahkan.domain.zeroize_bytes(mut payload)
+            fail .InvalidResponse
+        }
+    }
+    // Some documented device endpoints send an error object with HTTP 200.
+    if !error.error.is_empty() || status != 200 {
+        arahkan.domain.zeroize_bytes(mut payload)
+        fail oauth_endpoint_error(error.error)
+    }
+    payload
+}
+
+@derive(std.Json)
+priv struct OAuthTokenResponse {
+    priv token_type: str
+    priv access_token: str
+    priv expires_in: Option<u64> = .None
+    priv refresh_token: Option<str> = .None
+    priv scope: Option<str> = .None
+    priv account_hint: Option<str> = .None
+}
+
+pub fn OAuthTokenBundle.is_valid(bundle: OAuthTokenBundle) -> bool {
+    let token = bundle.access_token
+    if token.is_empty() || bundle.expires_at == 0 {
+        return false
+    }
+    let padding = false
+    for i in 0..token.len() {
+        let byte = token.byte(i)
+        if byte == '=' {
+            padding = true
+            continue
+        }
+        let alpha_num = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9')
+        if padding || !(alpha_num || byte == '-' || byte == '.' || byte == '_' || byte == '~' || byte == '+' || byte == '/') {
+            return false
+        }
+    }
+    token.byte(0) != '='
+}
+
+priv fn oauth_deadline(now_ms: u64, seconds: u64) -> u64 fails { OAuthError } {
+    if seconds == 0 || seconds > (std.u64.MAX - now_ms) / 1000 {
+        fail .InvalidResponse
+    }
+    now_ms + seconds * 1000
+}
+
+priv fn decode_oauth_token(
+    payload: [u8],
+    fallback: OAuthTokenBundle,
+    now_ms: u64,
+) -> OAuthTokenBundle fails { OAuthError } {
+    let response = std.json.decode_bytes<OAuthTokenResponse>(payload) catch { _ => fail .InvalidResponse }
+    let OAuthTokenResponse { token_type, access_token, expires_in, refresh_token, scope, account_hint } = move response
+    // Issuers may omit the lifetime. Keep the token eligible for a reactive refresh.
+    let expiry = match expires_in {
+        .Some(seconds) => oauth_deadline(now_ms, seconds) ?? 0
+        .None => std.u64.MAX
+    }
+    let scopes = match move scope {
+        .Some(raw) => raw.split(" ")
+        .None => fallback.scopes.clone()
+    }
+    let bundle = OAuthTokenBundle {
+        access_token: move access_token,
+        refresh_token: match move refresh_token {
+            .Some(value) => value
+            .None => fallback.refresh_token.clone()
+        },
+        expires_at: expiry,
+        scopes: move scopes,
+        account_hint: match move account_hint {
+            .Some(value) => value
+            .None => fallback.account_hint.clone()
+        },
+    }
+    if !token_type.eq_ignore_ascii_case("Bearer") || !bundle.is_valid() {
+        OAuthTokenBundle.zeroize(move bundle)
+        fail .InvalidResponse
+    }
+    bundle
+}
+
+pub fn oauth_refresh(
+    client: OAuthClient,
+    previous: OAuthTokenBundle,
+    now_ms: u64,
+) -> OAuthTokenBundle needs { UpstreamTransport, SecretStore } fails { OAuthError } {
+    if previous.refresh_token.is_empty() {
+        fail .InvalidGrant
+    }
+    let form = ""
+    append_form(mut form, "grant_type", "refresh_token")
+    append_form(mut form, "refresh_token", previous.refresh_token)
+    let payload = oauth_post(client.token_url, client, move form)?
+    defer arahkan.domain.zeroize_bytes(mut payload)
+    decode_oauth_token(payload, previous, now_ms)?
+}
+
+priv fn oauth_initial_token(
+    client: OAuthClient,
+    move form: str,
+    now_ms: u64,
+) -> OAuthTokenBundle needs { UpstreamTransport, SecretStore } fails { OAuthError } {
+    let payload = oauth_post(client.token_url, client, move form)?
+    defer arahkan.domain.zeroize_bytes(mut payload)
+    decode_oauth_token(payload, OAuthTokenBundle { access_token: "", expires_at: 0, scopes: client.scopes.clone() }, now_ms)?
+}
+
+pub fn oauth_exchange_code(
+    client: OAuthClient,
+    code: str,
+    verifier: str,
+    redirect_uri: str,
+    now_ms: u64,
+) -> OAuthTokenBundle needs { UpstreamTransport, SecretStore } fails { OAuthError } {
+    validate_redirect(redirect_uri)?
+    if code.is_empty() || verifier.is_empty() {
+        fail .InvalidGrant
+    }
+    let form = ""
+    append_form(mut form, "grant_type", "authorization_code")
+    append_form(mut form, "code", code)
+    append_form(mut form, "code_verifier", verifier)
+    append_form(mut form, "redirect_uri", redirect_uri)
+    oauth_initial_token(client, move form, now_ms)?
+}
+
+@derive(std.Json)
+priv struct OAuthDeviceResponse {
+    priv device_code: str
+    priv user_code: str
+    priv verification_uri: str
+    priv verification_uri_complete: Option<str> = .None
+    priv expires_in: u64
+    priv interval: u64 = 5
+}
+
+pub fn oauth_start_device(
+    client: OAuthClient,
+    now_ms: u64,
+) -> OAuthDeviceAuthorization needs { UpstreamTransport, SecretStore } fails { OAuthError } {
+    let .Some(endpoint) = client.device_url else { fail .NotConfigured }
+    let form = ""
+    if !client.scopes.is_empty() {
+        append_form(mut form, "scope", std.text.join(client.scopes, " "))
+    }
+    let payload = oauth_post(endpoint, client, move form)?
+    defer arahkan.domain.zeroize_bytes(mut payload)
+    let reply = std.json.decode_bytes<OAuthDeviceResponse>(payload) catch { _ => fail .InvalidResponse }
+    let OAuthDeviceResponse { device_code, user_code, verification_uri, verification_uri_complete, expires_in, interval } = move reply
+    errdefer zeroize_oauth_text(move device_code)
+    if device_code.is_empty() || user_code.trim_view().is_empty() || !arahkan.domain.is_valid_header_value(user_code) {
+        fail .InvalidResponse
+    }
+    validate_oauth_endpoint(verification_uri) catch { _ => fail .InvalidResponse }
+    if verification_uri_complete is .Some(url) {
+        validate_oauth_endpoint(url) catch { _ => fail .InvalidResponse }
+    }
+    let expires_at = oauth_deadline(now_ms, expires_in)?
+    OAuthDeviceAuthorization {
+        device_code: move device_code,
+        user_code: move user_code,
+        verification_uri: move verification_uri,
+        verification_uri_complete: move verification_uri_complete,
+        interval_ms: std.num.max(interval, 1).saturating_mul(1000),
+        expires_at,
+    }
+}
+
+pub fn oauth_poll_device(
+    client: OAuthClient,
+    device_code: str,
+    now_ms: u64,
+) -> OAuthTokenBundle needs { UpstreamTransport, SecretStore } fails { OAuthError } {
+    if device_code.is_empty() {
+        fail .InvalidGrant
+    }
+    let form = ""
+    append_form(mut form, "grant_type", "urn:ietf:params:oauth:grant-type:device_code")
+    append_form(mut form, "device_code", device_code)
+    oauth_initial_token(client, move form, now_ms)?
+}

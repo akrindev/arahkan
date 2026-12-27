@@ -1,0 +1,174 @@
+namespace arahkan.gateway
+
+priv layer LoginCryptoFixture: OAuthCrypto {
+    fn new_proof() -> OAuthProof fails { OAuthError } {
+        OAuthProof {
+            verifier: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+            challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+            state: "loopback-nonce",
+        }
+    }
+}
+
+priv fn login_config() -> arahkan.domain.GatewayConfig {
+    arahkan.domain.GatewayConfig {
+        control_secret_ref: .Some("vault:control"),
+        privacy_mode: true,
+        providers: [arahkan.domain.ProviderConfig {
+            id: "issuer",
+            dialect: .OpenAiChat,
+            base_url: "https://api.example",
+            oauth: .Some(arahkan.domain.OAuthProviderConfig {
+                token_url: "https://issuer.example/token",
+                authorize_url: .Some("https://issuer.example/authorize"),
+                device_url: .Some("https://issuer.example/device"),
+                client_id: "public-client",
+            }),
+        }],
+        accounts: [
+            arahkan.domain.UpstreamAccountConfig {
+                id: "alice",
+                provider_id: "issuer",
+                secret_ref: "vault:alice",
+                label: "Alice Personal",
+                oauth: .Some(arahkan.domain.OAuthAccountConfig {}),
+            },
+            arahkan.domain.UpstreamAccountConfig {
+                id: "bob",
+                provider_id: "issuer",
+                secret_ref: "vault:bob",
+                oauth: .Some(arahkan.domain.OAuthAccountConfig {}),
+            },
+        ],
+    }
+}
+
+priv fn make_login_request(method: str, path: str, headers: str, body: str) -> http.Request fails { http.Rejected } {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("$method $path HTTP/1.1\r\n${headers}Content-Length: ${body.len()}\r\n\r\n")
+    let end = rx.len()
+    let head = http.parse_head(rx.view_of(), end)?
+    rx.push_str(body)
+    let span = std.bytes.Span { off: end.to_u32(), len: body.len().to_u32() }
+    let trailers = std.bytes.Span { off: rx.len().to_u32(), len: 0 }
+    http.Request.from_wire(http.WireRequest { head, body: span, trailers }, move rx)
+}
+
+priv fn login_command(headers: str, json: str) -> http.Response needs { OAuthLogin } fails { http.Rejected } {
+    OAuthLogin.control(make_login_request("POST", "/api/v1/oauth", headers, json)?)
+}
+
+priv fn login_callback(host: str, query: str) -> http.Response needs { OAuthLogin } fails { http.Rejected } {
+    OAuthLogin.callback(make_login_request("GET", "/oauth/callback?$query", "Host: $host\r\n", "")?)
+}
+
+priv fn login_response_text(response: http.Response) -> str {
+    if response.body is .Text(text) { return text.clone() }
+    ""
+}
+
+priv fn script_oauth_reply(status: u16, body: str) needs { UpstreamTransportCtrl } {
+    UpstreamTransportCtrl.push_response(
+        UpstreamResponseHead { status, content_type: "application/json", headers: [] },
+        [std.bytes.of_str(body)],
+    )
+}
+
+priv fn stored_login_access(secret_ref: str) -> str needs { SecretStore } fails { SecretError, OAuthError } {
+    let secret = SecretStore.get(secret_ref)?
+    defer arahkan.domain.SecretBytes.zeroize(move secret)
+    let bundle = OAuthTokenBundle.from_secret(secret)?
+    defer OAuthTokenBundle.zeroize(move bundle)
+    bundle.access_token.clone()
+}
+
+priv const LOGIN_HEADERS: str = "Host: 127.0.0.1:8787\r\nAuthorization: Bearer dashboard-test\r\n"
+priv const LOGIN_TOKEN_REPLY: str = r#"{"token_type":"Bearer","access_token":"account-access","refresh_token":"account-refresh","expires_in":3600}"#
+
+@tag("native")
+test "OAuth code login protects management, verifies callback state, and stores tokens once" {
+    let config = login_config()
+    let callback_port: u16 = 31001
+    provide {
+        std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(),
+        LoginCryptoFixture, OAuthRuntime.Live(config), OAuthLogin.Live(config, callback_port),
+    } {
+        SecretStore.put("vault:control", arahkan.domain.SecretBytes.from_str("dashboard-test"))?
+        let start = r#"{"action":"start_code","account_id":"alice"}"#
+        assert login_command("Host: 127.0.0.1:8787\r\n", start)?.status == 401
+        assert login_command("${LOGIN_HEADERS}Origin: https://external.example\r\n", start)?.status == 403
+
+        let offered = login_command(LOGIN_HEADERS, start)?
+        assert offered.status == 202
+        assert offered.header("Cache-Control") == .Some("no-store")
+        let reply = login_response_text(offered)
+        assert reply.contains("code_challenge_method=S256")
+        assert reply.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A31001%2Foauth%2Fcallback")
+        assert reply.contains("Upstream Account")
+        assert !reply.contains("Alice Personal")
+        assert !reply.contains("dBjftJeZ4CVP")
+        assert !reply.contains("access_token")
+
+        assert login_callback("external.example", "state=loopback-nonce&code=grant")?.status == 400
+        assert login_callback("127.0.0.1:31001", "state=incorrect&code=grant")?.status == 400
+        assert login_callback("127.0.0.1:31001", "state=loopback-nonce&code=grant&code=duplicate")?.status == 400
+        assert UpstreamTransportCtrl.recorded_requests().is_empty()
+
+        script_oauth_reply(200, LOGIN_TOKEN_REPLY)
+        let completed = login_callback("127.0.0.1:31001", "state=loopback-nonce&code=grant")?
+        assert completed.status == 200
+        assert completed.header("Referrer-Policy") == .Some("no-referrer")
+        assert !login_response_text(completed).contains("account-access")
+        assert login_callback("127.0.0.1:31001", "state=loopback-nonce&code=grant")?.status == 400
+        assert UpstreamTransportCtrl.recorded_requests().len() == 1
+        assert stored_login_access("vault:alice")? == "account-access"
+        let other: Option<str> = try stored_login_access("vault:bob")
+        assert other.is_none()
+    }
+}
+
+@tag("native")
+test "OAuth device login polls on the Gateway and respects pending and slow-down intervals" {
+    let config = login_config()
+    let callback_port: u16 = 0
+    provide {
+        std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(),
+        OAuthCrypto.Off, OAuthRuntime.Live(config), OAuthLogin.Live(config, callback_port),
+    } {
+        std.sys.Clock.Test.set_step(std.time.nanos(0))
+        SecretStore.put("vault:control", arahkan.domain.SecretBytes.from_str("dashboard-test"))?
+        script_oauth_reply(200, r#"{"device_code":"sensitive-device-code","user_code":"ABCD-EFGH","verification_uri":"https://issuer.example/activate","expires_in":300,"interval":5}"#)
+        script_oauth_reply(400, r#"{"error":"authorization_pending"}"#)
+        script_oauth_reply(400, r#"{"error":"slow_down"}"#)
+        script_oauth_reply(200, LOGIN_TOKEN_REPLY)
+        let start = login_command(LOGIN_HEADERS, r#"{"action":"start_device","account_id":"bob"}"#)?
+        assert start.status == 202
+        let details = login_response_text(start)
+        assert details.contains("ABCD-EFGH")
+        assert details.contains("https://issuer.example/activate")
+        assert !details.contains("sensitive-device-code")
+
+        let status = r#"{"action":"status","account_id":"bob"}"#
+        assert login_command(LOGIN_HEADERS, status)?.status == 200
+        OAuthLogin.poll_due()
+        assert UpstreamTransportCtrl.recorded_requests().len() == 1
+        std.sys.Clock.Test.advance(std.time.seconds(5))
+        OAuthLogin.poll_due()
+        assert UpstreamTransportCtrl.recorded_requests().len() == 2
+        std.sys.Clock.Test.advance(std.time.seconds(5))
+        OAuthLogin.poll_due()
+        assert UpstreamTransportCtrl.recorded_requests().len() == 3
+        std.sys.Clock.Test.advance(std.time.seconds(9))
+        OAuthLogin.poll_due()
+        assert UpstreamTransportCtrl.recorded_requests().len() == 3
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        OAuthLogin.poll_due()
+        assert UpstreamTransportCtrl.recorded_requests().len() == 4
+        let ready = login_response_text(login_command(LOGIN_HEADERS, status)?)
+        assert ready.contains("authenticated")
+        assert !ready.contains("account-access")
+        assert stored_login_access("vault:bob")? == "account-access"
+        let other: Option<str> = try stored_login_access("vault:alice")
+        assert other.is_none()
+    }
+}
