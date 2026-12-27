@@ -343,28 +343,40 @@ test "macOS Keychain put/get/delete round-trips with entitlement fallback" {
         assert MacosKeychainFfi.delete(nul_ref) < 0
 
         let ref_name = "arahkan-test-kc-${std.perf.now_ns()}"
+        let is_ci = std.sys.Env.var("CI").is_some()
         let put_res = try macos_keychain_put(ref_name, arahkan.domain.SecretBytes.from_str("sk-macos-test"))
         match put_res {
             .Ok(()) => {
                 defer { let _ = try macos_keychain_delete(ref_name) }
-                {
-                    let got = macos_keychain_get(ref_name)?
-                    defer arahkan.domain.SecretBytes.zeroize(move got)
-                    assert got.to_str()? == "sk-macos-test"
-                }
-                macos_keychain_delete(ref_name)?
-                match (try macos_keychain_get(ref_name)) {
-                    .Err(.NotFound) => ()
-                    .Err(_) => assert false
-                    .Ok(s) => {
-                        arahkan.domain.SecretBytes.zeroize(move s)
-                        assert false
+                let got_res = try macos_keychain_get(ref_name)
+                match move got_res {
+                    .Ok(got) => {
+                        defer arahkan.domain.SecretBytes.zeroize(move got)
+                        assert got.to_str()? == "sk-macos-test"
+                        let del_res = try macos_keychain_delete(ref_name)
+                        match del_res {
+                            .Ok(()) => {
+                                match (try macos_keychain_get(ref_name)) {
+                                    .Err(.NotFound) => ()
+                                    .Err(.AccessDenied) => assert is_ci
+                                    .Err(_) => assert false
+                                    .Ok(s) => {
+                                        arahkan.domain.SecretBytes.zeroize(move s)
+                                        assert false
+                                    }
+                                }
+                            }
+                            .Err(.AccessDenied) => assert is_ci
+                            .Err(_) => assert false
+                        }
                     }
+                    .Err(.AccessDenied) => assert is_ci
+                    .Err(_) => assert false
                 }
             }
             .Err(.AccessDenied) => {
-                // Headless CI runners without an Aqua session deny ad-hoc binary Keychain writes.
-                assert std.sys.Env.var("CI").is_some()
+                // Headless CI runners without an Aqua session deny ad-hoc binary Keychain access.
+                assert is_ci
             }
             .Err(_) => assert false
         }
