@@ -1,0 +1,237 @@
+namespace arahkan.gateway
+
+priv fn tier_pool_config(options: str) -> arahkan.domain.GatewayConfig fails { arahkan.domain.ConfigError } {
+    let config = r#"
+[[providers]]
+id = "openai"
+dialect = "openai_chat"
+base_url = "https://api.openai.com"
+auth_kind = "bearer"
+models = ["gpt-4.1"]
+
+[[accounts]]
+id = "free"
+provider = "openai"
+secret_ref = "free-key"
+tier = "free"
+tags = ["personal"]
+
+[[accounts]]
+id = "unused"
+provider = "openai"
+secret_ref = "unused-key"
+tier = "free"
+
+[[accounts]]
+id = "paid"
+provider = "openai"
+secret_ref = "paid-key"
+
+[[tier_pools]]
+name = "free-tools"
+tier = "free"
+tags = ["personal"]
+tools = true
+
+[[tier_pools]]
+name = "paid"
+tier = "pay-as-you-go"
+
+[[routes]]
+name = "smart"
+tier_pools = ["free-tools", "paid"]
+"#
+    config.push(options)
+    arahkan.domain.parse_config(config)?
+}
+
+priv fn tier_pool_request() -> http.TestRes needs { http.Exchange } {
+    http.call_exchange(http.TestReq.post("/v1/chat/completions")
+        .body_json(r#"{"model":"smart","messages":[]}"#))
+}
+
+priv fn tier_pool_upstream_response(secret: str, status: u16, headers: Vec<arahkan.domain.HeaderPair>)
+    needs { UpstreamTransportCtrl } {
+    UpstreamTransportCtrl.push_auth_response(
+        .Bearer, secret,
+        UpstreamResponseHead { status, content_type: "application/json", headers: headers.clone() },
+        [std.bytes.of_str(r#"{"choices":[]}"#)],
+    )
+}
+
+@tag("native")
+test "Gateway returns free_pool_exhausted and never dispatches to a paid account by default" {
+    let cfg = tier_pool_config("")?
+    provide {
+        std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(),
+        QuotaRuntime.Off, OAuthRuntime.Off, OAuthLogin.Off, GatewayExchange(cfg),
+    } {
+        SecretStore.put("free-key", arahkan.domain.SecretBytes.from_str("free-test"))?
+        SecretStore.put("paid-key", arahkan.domain.SecretBytes.from_str("paid-test"))?
+        for _ in 0..3 {
+            tier_pool_upstream_response("free-test", 429, [arahkan.domain.HeaderPair { name: "Retry-After", value: "40" }])
+        }
+        let result = tier_pool_request()
+        assert result.status == 429
+        assert result.header("x-arahkan-limit-reason") == .Some("free_pool_exhausted")
+        assert result.header("Retry-After") == .Some("40")
+        assert UpstreamTransportCtrl.recorded_requests().len() == 1
+        assert tier_pool_request().status == 429
+        assert UpstreamTransportCtrl.recorded_requests().len() == 1
+    }
+}
+
+@tag("native")
+test "Gateway uses paid spillover only after the eligible free Tier Pool is exhausted" {
+    let cfg = tier_pool_config("allow_paid_spillover = true\n")?
+    provide {
+        std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(),
+        QuotaRuntime.Off, OAuthRuntime.Off, OAuthLogin.Off, GatewayExchange(cfg),
+    } {
+        SecretStore.put("free-key", arahkan.domain.SecretBytes.from_str("free-test"))?
+        SecretStore.put("paid-key", arahkan.domain.SecretBytes.from_str("paid-test"))?
+        tier_pool_upstream_response("free-test", 200, [])
+        assert tier_pool_request().status == 200
+        assert UpstreamTransportCtrl.recorded_requests().len() == 1
+        tier_pool_upstream_response("free-test", 429, [])
+        tier_pool_upstream_response("paid-test", 200, [])
+        assert tier_pool_request().status == 200
+        assert UpstreamTransportCtrl.recorded_requests().len() == 3
+    }
+}
+
+@tag("native")
+test "Gateway Tier Pool filters requested capabilities and recovers when the exhausted Quota Window resets" {
+    let cfg = arahkan.domain.parse_config(r#"
+[[providers]]
+id = "custom"
+dialect = "openai_chat"
+base_url = "https://example.test"
+default_tier = "free"
+
+[[providers.model_metadata]]
+id = "plain"
+max_context_tokens = 64000
+
+[[providers.model_metadata]]
+id = "small"
+tools = true
+max_context_tokens = 2048
+
+[[providers.model_metadata]]
+id = "capable"
+tools = true
+max_context_tokens = 64000
+
+[[accounts]]
+id = "free"
+provider = "custom"
+secret_ref = "free-key"
+
+[[accounts]]
+id = "paid"
+provider = "custom"
+secret_ref = "paid-key"
+tier = "subscription"
+
+[[tier_pools]]
+name = "free"
+tier = "free"
+max_context_tokens = 8192
+
+[[tier_pools]]
+name = "subscription"
+tier = "subscription"
+
+[[routes]]
+name = "smart"
+tier_pools = ["free"]
+
+[[route_profiles]]
+name = "balanced"
+tier_pools = ["free", "subscription"]
+allow_paid_spillover = true
+"#)?
+    assert cfg.accounts[0].tier is .Free
+    assert cfg.accounts[1].tier is .Subscription
+    let feed = arahkan.quota.resolve_limit_feed(arahkan.quota.compiled_in_limit_feed(), .None, [], cfg.providers)?
+    let rt = RouterRuntime.from_config(cfg)
+    let rt_q = RouterRuntime.share(rt)
+    provide {
+        std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(),
+        OAuthRuntime.Off, OAuthLogin.Off, arahkan.ledger.QuotaStore.Memory(), WidgetSnapshotSink.Memory(), http.SseHub.None,
+        GatewayExchangeWithRuntime(cfg, move rt), QuotaRuntime.Live(cfg, move rt_q, feed),
+    } {
+        std.sys.Clock.Test.set_step(std.time.nanos(0))
+        SecretStore.put("free-key", arahkan.domain.SecretBytes.from_str("free-test"))?
+        SecretStore.put("paid-key", arahkan.domain.SecretBytes.from_str("paid-test"))?
+        let req = http.TestReq.post("/v1/chat/completions").body_json(
+            r#"{"model":"smart","messages":[],"tools":[{"type":"function","function":{"name":"search"}}]}"#,
+        )
+        tier_pool_upstream_response("free-test", 200, [
+            arahkan.domain.HeaderPair { name: "x-ratelimit-limit-requests", value: "8" },
+            arahkan.domain.HeaderPair { name: "x-ratelimit-remaining-requests", value: "0" },
+            arahkan.domain.HeaderPair { name: "x-ratelimit-reset-requests", value: "11s" },
+        ])
+        assert http.call_exchange(req).status == 200
+        let sent = UpstreamTransportCtrl.recorded_requests()
+        assert sent.len() == 1
+        assert (std.text.from_utf8_slice(sent[0].body) ?? "").contains(r#""model":"capable""#)
+        let exhausted = http.call_exchange(req)
+        assert exhausted.status == 429
+        assert exhausted.header("Retry-After") == .Some("11")
+        assert UpstreamTransportCtrl.recorded_requests().len() == 1
+        std.sys.Clock.Test.advance(std.time.seconds(11))
+        tier_pool_upstream_response("free-test", 200, [])
+        assert http.call_exchange(req).status == 200
+        assert UpstreamTransportCtrl.recorded_requests().len() == 2
+    }
+}
+
+@tag("native")
+test "Gateway Tier Pool backs off repeated upstream 429s with no reset or Retry-After" {
+    let cfg = tier_pool_config("")?
+    provide {
+        std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(),
+        QuotaRuntime.Off, OAuthRuntime.Off, OAuthLogin.Off, GatewayExchange(cfg),
+    } {
+        std.sys.Clock.Test.set_step(std.time.nanos(0))
+        SecretStore.put("free-key", arahkan.domain.SecretBytes.from_str("free-test"))?
+        for seconds in [30u64, 60u64, 300u64] {
+            tier_pool_upstream_response("free-test", 429, [])
+            let result = tier_pool_request()
+            assert result.status == 429
+            assert (result.header("Retry-After") ?? "") == "$seconds"
+            std.sys.Clock.Test.advance(std.time.seconds(seconds.to_i64()))
+        }
+        tier_pool_upstream_response("free-test", 200, [])
+        assert tier_pool_request().status == 200
+        assert UpstreamTransportCtrl.recorded_requests().len() == 4
+    }
+}
+
+@tag("native")
+test "Gateway Tier Pool prefers the Target with more remaining quota on its tightest window" {
+    let cfg = tier_pool_config("")?
+    cfg.accounts[1].tags.push("personal")
+    let feed = arahkan.quota.resolve_limit_feed(arahkan.quota.compiled_in_limit_feed(), .None, [], cfg.providers)?
+    let rt = RouterRuntime.from_config(cfg)
+    let rt_q = RouterRuntime.share(rt)
+    provide {
+        std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(),
+        OAuthRuntime.Off, OAuthLogin.Off, arahkan.ledger.QuotaStore.Memory(), WidgetSnapshotSink.Memory(), http.SseHub.None,
+        GatewayExchangeWithRuntime(cfg, move rt), QuotaRuntime.Live(cfg, move rt_q, feed),
+    } {
+        SecretStore.put("free-key", arahkan.domain.SecretBytes.from_str("free-test"))?
+        SecretStore.put("unused-key", arahkan.domain.SecretBytes.from_str("second-free-test"))?
+        tier_pool_upstream_response("free-test", 200, [
+            arahkan.domain.HeaderPair { name: "x-ratelimit-remaining-requests", value: "1" },
+        ])
+        assert tier_pool_request().status == 200
+        tier_pool_upstream_response("second-free-test", 200, [])
+        assert tier_pool_request().status == 200
+        let sent = UpstreamTransportCtrl.recorded_requests()
+        assert sent.len() == 2
+        assert sent[1].auth_matched
+    }
+}

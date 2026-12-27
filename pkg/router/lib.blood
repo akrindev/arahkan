@@ -51,7 +51,7 @@ priv fn resolved_target(
         model_id: target.model_id.clone(),
         priority: target.priority,
         weight: target.weight,
-        is_free_tier: target.is_free_tier,
+        is_free_tier: account.tier is .Free || target.is_free_tier,
         cost_per_million_micro_usd: target.cost_per_million_micro_usd,
         capabilities: target.capabilities,
     }

@@ -28,6 +28,14 @@ pub enum RouteProfile {
 }
 
 @derive(Copy, Eq, Show)
+pub enum BillingTier {
+    Free
+    Subscription
+    PayAsYouGo
+    Local
+}
+
+@derive(Copy, Eq, Show)
 pub struct CapabilityMask {
     pub tools: bool = false
     pub vision_images: bool = false
@@ -90,6 +98,8 @@ pub struct ProviderConfig {
     pub extra_headers: Vec<HeaderPair> = []
     pub usage_path: Option<str> = .None
     pub models: Vec<str> = []
+    pub model_metadata: Vec<RoutingModel> = []
+    pub default_tier: BillingTier = .PayAsYouGo
     pub quota_headers: Option<QuotaHeaderParser> = .None
     pub oauth: Option<OAuthProviderConfig> = .None
 }
@@ -102,6 +112,8 @@ pub struct UpstreamAccountConfig {
     pub label: str = ""
     pub enabled: bool = true
     pub poll_usage: bool = true
+    pub tier: BillingTier = .PayAsYouGo
+    pub tags: Vec<str> = []
     pub monthly_budget_usd: Option<str> = .None
     pub budget_soft_warning_pct: u8 = DEFAULT_BUDGET_SOFT_WARNING_PCT
     pub budget_hard_cap: bool = true
@@ -151,7 +163,8 @@ pub struct RouteConfig {
     pub strict_capabilities: bool = false
     pub connect_timeout_ms: u64 = DEFAULT_CONNECT_TIMEOUT_MS
     pub idle_timeout_ms: u64 = DEFAULT_IDLE_TIMEOUT_MS
-    pub targets: Vec<RouteTargetConfig>
+    pub targets: Vec<RouteTargetConfig> = []
+    pub tier_policy: TierPoolPolicy = TierPoolPolicy {}
 }
 
 @derive(Eq, Show)
@@ -171,6 +184,8 @@ pub struct GatewayConfig {
     pub limit_overrides: Vec<LimitOverrideConfig> = []
     pub providers: Vec<ProviderConfig> = []
     pub accounts: Vec<UpstreamAccountConfig> = []
+    pub tier_pools: Vec<TierPoolConfig> = []
+    pub route_profiles: Vec<RouteProfileConfig> = []
     pub routes: Vec<RouteConfig> = []
 }
 
@@ -543,7 +558,7 @@ priv fn parse_providers(doc: toml.Value) -> Vec<ProviderConfig> fails { ConfigEr
         let prefix = "providers[$i]"
         reject_unknown_keys(
             items[i],
-            ["id", "dialect", "base_url", "auth_kind", "extra_headers", "usage_path", "models", "quota_headers", "oauth"],
+            ["id", "dialect", "base_url", "auth_kind", "extra_headers", "usage_path", "models", "model_metadata", "default_tier", "quota_headers", "oauth"],
             prefix,
         )?
         let id = require_str(items[i], "id", "$prefix.id")?
@@ -566,6 +581,12 @@ priv fn parse_providers(doc: toml.Value) -> Vec<ProviderConfig> fails { ConfigEr
             usage_path = .Some(path)
         }
         let models = string_list(items[i], "models", "$prefix.models")? ?? []
+        let model_metadata = parse_routing_models(items[i], models, "$prefix.model_metadata")?
+        let default_tier = if items[i].get("default_tier").is_some() {
+            parse_billing_tier(require_str(items[i], "default_tier", "$prefix.default_tier")?, "$prefix.default_tier")?
+        } else {
+            builtin_provider(id).map { move p => p.default_tier }.unwrap_or(.PayAsYouGo)
+        }
         let quota_headers: Option<QuotaHeaderParser> = match optional_str(items[i], "quota_headers", "", "$prefix.quota_headers")? {
             "" => .None
             "openai" => .Some(.OpenAi)
@@ -574,7 +595,7 @@ priv fn parse_providers(doc: toml.Value) -> Vec<ProviderConfig> fails { ConfigEr
             _ => fail config_error("$prefix.quota_headers", "expected openai, anthropic, or none")
         }
         let oauth = parse_provider_oauth(items[i], "$prefix.oauth", base_url, auth_kind)?
-        providers.push(ProviderConfig { id, dialect, base_url, auth_kind, extra_headers, usage_path, models, quota_headers, oauth })
+        providers.push(ProviderConfig { id, dialect, base_url, auth_kind, extra_headers, usage_path, models, model_metadata, default_tier, quota_headers, oauth })
     }
     providers
 }
@@ -751,6 +772,8 @@ priv fn parse_accounts(doc: toml.Value, mut providers: Vec<ProviderConfig>) -> V
                 "label",
                 "enabled",
                 "poll_usage",
+                "tier",
+                "tags",
                 "monthly_budget_usd",
                 "budget_soft_warning_pct",
                 "budget_hard_cap",
@@ -780,6 +803,12 @@ priv fn parse_accounts(doc: toml.Value, mut providers: Vec<ProviderConfig>) -> V
         let label = optional_str(items[i], "label", "", "$prefix.label")?
         let enabled = optional_bool(items[i], "enabled", true, "$prefix.enabled")?
         let poll_usage = optional_bool(items[i], "poll_usage", true, "$prefix.poll_usage")?
+        let tier = if items[i].get("tier").is_some() {
+            parse_billing_tier(require_str(items[i], "tier", "$prefix.tier")?, "$prefix.tier")?
+        } else {
+            providers[provider_idx].default_tier
+        }
+        let tags = string_list(items[i], "tags", "$prefix.tags")? ?? []
         let monthly_budget_usd = optional_nonneg_usd_str(items[i], "monthly_budget_usd", "$prefix.monthly_budget_usd")?
         let budget_soft_warning_pct = parse_pct(
             items[i],
@@ -796,6 +825,8 @@ priv fn parse_accounts(doc: toml.Value, mut providers: Vec<ProviderConfig>) -> V
             label,
             enabled,
             poll_usage,
+            tier,
+            tags,
             monthly_budget_usd,
             budget_soft_warning_pct,
             budget_hard_cap,
@@ -962,7 +993,7 @@ priv fn parse_capabilities(table: toml.Value, path: str) -> CapabilityMask fails
     }
 }
 
-priv fn parse_routes(doc: toml.Value, accounts: [UpstreamAccountConfig]) -> Vec<RouteConfig> fails { ConfigError } {
+priv fn parse_routes(doc: toml.Value, accounts: [UpstreamAccountConfig], pools: [TierPoolConfig]) -> Vec<RouteConfig> fails { ConfigError } {
     let routes: Vec<RouteConfig> = []
     let seen = Set.new()
     let .Some(val) = doc.get("routes") else {
@@ -976,7 +1007,7 @@ priv fn parse_routes(doc: toml.Value, accounts: [UpstreamAccountConfig]) -> Vec<
         let prefix = "routes[$i]"
         reject_unknown_keys(
             items[i],
-            ["name", "strategy", "strict_capabilities", "connect_timeout_ms", "idle_timeout_ms", "targets"],
+            ["name", "strategy", "strict_capabilities", "connect_timeout_ms", "idle_timeout_ms", "targets", "tier_pools", "allow_paid_spillover"],
             prefix,
         )?
         let name = require_str(items[i], "name", "$prefix.name")?
@@ -988,15 +1019,18 @@ priv fn parse_routes(doc: toml.Value, accounts: [UpstreamAccountConfig]) -> Vec<
         let strict_capabilities = optional_bool(items[i], "strict_capabilities", false, "$prefix.strict_capabilities")?
         let connect_timeout_ms = parse_timeout_ms(items[i], "connect_timeout_ms", DEFAULT_CONNECT_TIMEOUT_MS, "$prefix.connect_timeout_ms")?
         let idle_timeout_ms = parse_timeout_ms(items[i], "idle_timeout_ms", DEFAULT_IDLE_TIMEOUT_MS, "$prefix.idle_timeout_ms")?
-        let .Some(targets_val) = items[i].get("targets") else {
-            fail config_error("$prefix.targets", "Route '$name' must declare at least one Target")
+        let tier_policy = parse_tier_pool_policy(items[i], pools, prefix)?
+        let targets_val = items[i].get("targets")
+        if !tier_policy.pools.is_empty() && targets_val.is_some() {
+            fail config_error("$prefix.targets", "declare either static Targets or Tier Pools")
         }
         let target_items = match targets_val {
-            .Array { items: ts } => ts
+            .Some(.Array { items: ts }) => ts
+            .None => []
             _ => fail config_error("$prefix.targets", "expected array of tables [[routes.targets]]")
         }
-        if target_items.is_empty() {
-            fail config_error("$prefix.targets", "Route '$name' must declare at least one Target")
+        if target_items.is_empty() && tier_policy.pools.is_empty() {
+            fail config_error("$prefix.targets", "Route '$name' must declare at least one Target or Tier Pool")
         }
         let targets: Vec<RouteTargetConfig> = []
         for j in 0..target_items.len() {
@@ -1038,6 +1072,7 @@ priv fn parse_routes(doc: toml.Value, accounts: [UpstreamAccountConfig]) -> Vec<
             connect_timeout_ms,
             idle_timeout_ms,
             targets,
+            tier_policy,
         })
     }
     routes
@@ -1051,7 +1086,7 @@ pub fn parse_config(text: str) -> GatewayConfig fails { ConfigError } {
             fail ConfigError { path: "arahkan.toml", message: msg, line, col }
         }
     }
-    reject_unknown_keys(doc, ["gateway", "providers", "accounts", "routes", "budgets", "limit_overrides"], "")?
+    reject_unknown_keys(doc, ["gateway", "providers", "accounts", "routes", "budgets", "limit_overrides", "tier_pools", "route_profiles"], "")?
     let host = DEFAULT_BIND_HOST.clone()
     let port: u16 = DEFAULT_BIND_PORT
     let default_profile: RouteProfile = .Balanced
@@ -1138,7 +1173,9 @@ pub fn parse_config(text: str) -> GatewayConfig fails { ConfigError } {
     let providers = parse_providers(doc)?
     let accounts = parse_accounts(doc, mut providers)?
     validate_oauth_secret_refs(accounts, control_secret_ref)?
-    let routes = parse_routes(doc, accounts)?
+    let tier_pools = parse_tier_pools(doc)?
+    let route_profiles = parse_route_profiles(doc, tier_pools)?
+    let routes = parse_routes(doc, accounts, tier_pools)?
     GatewayConfig {
         host,
         port,
@@ -1155,6 +1192,8 @@ pub fn parse_config(text: str) -> GatewayConfig fails { ConfigError } {
         limit_overrides,
         providers,
         accounts,
+        tier_pools,
+        route_profiles,
         routes,
     }
 }

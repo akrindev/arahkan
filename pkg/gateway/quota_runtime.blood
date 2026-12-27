@@ -24,6 +24,20 @@ pub shareable service QuotaRuntime default QuotaRuntime.Off {
         let _ = now_ms
         .Allowed
     }
+    fn tier_pool_catalog(config: arahkan.domain.GatewayConfig) -> Map<str, Vec<arahkan.domain.RoutingModel>> {
+        default_tier_pool_catalog(config)
+    }
+    fn routing_headroom(account_id: str, model_id: str, now_ms: u64) -> arahkan.quota.RoutingHeadroom {
+        let _ = account_id
+        let _ = model_id
+        let _ = now_ms
+        arahkan.quota.RoutingHeadroom {}
+    }
+    fn observe_rate_limit(provider_id: str, account_id: str, model_id: str, headers: [arahkan.domain.HeaderPair], now_ms: u64) -> arahkan.quota.RoutingHeadroom {
+        let _ = provider_id
+        let _ = headers
+        QuotaRuntime.routing_headroom(account_id, model_id, now_ms)
+    }
     fn record_observation(obs: arahkan.domain.PassThroughObservation, latency_ms: u64, now_ms: u64) {
         let _ = obs
         let _ = latency_ms
@@ -35,7 +49,6 @@ pub shareable service QuotaRuntime default QuotaRuntime.Off {
         account_id: str,
         model_id: str,
         status: u16,
-        headers: [arahkan.domain.HeaderPair],
         limit_reason: str,
         now_ms: u64,
     ) {
@@ -44,7 +57,6 @@ pub shareable service QuotaRuntime default QuotaRuntime.Off {
         let _ = account_id
         let _ = model_id
         let _ = status
-        let _ = headers
         let _ = limit_reason
         let _ = now_ms
     }
@@ -379,9 +391,24 @@ priv fn restore_spend_from_ledger(
     .Some((move account_spend, global_spend))
 }
 
+priv fn seed_target_windows(
+    mut engine: arahkan.quota.EngineState,
+    feed: arahkan.quota.LimitFeedV1,
+    provider_id: str,
+    account_id: str,
+    model_id: str,
+    now_ms: u64,
+) {
+    let .Some(model) = arahkan.quota.find_feed_model(feed, provider_id, model_id) else { return }
+    for window in model.windows {
+        engine.seed_from_limit_feed(provider_id, account_id, model_id, window, now_ms)
+    }
+}
+
 priv fn initial_quota_state(
     config: arahkan.domain.GatewayConfig,
     feed: arahkan.quota.LimitFeedV1,
+    catalog: Map<str, Vec<arahkan.domain.RoutingModel>>,
 ) -> std.sync.Mutex<QuotaState> needs { std.sys.Clock, arahkan.ledger.QuotaStore } {
     let engine = arahkan.quota.EngineState.new()
     let poll_scheduler = arahkan.quota.PollSchedulerState.new()
@@ -399,15 +426,13 @@ priv fn initial_quota_state(
         for target in route.targets {
             let .Some(account) = config.find_account(target.account_id) else { continue }
             if !account.enabled { continue }
-            for provider in feed.providers {
-                if provider.provider_id != account.provider_id { continue }
-                for model in provider.models {
-                    if model.model_id != target.model_id { continue }
-                    for window in model.windows {
-                        engine.seed_from_limit_feed(provider.provider_id, account.id, model.model_id, window, now)
-                    }
-                }
-            }
+            seed_target_windows(mut engine, feed, account.provider_id, account.id, target.model_id, now)
+        }
+    }
+    for pool in config.tier_pools {
+        let targets = arahkan.router.resolve_pool_targets(config, "", pool, catalog, arahkan.domain.CapabilityMask {}, 0)
+        for target in targets {
+            seed_target_windows(mut engine, feed, target.provider_id, target.account_id, target.model_id, now)
         }
     }
 
@@ -613,8 +638,27 @@ pub layer QuotaRuntime.Live(
 ): QuotaRuntime needs { std.sys.Clock, SecretStore, UpstreamTransport, OAuthRuntime, arahkan.ledger.QuotaStore, WidgetSnapshotSink, http.SseHub } {
     let router_slot: std.sync.Mutex<RouterRuntime> = std.sync.Mutex.new(move router)
     defer release_router_slot(move router_slot)
-    let state: std.sync.Mutex<QuotaState> = initial_quota_state(config, feed)
+    let catalog: Map<str, Vec<arahkan.domain.RoutingModel>> = arahkan.quota.routing_catalog(feed, config)
+    let state: std.sync.Mutex<QuotaState> = initial_quota_state(config, feed, catalog)
     defer release_quota_state(move state)
+
+    fn tier_pool_catalog(_config: arahkan.domain.GatewayConfig) -> Map<str, Vec<arahkan.domain.RoutingModel>> {
+        catalog.clone()
+    }
+
+    fn routing_headroom(account_id: str, model_id: str, now_ms: u64) -> arahkan.quota.RoutingHeadroom {
+        std.sync.Mutex.with(state, { st => st.engine.routing_headroom(account_id, model_id, now_ms) })
+    }
+
+    fn observe_rate_limit(provider_id: str, account_id: str, model_id: str, headers: [arahkan.domain.HeaderPair], now_ms: u64) -> arahkan.quota.RoutingHeadroom {
+        let parser = arahkan.quota.find_quota_header_parser(feed, provider_id)
+        std.sync.Mutex.with(state, { mut st =>
+            if !headers.is_empty() {
+                let _ = st.engine.reconcile_live_headers(provider_id, account_id, model_id, 429, headers, arahkan.domain.TokenUsage {}, now_ms, parser)
+            }
+            st.engine.routing_headroom(account_id, model_id, now_ms)
+        })
+    }
 
     fn current_wall_ms(_fallback_ms: u64) -> u64 {
         wall_ms()
@@ -871,24 +915,11 @@ pub layer QuotaRuntime.Live(
         account_id: str,
         model_id: str,
         status: u16,
-        headers: [arahkan.domain.HeaderPair],
         limit_reason: str,
         now_ms: u64,
     ) {
         let commit: ObsCommit = std.sync.Mutex.with(state, { mut st =>
             maybe_rollover_month(mut st, now_ms)
-            if !account_id.is_empty() && !headers.is_empty() {
-                let _ = st.engine.reconcile_live_headers(
-                    provider_id,
-                    account_id,
-                    model_id,
-                    status,
-                    headers,
-                    arahkan.domain.TokenUsage {},
-                    now_ms,
-                    arahkan.quota.find_quota_header_parser(feed, provider_id),
-                )
-            }
             let headroom_updates = collect_account_headroom_updates(config, st, account_id)
             if !account_id.is_empty() {
                 st.poll_scheduler.request_trigger(account_id, .RateLimited429, now_ms)

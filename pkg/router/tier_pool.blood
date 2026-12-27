@@ -1,0 +1,76 @@
+namespace arahkan.router
+
+priv fn model_usable_for_dialect(model_id: str, dialect: arahkan.domain.Dialect) -> bool {
+    if !(dialect is .Gemini) { return true }
+    // Gemini puts the catalog model ID into a URL path segment.
+    if model_id.is_empty() { return false }
+    for c in std.bytes.of_str(model_id) {
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '_' || c == '.') {
+            return false
+        }
+    }
+    true
+}
+
+pub fn resolve_pool_targets(
+    config: arahkan.domain.GatewayConfig,
+    route_name: str,
+    pool: arahkan.domain.TierPoolConfig,
+    catalog: Map<str, Vec<arahkan.domain.RoutingModel>>,
+    required: arahkan.domain.CapabilityMask,
+    requested_tokens: u64,
+) -> Vec<ResolvedTarget> {
+    let targets: Vec<ResolvedTarget> = []
+    let context_tokens = std.num.max(pool.max_context_tokens, requested_tokens)
+    for account in config.accounts {
+        if !account.enabled || account.tier != pool.tier { continue }
+        let tagged = for tag in pool.tags {
+            if !account.tags.contains(tag) { break false }
+        } else { true }
+        if !tagged { continue }
+        let .Some(provider) = config.find_provider(account.provider_id) else { continue }
+        let .Some(models) = catalog.get_view(account.provider_id) else { continue }
+        for model in models {
+            if !model_usable_for_dialect(model.id, provider.dialect)
+                || model.max_context_tokens < context_tokens
+                || !model.capabilities.supports(pool.capabilities)
+                || !model.capabilities.supports(required) {
+                continue
+            }
+            targets.push(resolved_target(route_name, arahkan.domain.RouteTargetConfig {
+                account_id: account.id.clone(),
+                model_id: model.id.clone(),
+                capabilities: model.capabilities,
+            }, account, provider))
+        }
+    }
+    targets
+}
+
+// Every dispatchable Target in a Tier Pool is ranked by its tightest Quota Window.
+pub fn rank_pool_targets(
+    targets: [ResolvedTarget],
+    metrics: Map<str, TargetMetrics>,
+    remaining_bps: Map<str, u32>,
+) -> Vec<ResolvedTarget> {
+    let candidates: Vec<Candidate> = []
+    for i in 0..targets.len() {
+        let target = targets[i]
+        let key = metrics_key(target.account_id, target.model_id)
+        let m = metrics.lookup(key) ?? TargetMetrics {}
+        candidates.push(Candidate {
+            order_idx: i,
+            target: target.clone(),
+            quota_remaining_bps: remaining_bps.lookup(key) ?? 10_000u32,
+            ewma_latency_ms: m.ewma_latency_ms,
+            latency_samples: m.latency_samples,
+        })
+    }
+    candidates.sort_by { a, b => cmp_strategy(.QuotaAware, a, b) }
+    let out: Vec<ResolvedTarget> = []
+    for item in move candidates {
+        out.push(move item.target)
+    }
+    out
+}

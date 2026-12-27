@@ -356,18 +356,51 @@ priv fn apply_local_provider(mut providers: Vec<LimitFeedProvider>, local: arahk
     if local.quota_headers is .Some(parser) {
         providers[index].quota_headers = .Some(parser)
     }
-    if local.models.is_empty() {
-        return
-    }
-    let models: Vec<LimitFeedModel> = Vec.with_capacity(local.models.len())
-    for model_id in local.models {
-        if find_model_idx(providers[index].models, model_id) is .Some(model_index) {
-            models.push(providers[index].models[model_index].clone())
-        } else {
-            models.push(LimitFeedModel { model_id: model_id.clone() })
+    if !local.models.is_empty() {
+        let models: Vec<LimitFeedModel> = Vec.with_capacity(local.models.len())
+        for model_id in local.models {
+            if find_model_idx(providers[index].models, model_id) is .Some(model_index) {
+                models.push(providers[index].models[model_index].clone())
+            } else {
+                models.push(LimitFeedModel { model_id: model_id.clone() })
+            }
         }
+        providers[index].models = move models
     }
-    providers[index].models = move models
+    for metadata in local.model_metadata {
+        if find_model_idx(providers[index].models, metadata.id).is_none() {
+            providers[index].models.push(LimitFeedModel { model_id: metadata.id.clone() })
+        }
+        let .Some(i) = find_model_idx(providers[index].models, metadata.id) else { continue }
+        let caps = metadata.capabilities
+        providers[index].models[i].max_context_tokens = metadata.max_context_tokens
+        providers[index].models[i].capabilities = .Some(LimitFeedCapabilities {
+            tools: caps.tools, vision: caps.vision_images,
+            structured_output: caps.structured_json_schema, reasoning: caps.reasoning,
+        })
+    }
+}
+
+pub fn routing_catalog(feed: LimitFeedV1, config: arahkan.domain.GatewayConfig) -> Map<str, Vec<arahkan.domain.RoutingModel>> {
+    let catalog = Map.new<str, Vec<arahkan.domain.RoutingModel>>()
+    for provider in config.providers {
+        let .Some(entry) = find_feed_provider(feed, provider.id) else { continue }
+        let models: Vec<arahkan.domain.RoutingModel> = []
+        for model in entry.models {
+            if !provider.models.is_empty() && !provider.models.contains(model.model_id) { continue }
+            let caps = model.capabilities ?? LimitFeedCapabilities {}
+            models.push(arahkan.domain.RoutingModel {
+                id: model.model_id.clone(),
+                capabilities: arahkan.domain.CapabilityMask {
+                    tools: caps.tools, vision_images: caps.vision, structured_json_schema: caps.structured_output,
+                    reasoning: caps.reasoning, streaming: true, system_prompt: true,
+                },
+                max_context_tokens: model.max_context_tokens,
+            })
+        }
+        catalog.insert(provider.id.clone(), move models)
+    }
+    catalog
 }
 
 priv fn apply_local_override(

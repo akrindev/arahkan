@@ -511,6 +511,38 @@ pub fn EngineState.target_remaining_quota_bps(s: EngineState, account_id: str, t
     windows[i].remaining_bps
 }
 
+@derive(Copy)
+pub struct RoutingHeadroom {
+    pub remaining_bps: u32 = BPS_SCALE
+    pub exhausted: bool = false
+    pub resets_at_ms: Option<u64> = .None
+    pub exhausted_resets_at_ms: Option<u64> = .None
+}
+
+pub fn EngineState.routing_headroom(s: EngineState, account_id: str, model_id: str, now_ms: u64) -> RoutingHeadroom {
+    let .Some(windows) = s.accounts.get_view(account_id) else { return RoutingHeadroom {} }
+    let remaining_bps = BPS_SCALE
+    let exhausted = false
+    let reset = std.u64.MAX
+    let exhausted_reset = std.u64.MAX
+    for w in windows {
+        if w.scope is .Model && w.target_model != model_id { continue }
+        if w.resets_at_ms != 0 && w.resets_at_ms <= now_ms { continue }
+        remaining_bps = std.num.min(remaining_bps, w.remaining_bps)
+        if w.remaining_units == 0 && (w.limit_units > 0 || w.source is .UsageApi) {
+            exhausted = true
+            if w.resets_at_ms != 0 { exhausted_reset = std.num.min(exhausted_reset, w.resets_at_ms) }
+        }
+        if w.resets_at_ms != 0 { reset = std.num.min(reset, w.resets_at_ms) }
+    }
+    RoutingHeadroom {
+        remaining_bps,
+        exhausted,
+        resets_at_ms: if reset == std.u64.MAX { .None } else { .Some(reset) },
+        exhausted_resets_at_ms: if exhausted_reset == std.u64.MAX { .None } else { .Some(exhausted_reset) },
+    }
+}
+
 pub fn EngineState.reconcile_usage_api(
     mut s: EngineState,
     window: Window,

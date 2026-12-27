@@ -37,6 +37,7 @@ pub struct CircuitEntry {
     pub opened_at_ms: u64 = 0
     pub cooldown_ms: u64 = 0
     pub probe_in_flight: bool = false
+    pub rate_limit_failures: u32 = 0
 }
 
 @derive(Eq, Show)
@@ -226,11 +227,49 @@ pub fn CircuitBreakerState.record_success(
     provider_id: str,
     account_id: str,
     model_id: str,
-    _now_ms: u64,
+    now_ms: u64,
 ) {
     reset_entry_key(mut state, provider_scope_key(provider_id))
-    reset_entry_key(mut state, account_scope_key(account_id))
+    let key = account_scope_key(account_id)
+    let entry = state.entry_of(key)
+    // A successful overlapping request must not erase a newer rate-limit cooldown.
+    if entry.rate_limit_failures == 0 || !(effective_status(entry, now_ms) is .Open) {
+        reset_entry_key(mut state, key)
+    }
     reset_entry_key(mut state, target_scope_key(account_id, model_id))
+}
+
+pub fn CircuitBreakerState.rate_limited_until(state: CircuitBreakerState, account_id: str, now_ms: u64) -> Option<u64> {
+    let entry = state.entry_of(account_scope_key(account_id))
+    if entry.rate_limit_failures == 0 || !(effective_status(entry, now_ms) is .Open) { return .None }
+    .Some(entry.opened_at_ms.saturating_add(entry.cooldown_ms))
+}
+
+priv fn trip_rate_limit(mut state: CircuitBreakerState, account_id: str, now_ms: u64, retry_after_ms: Option<u64>) {
+    let key = account_scope_key(account_id)
+    let entry = state.entry_of(key)
+    let cooldown_ms: u64 = retry_after_ms ?? (match entry.rate_limit_failures {
+        0 => 30_000u64
+        1 => 60_000u64
+        _ => 300_000u64
+    })
+    let old_until = state.rate_limited_until(account_id, now_ms) ?? now_ms
+    let next_until = std.num.max(old_until, now_ms.saturating_add(cooldown_ms))
+    state.entries.insert(key, CircuitEntry {
+        status: .Open,
+        consecutive_failures: entry.consecutive_failures.saturating_add(1),
+        opened_at_ms: now_ms,
+        cooldown_ms: next_until.saturating_sub(now_ms),
+        rate_limit_failures: entry.rate_limit_failures.saturating_add(1),
+    })
+}
+
+pub fn CircuitBreakerState.zero_quota_retry_at(mut state: CircuitBreakerState, account_id: str, now_ms: u64) -> Option<u64> {
+    let entry = state.entry_of(account_scope_key(account_id))
+    if entry.rate_limit_failures == 0 && effective_status(entry, now_ms) is .Closed {
+        trip_rate_limit(mut state, account_id, now_ms, .None)
+    }
+    state.rate_limited_until(account_id, now_ms)
 }
 
 priv fn trip_entry_key(
@@ -316,7 +355,7 @@ pub fn CircuitBreakerState.record_failure(
             release_probe_key(mut state, tk)
         }
         .RateLimited { retry_after_ms } => {
-            trip_entry_key(mut state, ak, now_ms, retry_after_ms)
+            trip_rate_limit(mut state, account_id, now_ms, retry_after_ms)
             release_probe_key(mut state, pk)
             release_probe_key(mut state, tk)
         }
