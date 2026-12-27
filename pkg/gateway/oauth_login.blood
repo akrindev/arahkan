@@ -47,6 +47,80 @@ priv struct LoginAttempt {
     priv verification_uri_complete: Option<str> = .None
     priv interval_ms: u64 = 0
     priv next_poll_ns: u64 = 0
+    // Binding to the account incarnation the attempt started under: a
+    // fingerprint of the account and Provider configuration (including
+    // secret references) plus the OAuth slot generation. Any edit,
+    // deletion, or recreation changes one of them and fails the attempt
+    // closed instead of completing against live configuration.
+    priv fingerprint: Vec<u8> = []
+    priv generation: Option<u64> = .None
+}
+
+priv fn fingerprint_field(mut material: str, value: str) {
+    material.push("${value.len()}:")
+    material.push(value)
+    material.push(";")
+}
+
+priv fn login_fingerprint(
+    config: arahkan.domain.GatewayConfig, account_id: str,
+) -> Option<Vec<u8>> {
+    let .Some(account) = config.find_account(account_id) else { return .None }
+    let .Some(provider) = config.find_provider(account.provider_id) else { return .None }
+    let material = ""
+    for value in [
+        account.id.clone(), account.provider_id.clone(), account.secret_ref.clone(),
+        account.label.clone(), "${account.enabled}", "${account.poll_usage}",
+        arahkan.domain.billing_tier_wire_name(account.tier),
+        account.monthly_budget_usd.clone() ?? "", "${account.budget_soft_warning_pct}",
+        "${account.budget_hard_cap}",
+        provider.id.clone(), arahkan.domain.dialect_wire_name(provider.dialect),
+        provider.base_url.clone(), arahkan.domain.auth_kind_wire_name(provider.auth_kind),
+        provider.usage_path.clone() ?? "",
+        arahkan.domain.billing_tier_wire_name(provider.default_tier),
+        provider.quota_headers.map { move q => arahkan.domain.quota_header_wire_name(q) } ?? "",
+    ] {
+        fingerprint_field(mut material, value)
+    }
+    for tag in account.tags { fingerprint_field(mut material, tag) }
+    for model in provider.models { fingerprint_field(mut material, model) }
+    for header in provider.extra_headers {
+        fingerprint_field(mut material, header.name)
+        fingerprint_field(mut material, header.value)
+    }
+    if account.oauth is .Some(oauth) {
+        fingerprint_field(mut material, oauth.client_id.clone() ?? "")
+        fingerprint_field(mut material, oauth.client_secret_ref.clone() ?? "")
+        fingerprint_field(mut material, "${oauth.client_secret_auth}")
+        for scope in oauth.scopes.clone() ?? [] { fingerprint_field(mut material, scope) }
+    }
+    if provider.oauth is .Some(oauth) {
+        fingerprint_field(mut material, oauth.token_url)
+        fingerprint_field(mut material, oauth.authorize_url.clone() ?? "")
+        fingerprint_field(mut material, oauth.device_url.clone() ?? "")
+        fingerprint_field(mut material, oauth.client_id)
+        for scope in oauth.scopes { fingerprint_field(mut material, scope) }
+    }
+    let digest = std.hash.blake3(std.bytes.of_str(material).view_of())
+    let out: Vec<u8> = []
+    for byte in digest { out.push(byte) }
+    .Some(out)
+}
+
+priv fn attempt_is_current(
+    attempt: LoginAttempt, config: arahkan.domain.GatewayConfig, account_id: str,
+) -> bool needs { OAuthRuntime } {
+    if attempt.fingerprint.is_empty() { return false }
+    login_fingerprint(config, account_id) == .Some(attempt.fingerprint.clone())
+        && OAuthRuntime.generation(account_id) == attempt.generation
+}
+
+priv fn mark_attempt_failed(
+    attempts: std.sync.Mutex<Map<str, LoginAttempt>>, account_id: str,
+) {
+    std.sync.Mutex.with(attempts, { mut pending =>
+        put_attempt(mut pending, account_id, LoginAttempt { phase: .Failed })
+    })
 }
 
 @derive(std.Json)
@@ -250,16 +324,28 @@ priv fn exchange_login_code(
     move attempt: LoginAttempt,
 ) -> bool needs { OAuthRuntime, QuotaRuntime, UpstreamTransport, SecretStore, std.sys.Clock } {
     defer forget_attempt(move attempt)
+    if !attempt_is_current(attempt, config, account_id) {
+        mark_attempt_failed(attempts, account_id)
+        return false
+    }
     let result = try {
         let client = oauth_client(config, account_id)?
         oauth_exchange_code(client, code, attempt.verifier, redirect_uri, wall_ms())?
     }
     match move result {
-        .Ok(bundle) => complete_login(attempts, account_id, move bundle)
+        .Ok(bundle) => {
+            // Configuration may have changed during the exchange; never
+            // store tokens for an account incarnation that no longer exists.
+            let current = QuotaRuntime.control_view(config)
+            if !attempt_is_current(attempt, current.config, account_id) {
+                OAuthTokenBundle.zeroize(move bundle)
+                mark_attempt_failed(attempts, account_id)
+                return false
+            }
+            complete_login(attempts, account_id, move bundle)
+        }
         .Err(_) => {
-            std.sync.Mutex.with(attempts, { mut pending =>
-                put_attempt(mut pending, account_id, LoginAttempt { phase: .Failed })
-            })
+            mark_attempt_failed(attempts, account_id)
             false
         }
     }
@@ -321,12 +407,24 @@ priv fn poll_login_device(
         move pulled
     })
     let .Some(attempt) = move claimed else { return }
+    if !attempt_is_current(attempt, config, account_id) {
+        forget_attempt(move attempt)
+        mark_attempt_failed(attempts, account_id)
+        return
+    }
     let result = try {
         let client = oauth_client(config, account_id)?
         oauth_poll_device(client, attempt.device_code, wall_ms())?
     }
     match move result {
         .Ok(bundle) => {
+            let current = QuotaRuntime.control_view(config)
+            if !attempt_is_current(attempt, current.config, account_id) {
+                OAuthTokenBundle.zeroize(move bundle)
+                forget_attempt(move attempt)
+                mark_attempt_failed(attempts, account_id)
+                return
+            }
             forget_attempt(move attempt)
             let _ = complete_login(attempts, account_id, move bundle)
         }
@@ -350,6 +448,12 @@ priv fn poll_login_device(
                     })
                     return
                 }
+            }
+            let current = QuotaRuntime.control_view(config)
+            if !attempt_is_current(attempt, current.config, account_id) {
+                forget_attempt(move attempt)
+                mark_attempt_failed(attempts, account_id)
+                return
             }
             attempt.next_poll_ns = add_millis(now, attempt.interval_ms)
             std.sync.Mutex.with(attempts, { mut pending => put_attempt(mut pending, account_id, move attempt) })
@@ -393,6 +497,10 @@ priv fn run_oauth_control(
                 let .Some(attempt) = pending.get_view(account_id) else {
                     return LoginResponse { status: "idle" }
                 }
+                if active_attempt(attempt) && !attempt_is_current(attempt, config, account_id) {
+                    put_attempt(mut pending, account_id, LoginAttempt { phase: .Failed })
+                    return LoginResponse { status: "failed" }
+                }
                 attempt_view(attempt)
             })
             if view.status != "pending" && view.status != "authorization_required" {
@@ -409,19 +517,29 @@ priv fn run_oauth_control(
                 return login_error(409)
             }
             if action == "start_device" && client.device_url.is_none() { return login_error(409) }
+            let fingerprint = login_fingerprint(config, account_id) ?? []
+            let generation = OAuthRuntime.generation(account_id)
             let claimed = std.sync.Mutex.with(attempts, { mut pending =>
                 if pending.get_view(account_id) is .Some(attempt) {
                     if attempt.phase == .Starting || attempt.phase == .Exchanging { return false }
                 }
-                put_attempt(mut pending, account_id, LoginAttempt { phase: .Starting })
+                put_attempt(mut pending, account_id, LoginAttempt {
+                    phase: .Starting, fingerprint: fingerprint.clone(), generation,
+                })
                 true
             })
             if !claimed { return login_error(409) }
             let .Ok(attempt) = try create_login_attempt(client, action, redirect_uri) else {
-                std.sync.Mutex.with(attempts, { mut pending =>
-                    put_attempt(mut pending, account_id, LoginAttempt { phase: .Failed })
-                })
+                mark_attempt_failed(attempts, account_id)
                 return login_error(502)
+            }
+            attempt.fingerprint = fingerprint
+            attempt.generation = generation
+            let current = QuotaRuntime.control_view(config)
+            if !attempt_is_current(attempt, current.config, account_id) {
+                forget_attempt(move attempt)
+                mark_attempt_failed(attempts, account_id)
+                return login_error(409)
             }
             let view = attempt_view(attempt)
             std.sync.Mutex.with(attempts, { mut pending => put_attempt(mut pending, account_id, move attempt) })
@@ -433,6 +551,11 @@ priv fn run_oauth_control(
                 claim_code(mut pending, account_id, state, now_ns)
             })
             let .Some(attempt) = move claimed else { return login_error(409) }
+            if !attempt_is_current(attempt, config, account_id) {
+                forget_attempt(move attempt)
+                mark_attempt_failed(attempts, account_id)
+                return login_error(409)
+            }
             if !exchange_login_code(attempts, config, account_id, redirect_uri, code, move attempt) {
                 return login_error(502)
             }
@@ -452,10 +575,12 @@ pub layer OAuthLogin.Live(
     let redirect_uri: str = oauth_redirect_uri(callback_host)
 
     fn control(req: http.Request) -> http.Response {
-        if !control_authorized(config, req) {
+        // Legacy auth reads the live config, never the startup snapshot, so
+        // rotating the control secret takes effect immediately.
+        let current = QuotaRuntime.control_view(config)
+        if !control_authorized(current.config, req) {
             return login_error(401).with_header("WWW-Authenticate", "Bearer")
         }
-        let current = QuotaRuntime.control_view(config)
         run_oauth_control(req, current.config, attempts, callback_port, redirect_uri)
     }
 
@@ -498,6 +623,11 @@ pub layer OAuthLogin.Live(
             return callback_result(403)
         }
         let current = QuotaRuntime.control_view(config)
+        if !attempt_is_current(attempt, current.config, id) {
+            forget_attempt(move attempt)
+            mark_attempt_failed(attempts, id)
+            return callback_result(400)
+        }
         if !exchange_login_code(attempts, current.config, id, redirect_uri, code, move attempt) {
             return callback_result(502)
         }
