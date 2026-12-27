@@ -1,0 +1,779 @@
+namespace arahkan.ledger
+
+pub const BATCH_MAX_EVENTS: u64 = 64
+pub const BATCH_FLUSH_INTERVAL_MS: u64 = 500
+pub const DEFAULT_RETENTION_DAYS: u32 = 30
+pub const PASSIVE_CHECKPOINT_EVERY_BATCHES: u64 = 16
+pub const DEFAULT_WRITER_CHANNEL_CAP: u64 = 1024
+
+priv const NS_PER_MS: u64 = 1_000_000
+
+pub shareable service QuotaStore {
+    /// Enqueues metadata without waiting for disk. A full queue is an explicit failure.
+    fn record_event(event: UsageLedgerEvent) fails { QuotaStoreError }
+    fn flush() fails { QuotaStoreError }
+    fn query_recent_events(since_ms: i64, limit: u64) -> Vec<UsageLedgerEvent> fails { QuotaStoreError }
+    fn query_rollups(granularity: str, since_ms: i64) -> Vec<UsageRollupRow> fails { QuotaStoreError }
+    fn prune_expired(now_ms: i64, retention_days: u32) -> u64 fails { QuotaStoreError }
+    fn checkpoint(truncate: bool) fails { QuotaStoreError }
+
+    /// Whole hours (including UTC month boundaries) survive raw retention. A partial
+    /// first hour can be recovered only while its raw rows are retained.
+    fn account_spend_micro_usd(account_id: str, since_ms: i64) -> i64 fails { QuotaStoreError } {
+        let total = decimal.Decimal.ZERO
+        for row in QuotaStore.query_rollups(GRANULARITY_HOUR, since_ms)? {
+            if row.account_id == account_id {
+                total = add_cost(total, row.total_cost_usd)?
+            }
+        }
+        if since_ms % HOUR_MS != 0 {
+            let first = bucket_start_ms(since_ms, HOUR_MS)
+            for event in QuotaStore.query_recent_events(since_ms, std.i64.MAX.to_u64())? {
+                if event.account_id == account_id && bucket_start_ms(event.timestamp_ms, HOUR_MS) == first {
+                    total = add_cost(total, event.cost_usd)?
+                }
+            }
+        }
+        to_micros(total)?
+    }
+}
+
+priv fn parse_cost(text: str) -> decimal.Decimal fails { QuotaStoreError } {
+    arahkan.quota.parse_usd_decimal(text) catch { _ => fail .InvalidInput }
+}
+
+priv fn to_micros(cost: decimal.Decimal) -> i64 fails { QuotaStoreError } {
+    arahkan.quota.cost_to_micro_usd(cost) catch { _ => fail .InvalidInput }
+}
+
+priv fn add_cost(acc: decimal.Decimal, text: str) -> decimal.Decimal fails { QuotaStoreError } {
+    let delta = parse_cost(text)?
+    // checked_add may reduce scale. Never silently round an authoritative total.
+    try {
+        let total = acc.checked_add(delta)?
+        if total.checked_sub(acc)? != delta {
+            fail .InvalidInput
+        }
+        total
+    } catch {
+        std.Overflow => fail .InvalidInput
+        _ => ?
+    }
+}
+
+priv fn validate_event(event: UsageLedgerEvent) fails { QuotaStoreError } {
+    let ceiling = std.i64.MAX.to_u64()
+    if event.prompt_tokens > ceiling || event.completion_tokens > ceiling
+        || event.cached_tokens > ceiling || event.latency_ms > ceiling
+        || to_micros(parse_cost(event.cost_usd)?)? != event.cost_micro_usd {
+        fail .InvalidInput
+    }
+}
+
+priv fn validate_granularity(granularity: str) fails { QuotaStoreError } {
+    if granularity != GRANULARITY_HOUR && granularity != GRANULARITY_DAY {
+        fail .InvalidInput
+    }
+}
+
+priv fn event_rollup(ev: UsageLedgerEvent, granularity: str, period_ms: i64) -> UsageRollupRow {
+    UsageRollupRow {
+        bucket_start_ms: bucket_start_ms(ev.timestamp_ms, period_ms),
+        granularity: granularity.clone(),
+        provider_id: ev.provider_id.clone(),
+        account_id: ev.account_id.clone(),
+        model_id: ev.model_id.clone(),
+        request_count: 1,
+        prompt_tokens: ev.prompt_tokens.to_i64(),
+        completion_tokens: ev.completion_tokens.to_i64(),
+        cached_tokens: ev.cached_tokens.to_i64(),
+        error_count: if is_error_status(ev.status) { 1 } else { 0 },
+        total_cost_usd: ev.cost_usd.clone(),
+        total_cost_micro_usd: ev.cost_micro_usd,
+    }
+}
+
+priv fn combined(a: UsageRollupRow, b: UsageRollupRow) -> UsageRollupRow fails { QuotaStoreError } {
+    let cost = add_cost(parse_cost(a.total_cost_usd)?, b.total_cost_usd)?
+    let row = a.clone()
+    try {
+        row.request_count = row.request_count.checked_add(b.request_count)?
+        row.prompt_tokens = row.prompt_tokens.checked_add(b.prompt_tokens)?
+        row.completion_tokens = row.completion_tokens.checked_add(b.completion_tokens)?
+        row.cached_tokens = row.cached_tokens.checked_add(b.cached_tokens)?
+        row.error_count = row.error_count.checked_add(b.error_count)?
+    } catch {
+        std.Overflow => fail .InvalidInput
+    }
+    row.total_cost_usd = cost.normalize().to_str()
+    row.total_cost_micro_usd = to_micros(cost)?
+    row
+}
+
+priv fn merge_row(mut rows: Vec<UsageRollupRow>, move delta: UsageRollupRow) fails { QuotaStoreError } {
+    for i in 0..rows.len() {
+        if rows[i].bucket_start_ms == delta.bucket_start_ms && rows[i].granularity == delta.granularity
+            && rows[i].provider_id == delta.provider_id && rows[i].account_id == delta.account_id
+            && rows[i].model_id == delta.model_id {
+            rows[i] = combined(rows[i], delta)?
+            return
+        }
+    }
+    rows.push(move delta)
+}
+
+priv fn accumulate(mut rows: Vec<UsageRollupRow>, event: UsageLedgerEvent) fails { QuotaStoreError } {
+    merge_row(mut rows, event_rollup(event, GRANULARITY_HOUR, HOUR_MS))?
+    merge_row(mut rows, event_rollup(event, GRANULARITY_DAY, DAY_MS))?
+}
+
+priv struct MemoryLedger {
+    priv events: Vec<UsageLedgerEvent> = []
+    priv rollups: Vec<UsageRollupRow> = []
+}
+
+priv fn release_memory(move state: std.sync.Shared<std.sync.Mutex<MemoryLedger>>) {
+    std.sync.Shared.release_mutex<MemoryLedger>(move state)
+}
+
+/// Lightweight deterministic adapter for tests without a task pool.
+pub layer QuotaStore.Memory(): QuotaStore {
+    let state: std.sync.Shared<std.sync.Mutex<MemoryLedger>> = std.sync.Shared.new_mutex(MemoryLedger {})
+    defer release_memory(move state)
+
+    fn record_event(event: UsageLedgerEvent) fails { QuotaStoreError } {
+        validate_event(event)?
+        std.sync.Shared.with_mutex<MemoryLedger, ()>(state, { mut st =>
+            let next = st.rollups.clone()
+            accumulate(mut next, event)?
+            st.rollups = move next
+            st.events.push(event.clone())
+        })
+    }
+
+    fn flush() {}
+    fn checkpoint(_truncate: bool) {}
+
+    fn query_recent_events(since_ms: i64, limit: u64) -> Vec<UsageLedgerEvent> {
+        std.sync.Shared.with_mutex<MemoryLedger, Vec<UsageLedgerEvent>>(state, { st =>
+            let out: Vec<UsageLedgerEvent> = []
+            let i = st.events.len()
+            while i > 0 {
+                i -= 1
+                if st.events[i].timestamp_ms >= since_ms { out.push(st.events[i].clone()) }
+            }
+            out.sort_by { a, b => b.timestamp_ms.cmp(a.timestamp_ms) }
+            if limit < out.len() { out.truncate(limit) }
+            out
+        })
+    }
+
+    fn query_rollups(granularity: str, since_ms: i64) -> Vec<UsageRollupRow> fails { QuotaStoreError } {
+        validate_granularity(granularity)?
+        std.sync.Shared.with_mutex<MemoryLedger, Vec<UsageRollupRow>>(state, { st =>
+            let out: Vec<UsageRollupRow> = []
+            for row in st.rollups {
+                if row.granularity == granularity && row.bucket_start_ms >= since_ms {
+                    out.push(row.clone())
+                }
+            }
+            out.sort_by { a, b =>
+                if a.bucket_start_ms != b.bucket_start_ms { a.bucket_start_ms.cmp(b.bucket_start_ms) }
+                else if a.provider_id != b.provider_id { a.provider_id.cmp(b.provider_id) }
+                else if a.account_id != b.account_id { a.account_id.cmp(b.account_id) }
+                else { a.model_id.cmp(b.model_id) }
+            }
+            out
+        })
+    }
+
+    fn prune_expired(now_ms: i64, retention_days: u32) -> u64 {
+        let cutoff = retention_cutoff_ms(now_ms, retention_days)
+        std.sync.Shared.with_mutex<MemoryLedger, u64>(state, { mut st =>
+            let before = st.events.len()
+            st.events.retain { event => event.timestamp_ms >= cutoff }
+            before - st.events.len()
+        })
+    }
+}
+
+@derive(sql.Row)
+priv struct UsageEventSqlRow {
+    priv timestamp_ms: i64
+    priv route_name: str
+    priv provider_id: str
+    priv account_id: str
+    priv model_id: str
+    priv status: i64
+    priv streamed: i64
+    priv prompt_tokens: i64
+    priv completion_tokens: i64
+    priv cached_tokens: i64
+    priv latency_ms: i64
+    priv cost_usd: str
+    priv cost_micro_usd: i64
+    priv limit_reason: str
+}
+
+priv fn sql_row_to_event(move row: UsageEventSqlRow) -> UsageLedgerEvent {
+    let UsageEventSqlRow {
+        timestamp_ms,
+        route_name,
+        provider_id,
+        account_id,
+        model_id,
+        status,
+        streamed,
+        prompt_tokens,
+        completion_tokens,
+        cached_tokens,
+        latency_ms,
+        cost_usd,
+        cost_micro_usd,
+        limit_reason,
+    } = move row
+    UsageLedgerEvent {
+        timestamp_ms,
+        route_name,
+        provider_id,
+        account_id,
+        model_id,
+        status: status.to_u16(),
+        streamed: streamed != 0,
+        prompt_tokens: prompt_tokens.to_u64(),
+        completion_tokens: completion_tokens.to_u64(),
+        cached_tokens: cached_tokens.to_u64(),
+        latency_ms: latency_ms.to_u64(),
+        cost_usd,
+        cost_micro_usd,
+        limit_reason,
+    }
+}
+
+priv fn map_sql_err(err: sql.Error) -> QuotaStoreError {
+    .Database(err)
+}
+
+priv fn to_i64_clamped(v: u64) -> i64 {
+    if v > std.i64.MAX.to_u64() {
+        std.i64.MAX
+    } else {
+        v.to_i64()
+    }
+}
+
+// Writes one micro-batch of raw metadata events and updates both hourly and daily rollups
+// atomically using exact base-10 decimal arithmetic.
+pub fn flush_batch_sql(batch: [UsageLedgerEvent]) needs { sql.Db } fails { QuotaStoreError } {
+    if batch.is_empty() {
+        return
+    }
+    let batch_rollups: Vec<UsageRollupRow> = []
+    for ev in batch {
+        accumulate(mut batch_rollups, ev)?
+    }
+    let tx_err: Option<QuotaStoreError> = .None
+    try {
+        sql.tx_write({ mut tx: sql.Tx =>
+            for ev in batch {
+                let streamed_i: i64 = if ev.streamed { 1 } else { 0 }
+                let status_i: i64 = ev.status.to_i64()
+                let pt = to_i64_clamped(ev.prompt_tokens)
+                let ct = to_i64_clamped(ev.completion_tokens)
+                let cached = to_i64_clamped(ev.cached_tokens)
+                let lat = to_i64_clamped(ev.latency_ms)
+                let _ = tx.exec(
+                    sql"""
+                        INSERT INTO usage_events (
+                            timestamp_ms, route_name, provider_id, account_id, model_id,
+                            status, streamed, prompt_tokens, completion_tokens, cached_tokens,
+                            latency_ms, cost_usd, cost_micro_usd, limit_reason
+                        ) VALUES (
+                            ${ev.timestamp_ms}, ${ev.route_name}, ${ev.provider_id}, ${ev.account_id}, ${ev.model_id},
+                            $status_i, $streamed_i, $pt, $ct, $cached,
+                            $lat, ${ev.cost_usd}, ${ev.cost_micro_usd}, ${ev.limit_reason}
+                        )
+                    """,
+                )?
+            }
+            for delta in batch_rollups {
+                let existing = tx.query_opt<UsageRollupRow>(
+                    sql"""
+                        SELECT
+                            bucket_start_ms, granularity, provider_id, account_id, model_id,
+                            request_count, prompt_tokens, completion_tokens, cached_tokens,
+                            error_count, total_cost_usd, total_cost_micro_usd
+                        FROM usage_rollups
+                        WHERE granularity = ${delta.granularity}
+                          AND bucket_start_ms = ${delta.bucket_start_ms}
+                          AND provider_id = ${delta.provider_id}
+                          AND account_id = ${delta.account_id}
+                          AND model_id = ${delta.model_id}
+                    """,
+                )?
+                match existing {
+                    .Some(cur) => {
+                        let merged = combined(cur, delta)?
+                        let _ = tx.exec(
+                            sql"""
+                                UPDATE usage_rollups
+                                SET request_count = ${merged.request_count},
+                                    prompt_tokens = ${merged.prompt_tokens},
+                                    completion_tokens = ${merged.completion_tokens},
+                                    cached_tokens = ${merged.cached_tokens},
+                                    error_count = ${merged.error_count},
+                                    total_cost_usd = ${merged.total_cost_usd},
+                                    total_cost_micro_usd = ${merged.total_cost_micro_usd}
+                                WHERE granularity = ${merged.granularity}
+                                  AND bucket_start_ms = ${merged.bucket_start_ms}
+                                  AND provider_id = ${merged.provider_id}
+                                  AND account_id = ${merged.account_id}
+                                  AND model_id = ${merged.model_id}
+                            """,
+                        )?
+                    }
+                    .None => {
+                        let _ = tx.exec(
+                            sql"""
+                                INSERT INTO usage_rollups (
+                                    granularity, bucket_start_ms, provider_id, account_id, model_id,
+                                    request_count, prompt_tokens, completion_tokens, cached_tokens,
+                                    error_count, total_cost_usd, total_cost_micro_usd
+                                ) VALUES (
+                                    ${delta.granularity}, ${delta.bucket_start_ms}, ${delta.provider_id}, ${delta.account_id}, ${delta.model_id},
+                                    ${delta.request_count}, ${delta.prompt_tokens}, ${delta.completion_tokens}, ${delta.cached_tokens},
+                                    ${delta.error_count}, ${delta.total_cost_usd}, ${delta.total_cost_micro_usd}
+                                )
+                            """,
+                        )?
+                    }
+                }
+            }
+        })?
+    } catch {
+        QuotaStoreError.InvalidInput => {
+            tx_err = .Some(.InvalidInput)
+        }
+        QuotaStoreError.Closed => {
+            tx_err = .Some(.Closed)
+        }
+        QuotaStoreError.QueueFull => {
+            tx_err = .Some(.QueueFull)
+        }
+        QuotaStoreError.Database(d) => {
+            tx_err = .Some(.Database(d))
+        }
+        err => {
+            tx_err = .Some(map_sql_err(err))
+        }
+    }
+    if tx_err is .Some(e) {
+        fail e
+    }
+}
+
+pub fn query_recent_events_sql(since_ms: i64, limit: u64) -> Vec<UsageLedgerEvent> needs { sql.Db } fails { QuotaStoreError } {
+    if limit == 0 {
+        return []
+    }
+    let lim_i = to_i64_clamped(limit)
+    let rows: Vec<UsageEventSqlRow> = try {
+        sql"""
+            SELECT
+                timestamp_ms, route_name, provider_id, account_id, model_id,
+                status, streamed, prompt_tokens, completion_tokens, cached_tokens,
+                latency_ms, cost_usd, cost_micro_usd, limit_reason
+            FROM usage_events
+            WHERE timestamp_ms >= $since_ms
+            ORDER BY timestamp_ms DESC, id DESC
+            LIMIT $lim_i
+        """.query_as<UsageEventSqlRow>()?
+    } catch {
+        e => fail map_sql_err(e)
+    }
+    let out: Vec<UsageLedgerEvent> = Vec.with_capacity(rows.len())
+    for row in move rows {
+        out.push(sql_row_to_event(move row))
+    }
+    out
+}
+
+pub fn query_rollups_sql(granularity: str, since_ms: i64) -> Vec<UsageRollupRow> needs { sql.Db } fails { QuotaStoreError } {
+    validate_granularity(granularity)?
+    try {
+        sql"""
+            SELECT
+                bucket_start_ms, granularity, provider_id, account_id, model_id,
+                request_count, prompt_tokens, completion_tokens, cached_tokens,
+                error_count, total_cost_usd, total_cost_micro_usd
+            FROM usage_rollups
+            WHERE granularity = $granularity AND bucket_start_ms >= $since_ms
+            ORDER BY bucket_start_ms ASC, provider_id ASC, account_id ASC, model_id ASC
+        """.query_as<UsageRollupRow>()?
+    } catch {
+        e => fail map_sql_err(e)
+    }
+}
+
+pub fn prune_expired_sql(now_ms: i64, retention_days: u32) -> u64 needs { sql.Db } fails { QuotaStoreError } {
+    let cutoff = retention_cutoff_ms(now_ms, retention_days)
+    let deleted: i64 = try {
+        sql"DELETE FROM usage_events WHERE timestamp_ms < $cutoff".exec()?
+    } catch {
+        e => fail map_sql_err(e)
+    }
+    if deleted <= 0 { 0 } else { deleted.to_u64() }
+}
+
+pub fn checkpoint_sql(truncate: bool) needs { sql.sqlite.Sqlite } fails { QuotaStoreError } {
+    let mode: sql.sqlite.CheckpointMode = if truncate { .Truncate } else { .Passive }
+    let _ = try {
+        sql.sqlite.Sqlite.wal_checkpoint_mode(mode)?
+    } catch {
+        e => fail map_sql_err(e)
+    }
+}
+
+pub linear enum Cmd {
+    Record(UsageLedgerEvent)
+    Flush { reply: std.sync.Sink<Result<(), QuotaStoreError>> }
+    QueryRecent { since_ms: i64, limit: u64, reply: std.sync.Sink<Result<Vec<UsageLedgerEvent>, QuotaStoreError>> }
+    QueryRollups { granularity: str, since_ms: i64, reply: std.sync.Sink<Result<Vec<UsageRollupRow>, QuotaStoreError>> }
+    PruneExpired { now_ms: i64, retention_days: u32, reply: std.sync.Sink<Result<u64, QuotaStoreError>> }
+    Checkpoint { truncate: bool, reply: std.sync.Sink<Result<(), QuotaStoreError>> }
+    Shutdown { reply: std.sync.Sink<Result<(), QuotaStoreError>> }
+}
+
+priv fn send_unit_reply(move reply: std.sync.Sink<Result<(), QuotaStoreError>>, res: Result<(), QuotaStoreError>) {
+    let _ = reply.try_send(move res)
+    std.sync.Sink.release(move reply)
+}
+
+priv fn send_events_reply(move reply: std.sync.Sink<Result<Vec<UsageLedgerEvent>, QuotaStoreError>>, move res: Result<Vec<UsageLedgerEvent>, QuotaStoreError>) {
+    let _ = reply.try_send(move res)
+    std.sync.Sink.release(move reply)
+}
+
+priv fn send_rollups_reply(move reply: std.sync.Sink<Result<Vec<UsageRollupRow>, QuotaStoreError>>, move res: Result<Vec<UsageRollupRow>, QuotaStoreError>) {
+    let _ = reply.try_send(move res)
+    std.sync.Sink.release(move reply)
+}
+
+priv fn send_u64_reply(move reply: std.sync.Sink<Result<u64, QuotaStoreError>>, res: Result<u64, QuotaStoreError>) {
+    let _ = reply.try_send(move res)
+    std.sync.Sink.release(move reply)
+}
+
+priv fn drop_cmd_closed(move cmd: Cmd) {
+    match move cmd {
+        .Record(_) => ()
+        .Flush { reply } => send_unit_reply(move reply, .Err(.Closed))
+        .QueryRecent { reply, .. } => send_events_reply(move reply, .Err(.Closed))
+        .QueryRollups { reply, .. } => send_rollups_reply(move reply, .Err(.Closed))
+        .PruneExpired { reply, .. } => send_u64_reply(move reply, .Err(.Closed))
+        .Checkpoint { reply, .. } => send_unit_reply(move reply, .Err(.Closed))
+        .Shutdown { reply } => send_unit_reply(move reply, .Err(.Closed))
+    }
+}
+
+priv fn flush_writer_pending(
+    mut pending: Vec<UsageLedgerEvent>,
+    mut batches_since_ckpt: u64,
+    mut last_flush_ns: u64,
+    mut last_flush_err: Option<QuotaStoreError>,
+) -> Result<(), QuotaStoreError> needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock } {
+    if pending.is_empty() {
+        last_flush_ns = std.sys.Clock.now()
+        if last_flush_err is .Some(err) {
+            last_flush_err = .None
+            return .Err(err)
+        }
+        return .Ok(())
+    }
+    let batch = std.mem.replace(mut pending, [])
+    let res = try flush_batch_sql(batch.view_of())
+    if res is .Err(err) {
+        // Restore uncommitted events ahead of newer records so retries never lose accepted data.
+        let newer = std.mem.replace(mut pending, [])
+        for ev in move batch {
+            pending.push(move ev)
+        }
+        for ev in move newer {
+            pending.push(move ev)
+        }
+        last_flush_err = .Some(err)
+        return .Err(err)
+    }
+    last_flush_err = .None
+    batches_since_ckpt += 1
+    last_flush_ns = std.sys.Clock.now()
+    if batches_since_ckpt >= PASSIVE_CHECKPOINT_EVERY_BATCHES {
+        batches_since_ckpt = 0
+        // Checkpoint failure is reported separately without re-inserting committed rows.
+        let ckpt_res = try checkpoint_sql(false)
+        if ckpt_res is .Err(err) {
+            return .Err(err)
+        }
+    }
+    .Ok(())
+}
+
+pub fn drain_channel_closed(move ch: std.sync.Channel<Cmd>) {
+    std.sync.Channel.close_drain<Cmd>(move ch, { move dropped =>
+        drop_cmd_closed(move dropped)
+    })
+}
+
+// Single-owner micro-batched SQLite writer loop. Flushes when `pending` reaches
+// `BATCH_MAX_EVENTS` (64), when `BATCH_FLUSH_INTERVAL_MS` (500 ms) elapses, on
+// explicit flush/query/prune/checkpoint commands, and on shutdown (plus TRUNCATE checkpoint).
+pub fn run_sqlite_writer(move cmd_rx: std.sync.Receiver<Cmd>) needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock } fails { QuotaStoreError } {
+    defer std.sync.Receiver.release(move cmd_rx)
+    let pending: Vec<UsageLedgerEvent> = []
+    let batches_since_ckpt: u64 = 0
+    let last_flush_ns: u64 = std.sys.Clock.now()
+    let last_flush_err: Option<QuotaStoreError> = .None
+    let timeout_ns: u64 = BATCH_FLUSH_INTERVAL_MS * NS_PER_MS
+    let interval_ns: u64 = timeout_ns
+
+    loop {
+        match cmd_rx.recv_timeout(timeout_ns) {
+            .Err(.Timeout) => {
+                let _ = flush_writer_pending(mut pending, mut batches_since_ckpt, mut last_flush_ns, mut last_flush_err)
+            }
+            .Err(.Closed) => {
+                break
+            }
+            .Ok(cmd) => {
+                match move cmd {
+                    .Record(ev) => {
+                        pending.push(move ev)
+                        let now_ns = std.sys.Clock.now()
+                        let elapsed = if now_ns >= last_flush_ns { now_ns - last_flush_ns } else { 0 }
+                        if pending.len() >= BATCH_MAX_EVENTS || elapsed >= interval_ns {
+                            let _ = flush_writer_pending(mut pending, mut batches_since_ckpt, mut last_flush_ns, mut last_flush_err)
+                        }
+                    }
+                    .Flush { reply } => {
+                        let res = flush_writer_pending(mut pending, mut batches_since_ckpt, mut last_flush_ns, mut last_flush_err)
+                        send_unit_reply(move reply, res)
+                    }
+                    .QueryRecent { since_ms, limit, reply } => {
+                        let fres = flush_writer_pending(mut pending, mut batches_since_ckpt, mut last_flush_ns, mut last_flush_err)
+                        match fres {
+                            .Err(e) => send_events_reply(move reply, .Err(e))
+                            .Ok(()) => {
+                                let res = try query_recent_events_sql(since_ms, limit)
+                                send_events_reply(move reply, move res)
+                            }
+                        }
+                    }
+                    .QueryRollups { granularity, since_ms, reply } => {
+                        let fres = flush_writer_pending(mut pending, mut batches_since_ckpt, mut last_flush_ns, mut last_flush_err)
+                        match fres {
+                            .Err(e) => send_rollups_reply(move reply, .Err(e))
+                            .Ok(()) => {
+                                let res = try query_rollups_sql(granularity, since_ms)
+                                send_rollups_reply(move reply, move res)
+                            }
+                        }
+                    }
+                    .PruneExpired { now_ms, retention_days, reply } => {
+                        let fres = flush_writer_pending(mut pending, mut batches_since_ckpt, mut last_flush_ns, mut last_flush_err)
+                        match fres {
+                            .Err(e) => send_u64_reply(move reply, .Err(e))
+                            .Ok(()) => {
+                                let res = try prune_expired_sql(now_ms, retention_days)
+                                send_u64_reply(move reply, res)
+                            }
+                        }
+                    }
+                    .Checkpoint { truncate, reply } => {
+                        let fres = flush_writer_pending(mut pending, mut batches_since_ckpt, mut last_flush_ns, mut last_flush_err)
+                        match fres {
+                            .Err(e) => send_unit_reply(move reply, .Err(e))
+                            .Ok(()) => {
+                                let res = try checkpoint_sql(truncate)
+                                send_unit_reply(move reply, res)
+                            }
+                        }
+                    }
+                    .Shutdown { reply } => {
+                        let fres = flush_writer_pending(mut pending, mut batches_since_ckpt, mut last_flush_ns, mut last_flush_err)
+                        let cres = try checkpoint_sql(true)
+                        let final_res: Result<(), QuotaStoreError> = match fres {
+                            .Err(e) => .Err(e)
+                            .Ok(()) => cres
+                        }
+                        send_unit_reply(move reply, final_res)
+                        match final_res {
+                            .Err(e) => fail e
+                            .Ok(()) => return
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let final_flush = flush_writer_pending(mut pending, mut batches_since_ckpt, mut last_flush_ns, mut last_flush_err)
+    let final_ckpt = try checkpoint_sql(true)
+    match final_flush {
+        .Err(e) => fail e
+        .Ok(()) => {
+            match final_ckpt {
+                .Err(e) => fail e
+                .Ok(()) => ()
+            }
+        }
+    }
+}
+
+priv fn release_writer_client(move client: std.sync.Mutex<std.sync.Sink<Cmd>>) {
+    let sink = std.sync.Mutex.into_inner(move client)
+    std.sync.Sink.release(move sink)
+}
+
+priv fn make_writer_client(move sink: std.sync.Sink<Cmd>) -> std.sync.Mutex<std.sync.Sink<Cmd>> {
+    std.sync.Mutex.new(move sink)
+}
+
+priv fn send_cmd(client: std.sync.Mutex<std.sync.Sink<Cmd>>, move cmd: Cmd) fails { QuotaStoreError } {
+    let res: Result<(), QuotaStoreError> = std.sync.Mutex.with(client, { mut sink =>
+        match sink.try_send(move cmd) {
+            .Ok(_) => Result.Ok(())
+            .Err(.Full { item }) => {
+                drop_cmd_closed(move item)
+                Result.Err(.QueueFull)
+            }
+            .Err(.Closed { item }) => {
+                drop_cmd_closed(move item)
+                Result.Err(.Closed)
+            }
+        }
+    })
+    res?
+}
+
+pub fn shutdown_writer_sink(sink: std.sync.Sink<Cmd>) fails { QuotaStoreError } {
+    let reply_ch: std.sync.Channel<Result<(), QuotaStoreError>> = std.sync.Channel.new(1)
+    let reply_sink = reply_ch.sink()
+    match sink.send(.Shutdown { reply: move reply_sink }) {
+        .Ok(()) => ()
+        .Err(.Closed { item }) => {
+            drop_cmd_closed(move item)
+            std.sync.Channel.release(move reply_ch)
+            fail .Closed
+        }
+        .Err(.Full { item }) => {
+            drop_cmd_closed(move item)
+            std.sync.Channel.release(move reply_ch)
+            fail .QueueFull
+        }
+    }
+    let res = try reply_ch.recv()
+    std.sync.Channel.release(move reply_ch)
+    match res {
+        .Ok(inner) => inner?
+        .Err(_) => fail .Closed
+    }
+}
+
+// Shareable QuotaStore backed by a single-owner SQLite writer task via request-reply channel.
+pub layer QuotaStore.Sqlite(move sink: std.sync.Sink<Cmd>): QuotaStore {
+    let client: std.sync.Mutex<std.sync.Sink<Cmd>> = make_writer_client(move sink)
+    defer release_writer_client(move client)
+
+    fn record_event(event: UsageLedgerEvent) fails { QuotaStoreError } {
+        validate_event(event)?
+        send_cmd(client, .Record(event.clone()))?
+    }
+
+    fn flush() fails { QuotaStoreError } {
+        let reply_ch: std.sync.Channel<Result<(), QuotaStoreError>> = std.sync.Channel.new(1)
+        let reply_sink = reply_ch.sink()
+        let send_res = try send_cmd(client, .Flush { reply: move reply_sink })
+        if send_res is .Err(e) {
+            std.sync.Channel.release(move reply_ch)
+            fail e
+        }
+        let res = try reply_ch.recv()
+        std.sync.Channel.release(move reply_ch)
+        match res {
+            .Ok(inner) => inner?
+            .Err(_) => fail .Closed
+        }
+    }
+
+    fn query_recent_events(since_ms: i64, limit: u64) -> Vec<UsageLedgerEvent> fails { QuotaStoreError } {
+        let reply_ch: std.sync.Channel<Result<Vec<UsageLedgerEvent>, QuotaStoreError>> = std.sync.Channel.new(1)
+        let reply_sink = reply_ch.sink()
+        let send_res = try send_cmd(client, .QueryRecent { since_ms, limit, reply: move reply_sink })
+        if send_res is .Err(e) {
+            std.sync.Channel.release(move reply_ch)
+            fail e
+        }
+        let res = try reply_ch.recv()
+        std.sync.Channel.release(move reply_ch)
+        match res {
+            .Ok(inner) => inner?
+            .Err(_) => fail .Closed
+        }
+    }
+
+    fn query_rollups(granularity: str, since_ms: i64) -> Vec<UsageRollupRow> fails { QuotaStoreError } {
+        let reply_ch: std.sync.Channel<Result<Vec<UsageRollupRow>, QuotaStoreError>> = std.sync.Channel.new(1)
+        let reply_sink = reply_ch.sink()
+        let send_res = try send_cmd(client, .QueryRollups { granularity: granularity.clone(), since_ms, reply: move reply_sink })
+        if send_res is .Err(e) {
+            std.sync.Channel.release(move reply_ch)
+            fail e
+        }
+        let res = try reply_ch.recv()
+        std.sync.Channel.release(move reply_ch)
+        match res {
+            .Ok(inner) => inner?
+            .Err(_) => fail .Closed
+        }
+    }
+
+    fn prune_expired(now_ms: i64, retention_days: u32) -> u64 fails { QuotaStoreError } {
+        let reply_ch: std.sync.Channel<Result<u64, QuotaStoreError>> = std.sync.Channel.new(1)
+        let reply_sink = reply_ch.sink()
+        let send_res = try send_cmd(client, .PruneExpired { now_ms, retention_days, reply: move reply_sink })
+        if send_res is .Err(e) {
+            std.sync.Channel.release(move reply_ch)
+            fail e
+        }
+        let res = try reply_ch.recv()
+        std.sync.Channel.release(move reply_ch)
+        match res {
+            .Ok(inner) => inner?
+            .Err(_) => fail .Closed
+        }
+    }
+
+    fn checkpoint(truncate: bool) fails { QuotaStoreError } {
+        let reply_ch: std.sync.Channel<Result<(), QuotaStoreError>> = std.sync.Channel.new(1)
+        let reply_sink = reply_ch.sink()
+        let send_res = try send_cmd(client, .Checkpoint { truncate, reply: move reply_sink })
+        if send_res is .Err(e) {
+            std.sync.Channel.release(move reply_ch)
+            fail e
+        }
+        let res = try reply_ch.recv()
+        std.sync.Channel.release(move reply_ch)
+        match res {
+            .Ok(inner) => inner?
+            .Err(_) => fail .Closed
+        }
+    }
+}
+
+pub fn init_schema_store() needs { sql.Db } fails { QuotaStoreError } {
+    try {
+        init_schema()?
+    } catch {
+        err => fail map_sql_err(err)
+    }
+}

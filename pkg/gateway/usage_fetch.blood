@@ -1,0 +1,92 @@
+namespace arahkan.gateway
+
+// The Provider returns only meter readings. Identity, timestamps and confidence
+// are assigned by the Gateway using the authenticated request context.
+@derive(std.Json)
+priv struct UsageReading {
+    priv target_model: str = ""
+    priv metric: arahkan.quota.Metric
+    priv kind: arahkan.quota.WindowKind
+    priv period_sec: u64 = 0
+    priv limit_units: u64
+    priv remaining_units: u64
+    priv resets_at_ms: u64 = 0
+}
+
+@derive(std.Json)
+priv struct UsageReport {
+    priv windows: Vec<UsageReading>
+}
+
+priv fn usage_url(base: str, path: str) -> str fails { MetadataFetchError } {
+    if !arahkan.domain.is_origin_relative_path(path) || base.contains("?") {
+        fail .InvalidEndpoint
+    }
+    let origin = metadata_endpoint(base)?
+    let end = base.find_from("/", 8) ?? base.len()
+    let url = "${base[0..end]}$path"
+    let endpoint = metadata_endpoint(url)?
+    if endpoint.host != origin.host || endpoint.port != origin.port {
+        fail .InvalidEndpoint
+    }
+    url
+}
+
+pub fn fetch_usage_windows(
+    config: arahkan.domain.GatewayConfig,
+    account_id: str,
+    now_ms: u64,
+) -> Vec<arahkan.quota.Window> needs { UpstreamTransport, SecretStore } fails { MetadataFetchError } {
+    let .Some(account) = config.find_account(account_id) else { fail .InvalidEndpoint }
+    if !account.enabled || !account.poll_usage {
+        return []
+    }
+    let .Some(provider) = config.find_provider(account.provider_id) else { fail .InvalidEndpoint }
+    let .Some(path) = provider.usage_path else { return [] }
+    let url = usage_url(provider.base_url, path)?
+    let headers: Vec<arahkan.domain.HeaderPair> = [arahkan.domain.HeaderPair { name: "Accept", value: "application/json" }]
+    for h in provider.extra_headers {
+        if !is_gateway_managed_request_header(h.name) {
+            headers.push(h.clone())
+        }
+    }
+    let req = UpstreamRequest { method: .Get, url, headers, body: [] }
+    let auth = resolve_upstream_auth(provider.auth_kind, account.secret_ref) catch {
+        _ => fail .MissingCredential
+    }
+    let (_, payload) = get_metadata(req, move auth, 256 * 1024)?
+    let report = std.json.decode_bytes<UsageReport>(payload) catch {
+        _ => fail .BadPayload
+    }
+    if report.windows.len() > 256 {
+        fail .BadPayload
+    }
+    let result: Vec<arahkan.quota.Window> = []
+    for r in report.windows {
+        if r.limit_units == 0 || r.remaining_units > r.limit_units || r.period_sec > std.u64.MAX / 1000 {
+            fail .BadPayload
+        }
+        if (r.kind is .Fixed || r.kind is .Rolling) && r.period_sec == 0 {
+            fail .BadPayload
+        }
+        let scope: arahkan.quota.Scope = if r.target_model.is_empty() { .Account } else { .Model }
+        result.push(arahkan.quota.Window {
+            scope,
+            account_id: account.id.clone(),
+            provider_id: provider.id.clone(),
+            target_model: r.target_model.clone(),
+            metric: r.metric,
+            kind: r.kind,
+            period_sec: r.period_sec,
+            limit_units: r.limit_units,
+            used_units: r.limit_units - r.remaining_units,
+            remaining_units: r.remaining_units,
+            remaining_bps: arahkan.quota.compute_remaining_bps(r.limit_units, r.remaining_units),
+            resets_at_ms: r.resets_at_ms,
+            observed_at_ms: now_ms,
+            source: .UsageApi,
+            confidence: .Exact,
+        })
+    }
+    result
+}

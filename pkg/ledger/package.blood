@@ -1,0 +1,12 @@
+Package {
+    name: "arahkan.ledger"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "arahkan.quota", caps: [] }
+        Dep { name: "decimal", source: .Blood, caps: [] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

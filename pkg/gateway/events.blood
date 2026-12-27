@@ -1,0 +1,295 @@
+namespace arahkan.gateway
+
+pub const EVENT_COALESCE_INTERVAL_MS: u64 = 250
+pub const EVENT_RING_CAPACITY: u64 = 512
+pub const EVENT_HEARTBEAT_MS: u64 = 15_000
+
+@derive(Copy, Eq, Show)
+pub enum EventKind {
+    QuotaDelta
+    ProfileChanged
+    ProviderHealth
+    QuotaExhausted
+    Snapshot
+    Heartbeat
+}
+
+pub fn EventKind.wire_name(kind: EventKind) -> str {
+    match kind {
+        .QuotaDelta => "quota.delta"
+        .ProfileChanged => "profile.changed"
+        .ProviderHealth => "provider.health"
+        .QuotaExhausted => "quota.exhausted"
+        .Snapshot => "snapshot"
+        .Heartbeat => "heartbeat"
+    }
+}
+
+@derive(Eq, Show)
+pub struct SseEventRecord {
+    pub id: u64
+    pub wire_id: str = ""
+    pub event: str
+    pub data: str
+}
+
+pub fn format_sse_record(rec: SseEventRecord) -> str {
+    let id_text = if rec.wire_id.is_empty() { "${rec.id}" } else { rec.wire_id.clone() }
+    let out = "id: $id_text\nevent: ${rec.event}\n"
+    let lines = rec.data.split("\n")
+    for line in lines {
+        out.push("data: $line\n")
+    }
+    out.push("\n")
+    out
+}
+
+pub fn format_heartbeat() -> str {
+    ": heartbeat\n\n"
+}
+
+@derive(Eq, Show)
+pub enum ReplayResult {
+    Events(Vec<SseEventRecord>)
+    NeedSnapshot
+}
+
+// Pure bounded ring buffer supporting `Last-Event-ID` replay with automatic snapshot fallback
+// and per-instance generation tagging to distinguish events across daemon restarts.
+pub struct EventRing {
+    priv capacity: u64
+    priv instance_id: u64
+    priv next_seq: u64
+    priv records: Vec<SseEventRecord>
+}
+
+pub fn EventRing.new(capacity: u64 = EVENT_RING_CAPACITY, instance_id: u64 = 0) -> EventRing {
+    let cap = if capacity == 0 { 1 } else { capacity }
+    EventRing {
+        capacity: cap,
+        instance_id,
+        next_seq: 1,
+        records: [],
+    }
+}
+
+pub fn EventRing.instance_id(ring: EventRing) -> u64 {
+    ring.instance_id
+}
+
+pub fn EventRing.format_wire_id(ring: EventRing, seq: u64) -> str {
+    if ring.instance_id == 0 {
+        "$seq"
+    } else {
+        "${ring.instance_id}-$seq"
+    }
+}
+
+priv fn parse_u64_strict(raw: str) -> Option<u64> {
+    if raw.is_empty() {
+        return .None
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+    }
+    (try std.num.parse_u64(raw)).ok()
+}
+
+pub fn EventRing.parse_cursor(ring: EventRing, raw: str) -> Option<u64> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if (try trimmed.find("-")).ok() is .Some(sep) {
+        let gen_part = trimmed[0..sep]
+        let parsed_gen = parse_u64_strict(gen_part) ?? return .None
+        if parsed_gen != ring.instance_id {
+            return .None
+        }
+        return parse_u64_strict(trimmed[(sep + 1)..])
+    }
+    if ring.instance_id != 0 {
+        return .None
+    }
+    parse_u64_strict(trimmed)
+}
+
+pub fn EventRing.latest_seq(ring: EventRing) -> u64 {
+    ring.next_seq - 1
+}
+
+pub fn EventRing.len(ring: EventRing) -> u64 {
+    ring.records.len()
+}
+
+pub fn EventRing.push(mut ring: EventRing, event_name: str, data: str) -> u64 {
+    let seq = ring.next_seq
+    ring.next_seq += 1
+    let rec = SseEventRecord {
+        id: seq,
+        wire_id: ring.format_wire_id(seq),
+        event: event_name.clone(),
+        data: data.clone(),
+    }
+    if ring.records.len() < ring.capacity {
+        ring.records.push(move rec)
+    } else {
+        let slot = (seq - 1) % ring.capacity
+        ring.records[slot] = move rec
+    }
+    seq
+}
+
+pub fn EventRing.replay_since(ring: EventRing, last_event_id: Option<u64>) -> ReplayResult {
+    let .Some(cursor) = last_event_id else {
+        return .NeedSnapshot
+    }
+    let latest = ring.latest_seq()
+    if cursor > latest {
+        return .NeedSnapshot
+    }
+    let total = ring.records.len()
+    if total == 0 {
+        return if cursor == 0 { .Events([]) } else { .NeedSnapshot }
+    }
+    let oldest = if latest >= ring.capacity {
+        latest - ring.capacity + 1
+    } else {
+        1
+    }
+    // Cursor older than (oldest - 1) means at least one unseen event was evicted.
+    if cursor + 1 < oldest {
+        return .NeedSnapshot
+    }
+    if cursor == latest {
+        return .Events([])
+    }
+    let out: Vec<SseEventRecord> = []
+    let seq = cursor + 1
+    while seq <= latest {
+        let slot = (seq - 1) % ring.capacity
+        out.push(ring.records[slot].clone())
+        seq += 1
+    }
+    .Events(move out)
+}
+
+// Pure 4 Hz (`250 ms`) coalescer for routine `quota.delta` updates plus `15 s` heartbeat timing.
+@derive(Eq, Show)
+pub struct EventCoalescer {
+    priv pending_data: Option<str>
+    priv last_flush_ms: Option<u64>
+}
+
+pub fn EventCoalescer.new() -> EventCoalescer {
+    EventCoalescer {
+        pending_data: .None,
+        last_flush_ms: .None,
+    }
+}
+
+pub fn EventCoalescer.queue_delta(mut c: EventCoalescer, data: str, _now_ms: u64) {
+    c.pending_data = .Some(data.clone())
+}
+
+pub fn EventCoalescer.flush_due(mut c: EventCoalescer, now_ms: u64) -> Option<str> {
+    if c.pending_data.is_none() {
+        return .None
+    }
+    let due = match c.last_flush_ms {
+        .None => true
+        .Some(last) => now_ms >= last && (now_ms - last) >= EVENT_COALESCE_INTERVAL_MS
+    }
+    if !due {
+        return .None
+    }
+    c.last_flush_ms = .Some(now_ms)
+    std.mem.replace(mut c.pending_data, .None)
+}
+
+pub fn EventCoalescer.clear_pending(mut c: EventCoalescer, now_ms: u64) {
+    c.pending_data = .None
+    c.last_flush_ms = .Some(now_ms)
+}
+
+pub fn EventCoalescer.is_heartbeat_due(_c: EventCoalescer, last_sent_ms: u64, now_ms: u64) -> bool {
+    now_ms >= last_sent_ms && (now_ms - last_sent_ms) >= EVENT_HEARTBEAT_MS
+}
+
+priv struct EventHubState {
+    priv ring: EventRing
+    priv coalescer: EventCoalescer
+}
+
+pub struct EventHub {
+    priv state: std.sync.Shared<std.sync.Mutex<EventHubState>>
+}
+
+pub fn EventHub.new(capacity: u64 = EVENT_RING_CAPACITY) -> EventHub {
+    EventHub {
+        state: std.sync.Shared.new_mutex(EventHubState {
+            ring: EventRing.new(capacity),
+            coalescer: EventCoalescer.new(),
+        }),
+    }
+}
+
+pub fn EventHub.share(hub: EventHub) -> EventHub {
+    EventHub { state: hub.state.share() }
+}
+
+pub fn EventHub.release(move hub: EventHub) {
+    std.sync.Shared.release_mutex<EventHubState>(move hub.state)
+}
+
+// Queues a routine delta for 4 Hz coalescing; returns `Some(record)` immediately if due.
+pub fn EventHub.publish_delta(hub: EventHub, data: str, now_ms: u64) -> Option<SseEventRecord> {
+    std.sync.Shared.with_mutex<EventHubState, Option<SseEventRecord>>(hub.state, { mut st =>
+        st.coalescer.queue_delta(data, now_ms)
+        match st.coalescer.flush_due(now_ms) {
+            .Some(payload) => {
+                let name = EventKind.wire_name(.QuotaDelta)
+                let seq = st.ring.push(name, payload)
+                .Some(SseEventRecord { id: seq, event: name, data: payload })
+            }
+            .None => .None
+        }
+    })
+}
+
+// Publishes a critical event immediately without coalescing.
+pub fn EventHub.publish_critical(hub: EventHub, kind: EventKind, data: str) -> SseEventRecord {
+    let name = EventKind.wire_name(kind)
+    std.sync.Shared.with_mutex<EventHubState, SseEventRecord>(hub.state, { mut st =>
+        let seq = st.ring.push(name, data)
+        SseEventRecord { id: seq, event: name, data: data.clone() }
+    })
+}
+
+pub fn EventHub.flush_coalesced(hub: EventHub, now_ms: u64) -> Option<SseEventRecord> {
+    std.sync.Shared.with_mutex<EventHubState, Option<SseEventRecord>>(hub.state, { mut st =>
+        match st.coalescer.flush_due(now_ms) {
+            .Some(payload) => {
+                let name = EventKind.wire_name(.QuotaDelta)
+                let seq = st.ring.push(name, payload)
+                .Some(SseEventRecord { id: seq, event: name, data: payload })
+            }
+            .None => .None
+        }
+    })
+}
+
+pub fn EventHub.replay_or_snapshot(hub: EventHub, last_event_id: Option<u64>) -> ReplayResult {
+    std.sync.Shared.with_mutex<EventHubState, ReplayResult>(hub.state, { st =>
+        st.ring.replay_since(last_event_id)
+    })
+}
+
+pub fn EventHub.latest_seq(hub: EventHub) -> u64 {
+    std.sync.Shared.with_mutex<EventHubState, u64>(hub.state, { st =>
+        st.ring.latest_seq()
+    })
+}

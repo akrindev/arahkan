@@ -61,6 +61,7 @@ pub linear struct ActiveSseStream {
     priv chunk_count: u64
     priv tail: SseTailTracker
     priv finished: bool
+    pub start_ms: u64 = 0
 }
 
 pub linear enum Decision {
@@ -270,13 +271,14 @@ priv fn build_upstream_headers(
     headers
 }
 
-priv fn resolve_target_auth(
-    target: arahkan.router.ResolvedTarget,
+priv fn resolve_upstream_auth(
+    kind: arahkan.domain.AuthKind,
+    secret_ref: str,
 ) -> UpstreamAuth needs { SecretStore } fails { SecretError } {
-    match target.auth_kind {
+    match kind {
         .None => .None
         .Bearer => {
-            let secret = SecretStore.get(target.secret_ref)?
+            let secret = SecretStore.get(secret_ref)?
             if !secret.is_valid_header_value() {
                 arahkan.domain.SecretBytes.zeroize(move secret)
                 fail .InvalidRef
@@ -284,7 +286,7 @@ priv fn resolve_target_auth(
             .Bearer { secret: move secret }
         }
         .XApiKey => {
-            let secret = SecretStore.get(target.secret_ref)?
+            let secret = SecretStore.get(secret_ref)?
             if !secret.is_valid_header_value() {
                 arahkan.domain.SecretBytes.zeroize(move secret)
                 fail .InvalidRef
@@ -601,6 +603,8 @@ priv linear enum TargetAttempt {
     PreFirstByteFailure {
         response: http.Response
         failure: Option<arahkan.router.FailureKind>
+        status: u16 = 0
+        resp_headers: Vec<arahkan.domain.HeaderPair> = []
     }
 }
 
@@ -710,7 +714,7 @@ priv fn attempt_target(
     }
 
     let auth = try {
-        resolve_target_auth(target)?
+        resolve_upstream_auth(target.auth_kind, target.secret_ref)?
     } catch {
         err => {
             return .PreFirstByteFailure {
@@ -774,6 +778,8 @@ priv fn attempt_target(
                 "Upstream Provider '${target.provider_id}' returned HTTP $status",
             ),
             failure: fkind,
+            status,
+            resp_headers,
         }
     }
 
@@ -1124,6 +1130,20 @@ priv fn handle_inference_stateless(
     }
 }
 
+priv fn local_budget_cap_response(client_dialect: arahkan.domain.Dialect) -> http.Response {
+    http.Response {
+        status: 429,
+        content_type: "application/json",
+        headers: "${arahkan.quota.LIMIT_REASON_HEADER}: ${arahkan.quota.LIMIT_REASON_LOCAL_BUDGET}\r\n",
+        body: .Text(arahkan.protocol.encode_client_error(
+            client_dialect,
+            "rate_limit_error",
+            arahkan.quota.LIMIT_REASON_LOCAL_BUDGET,
+            "Local monthly spending budget cap has been reached",
+        )),
+    }
+}
+
 priv fn handle_inference_with_runtime(
     config: arahkan.domain.GatewayConfig,
     rt: RouterRuntime,
@@ -1132,10 +1152,23 @@ priv fn handle_inference_with_runtime(
     method: http.Method,
     clean_path: str,
     body: [u8],
-) -> Decision needs { UpstreamTransport, SecretStore } {
+) -> Decision needs { UpstreamTransport, SecretStore, QuotaRuntime } {
     let (meta, connect_timeout_ms, idle_timeout_ms, required_caps) = match prepare_inference(config, client_dialect, method, clean_path, body) {
         .Ok(v) => v
         .Err(resp) => return .Buffered(DispatchResult { response: move resp, observation: .None })
+    }
+    if QuotaRuntime.check_budget_before_dispatch("", now_ms) is .GlobalHardCapped {
+        QuotaRuntime.record_limit_event(
+            meta.model,
+            "",
+            "",
+            meta.model,
+            429,
+            [],
+            arahkan.quota.LIMIT_REASON_LOCAL_BUDGET,
+            now_ms,
+        )
+        return .Buffered(DispatchResult { response: local_budget_cap_response(client_dialect), observation: .None })
     }
     let ctx = rt.next_routing_context(meta.model, required_caps, now_ms)
     let targets = try {
@@ -1144,7 +1177,28 @@ priv fn handle_inference_with_runtime(
         err => return .Buffered(DispatchResult { response: route_error_response(client_dialect, err), observation: .None })
     }
     let last_failure: Option<http.Response> = .None
+    let skipped_by_budget = false
     for target in move targets {
+        match QuotaRuntime.check_budget_before_dispatch(target.account_id, now_ms) {
+            .GlobalHardCapped => {
+                QuotaRuntime.record_limit_event(
+                    target.route_name,
+                    target.provider_id,
+                    target.account_id,
+                    target.model_id,
+                    429,
+                    [],
+                    arahkan.quota.LIMIT_REASON_LOCAL_BUDGET,
+                    now_ms,
+                )
+                return .Buffered(DispatchResult { response: local_budget_cap_response(client_dialect), observation: .None })
+            }
+            .AccountHardCapped => {
+                skipped_by_budget = true
+                continue
+            }
+            .Allowed => ()
+        }
         if !rt.begin_probe(target.provider_id, target.account_id, target.model_id, now_ms) {
             continue
         }
@@ -1155,16 +1209,34 @@ priv fn handle_inference_with_runtime(
                     .Some(fkind) => rt.record_failure(target.provider_id, target.account_id, target.model_id, fkind, now_ms)
                     .None => rt.record_success(target.provider_id, target.account_id, target.model_id, 0, now_ms)
                 }
+                if result.observation is .Some(obs) {
+                    let end_ms = QuotaRuntime.current_wall_ms(now_ms)
+                    let latency_ms = if end_ms >= now_ms { end_ms - now_ms } else { 0 }
+                    QuotaRuntime.record_observation(obs, latency_ms, end_ms)
+                }
                 return .Buffered(result)
             }
             .Streaming(active) => {
+                active.start_ms = now_ms
                 rt.record_success(target.provider_id, target.account_id, target.model_id, 0, now_ms)
                 return .Streaming(move active)
             }
-            .PreFirstByteFailure { response, failure } => {
+            .PreFirstByteFailure { response, failure, status, resp_headers } => {
                 match failure {
                     .Some(fkind) => rt.record_failure(target.provider_id, target.account_id, target.model_id, fkind, now_ms)
                     .None => rt.release_probe(target.provider_id, target.account_id, target.model_id)
+                }
+                if status == 429 {
+                    QuotaRuntime.record_limit_event(
+                        target.route_name,
+                        target.provider_id,
+                        target.account_id,
+                        target.model_id,
+                        429,
+                        resp_headers,
+                        "upstream_rate_limit",
+                        now_ms,
+                    )
                 }
                 last_failure = .Some(move response)
             }
@@ -1172,10 +1244,26 @@ priv fn handle_inference_with_runtime(
     }
     match move last_failure {
         .Some(resp) => .Buffered(DispatchResult { response: move resp, observation: .None })
-        .None => .Buffered(DispatchResult {
-            response: client_error_response(client_dialect, 503, "server_error", "no_available_targets", "No Targets succeeded for Route"),
-            observation: .None,
-        })
+        .None => {
+            if skipped_by_budget {
+                QuotaRuntime.record_limit_event(
+                    meta.model,
+                    "",
+                    "",
+                    meta.model,
+                    429,
+                    [],
+                    arahkan.quota.LIMIT_REASON_LOCAL_BUDGET,
+                    now_ms,
+                )
+                .Buffered(DispatchResult { response: local_budget_cap_response(client_dialect), observation: .None })
+            } else {
+                .Buffered(DispatchResult {
+                    response: client_error_response(client_dialect, 503, "server_error", "no_available_targets", "No Targets succeeded for Route"),
+                    observation: .None,
+                })
+            }
+        }
     }
 }
 
@@ -1193,7 +1281,7 @@ pub fn begin_request_with_runtime(
     method: http.Method,
     request_path: str,
     body: [u8],
-) -> Decision needs { UpstreamTransport, SecretStore } {
+) -> Decision needs { UpstreamTransport, SecretStore, QuotaRuntime } {
     let clean_path = arahkan.protocol.strip_query(request_path).to_owned()
     match arahkan.protocol.classify_path(clean_path) {
         .Health => {
@@ -1303,10 +1391,18 @@ pub fn dispatch_request_with_runtime(
     method: http.Method,
     request_path: str,
     body: [u8],
-) -> DispatchResult needs { UpstreamTransport, SecretStore } {
+) -> DispatchResult needs { UpstreamTransport, SecretStore, QuotaRuntime } {
     match begin_request_with_runtime(config, move rt_opt, now_ms, method, request_path, body) {
         .Buffered(result) => result
-        .Streaming(active) => collect_sse_stream(move active)
+        .Streaming(active) => {
+            let res = collect_sse_stream(move active)
+            if res.observation is .Some(obs) {
+                let end_ms = QuotaRuntime.current_wall_ms(now_ms)
+                let latency_ms = if end_ms >= now_ms { end_ms - now_ms } else { 0 }
+                QuotaRuntime.record_observation(obs, latency_ms, end_ms)
+            }
+            res
+        }
     }
 }
 

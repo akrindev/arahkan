@@ -1,0 +1,332 @@
+namespace arahkan.gateway
+
+priv fn quota_test_config() -> arahkan.domain.GatewayConfig fails { arahkan.domain.ConfigError } {
+    arahkan.domain.parse_config(r#"
+[gateway]
+control_secret_ref = "env:ARAHKAN_CONTROL_TEST"
+
+[[providers]]
+id = "openai"
+dialect = "openai_chat"
+base_url = "https://api.openai.com"
+auth_kind = "none"
+
+[[accounts]]
+id = "first"
+provider = "openai"
+monthly_budget_usd = "0.01"
+
+[[accounts]]
+id = "second"
+provider = "openai"
+monthly_budget_usd = "0.01"
+
+[[routes]]
+name = "smart"
+strategy = "priority-fallback"
+[[routes.targets]]
+account = "first"
+model = "gpt-4.1"
+[[routes.targets]]
+account = "second"
+model = "gpt-4.1"
+"#)?
+}
+
+@tag("native")
+test "Control Plane reads require the configured bearer and expose only quota metadata" {
+    let cfg = quota_test_config()?
+    let rt = RouterRuntime.from_config(cfg)
+    let rt_q = RouterRuntime.share(rt)
+    provide {
+        std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(),
+        arahkan.ledger.QuotaStore.Memory(), WidgetSnapshotSink.Memory(), http.SseHub.None,
+        GatewayExchangeWithRuntime(cfg, move rt),
+        QuotaRuntime.Live(cfg, move rt_q, arahkan.quota.compiled_in_limit_feed()),
+    } {
+        SecretStore.put("env:ARAHKAN_CONTROL_TEST", arahkan.domain.SecretBytes.from_str("control-test"))?
+        for path in ["/api/v1/snapshot", "/api/v1/events"] {
+            assert http.call_exchange(http.TestReq.get(path)).status == 401
+            assert http.call_exchange(http.TestReq.get(path).bearer("control-tess")).status == 401
+        }
+        let response = http.call_exchange(http.TestReq.get("/api/v1/snapshot").bearer("control-test"))
+        assert response.status == 200
+        let raw = response.body_text()?
+        let snapshot = std.json.decode<arahkan.quota.SnapshotV1>(raw)?
+        assert snapshot.schema_version == 1
+        assert snapshot.accounts.len() == 2
+        assert snapshot.active_profile == "balanced"
+        assert !raw.contains("env:ARAHKAN_CONTROL_TEST")
+        assert !raw.contains("control-test")
+        assert !raw.contains("https://api.openai.com")
+    }
+}
+
+priv fn request_quota_snapshot() -> arahkan.quota.SnapshotV1 needs { http.Exchange } fails { std.Malformed, std.json.Bad } {
+    let response = http.call_exchange(http.TestReq.get("/api/v1/snapshot").bearer("control-test"))
+    assert response.status == 200
+    response.json<arahkan.quota.SnapshotV1>()?
+}
+
+priv fn infer_tokens(tokens: u64) -> http.TestRes needs { http.Exchange, UpstreamTransportCtrl } {
+    let raw = "{\"usage\":{\"prompt_tokens\":$tokens,\"completion_tokens\":0,\"total_tokens\":$tokens},\"choices\":[]}"
+    UpstreamTransportCtrl.push_response(
+        UpstreamResponseHead { status: 200, content_type: "application/json", headers: [] },
+        [std.bytes.of_str(raw)],
+    )
+    http.call_exchange(http.TestReq.post("/v1/chat/completions")
+        .body_json(r#"{"model":"smart","messages":[{"role":"user","content":"private prompt"}]}"#))
+}
+
+@tag("native")
+test "Gateway warns at 80 percent, fails over capped accounts and stops at the monthly limit" {
+    let cfg = quota_test_config()?
+    let rt = RouterRuntime.from_config(cfg)
+    let rt_q = RouterRuntime.share(rt)
+    provide {
+        std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(),
+        arahkan.ledger.QuotaStore.Memory(), WidgetSnapshotSink.Memory(), http.SseHub.None,
+        GatewayExchangeWithRuntime(cfg, move rt),
+        QuotaRuntime.Live(cfg, move rt_q, arahkan.quota.compiled_in_limit_feed()),
+    } {
+        SecretStore.put("env:ARAHKAN_CONTROL_TEST", arahkan.domain.SecretBytes.from_str("control-test"))?
+        // 4,000 input tokens at $2 per million cost $0.008.
+        assert infer_tokens(4000).status == 200
+        let warned = request_quota_snapshot()?
+        assert warned.budget_warnings.len() == 1
+        assert warned.budget_warnings[0].used_pct == 80
+        assert !warned.budget_warnings[0].hard_capped
+        assert infer_tokens(1000).status == 200
+        assert request_quota_snapshot()?.budget_warnings[0].hard_capped
+        assert infer_tokens(5000).status == 200
+        let events = arahkan.ledger.QuotaStore.query_recent_events(0, 10)?
+        assert events.len() == 3
+        assert events[0].account_id == "second"
+        assert events[1].account_id == "first"
+        assert events[2].cost_micro_usd == 8000
+        assert !std.json.encode(events).contains("private prompt")
+        let capped = http.call_exchange(http.TestReq.post("/v1/chat/completions")
+            .body_json(r#"{"model":"smart","messages":[]}"#))
+        assert capped.status == 429
+        assert (capped.header("x-arahkan-limit-reason") ?? "") == "local_budget_cap"
+        assert UpstreamTransportCtrl.recorded_requests().len() == 3
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 2_678_400_000_000_000 })
+        assert infer_tokens(1).status == 200
+        assert request_quota_snapshot()?.budget_warnings.is_empty()
+    }
+}
+
+@tag("native")
+test "Streaming SSE inference records usage, triggers immediate widget flush, and supports profile switching" {
+    let cfg = quota_test_config()?
+    let rt = RouterRuntime.from_config(cfg)
+    let rt_q = RouterRuntime.share(rt)
+    provide {
+        std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(),
+        arahkan.ledger.QuotaStore.Memory(), WidgetSnapshotSink.Memory(), http.SseHub.None,
+        GatewayExchangeWithRuntime(cfg, move rt),
+        QuotaRuntime.Live(cfg, move rt_q, arahkan.quota.compiled_in_limit_feed()),
+    } {
+        SecretStore.put("env:ARAHKAN_CONTROL_TEST", arahkan.domain.SecretBytes.from_str("control-test"))?
+        UpstreamTransportCtrl.push_response(
+            UpstreamResponseHead {
+                status: 200,
+                content_type: "text/event-stream",
+                headers: [
+                    arahkan.domain.HeaderPair { name: "x-ratelimit-limit-requests", value: "10" },
+                    arahkan.domain.HeaderPair { name: "x-ratelimit-remaining-requests", value: "8" },
+                ],
+            },
+            [
+                std.bytes.of_str("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"),
+                std.bytes.of_str("data: {\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":50,\"total_tokens\":150}}\n\ndata: [DONE]\n\n"),
+            ],
+        )
+        let res = http.call_exchange(
+            http.TestReq.post("/v1/chat/completions")
+                .body_json(r#"{"model":"smart","stream":true,"messages":[{"role":"user","content":"secret"}]}"#),
+        )
+        assert res.status == 200
+        assert res.body_text()?.contains("[DONE]")
+
+        // Large drop (100% -> 80%) triggers immediate widget flush.
+        assert WidgetSnapshotSinkCtrl.written_count() == 1
+        let events = arahkan.ledger.QuotaStore.query_recent_events(0, 10)?
+        assert events.len() == 1
+        assert events[0].streamed
+        assert events[0].prompt_tokens == 100
+        assert events[0].completion_tokens == 50
+
+        // Small delta within 5s is debounced until switch_profile forces immediate flush.
+        UpstreamTransportCtrl.push_response(
+            UpstreamResponseHead {
+                status: 200,
+                content_type: "application/json",
+                headers: [
+                    arahkan.domain.HeaderPair { name: "x-ratelimit-limit-requests", value: "100" },
+                    arahkan.domain.HeaderPair { name: "x-ratelimit-remaining-requests", value: "79" },
+                ],
+            },
+            [std.bytes.of_str(r#"{"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15},"choices":[]}"#)],
+        )
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000 })
+        assert http.call_exchange(http.TestReq.post("/v1/chat/completions")
+            .body_json(r#"{"model":"smart","messages":[]}"#)).status == 200
+        assert WidgetSnapshotSinkCtrl.written_count() == 1
+
+        // Profile switch emits immediate profile.changed SSE event and forces widget write.
+        QuotaRuntime.switch_profile(.FreeFirst)
+        assert WidgetSnapshotSinkCtrl.written_count() == 2
+        let snap = request_quota_snapshot()?
+        assert snap.active_profile == "free-first"
+
+        // Missing Last-Event-ID returns snapshot recovery with an instance-scoped wire id.
+        let ev_snap = http.call_exchange(http.TestReq.get("/api/v1/events").bearer("control-test"))
+        assert ev_snap.status == 200
+        let ev_text = ev_snap.body_text()?
+        assert ev_text.contains("event: snapshot")
+        let id_line = ev_text.lines()[0]
+        let wire_id = id_line[4..]
+        let dash = wire_id.find("-") ?? wire_id.len()
+        let first_cursor = if dash < wire_id.len() { "${wire_id[0..dash]}-1" } else { "1" }
+
+        // Valid instance-scoped Last-Event-ID replays missed events.
+        let ev_replay = http.call_exchange(
+            http.TestReq.get("/api/v1/events")
+                .bearer("control-test")
+                .header("Last-Event-ID", first_cursor),
+        )
+        assert ev_replay.status == 200
+        assert ev_replay.body_text()?.contains("event: profile.changed")
+
+        // Cursor from a previous daemon instance forces snapshot recovery.
+        let ev_stale = http.call_exchange(
+            http.TestReq.get("/api/v1/events")
+                .bearer("control-test")
+                .header("Last-Event-ID", "999999-1"),
+        )
+        assert ev_stale.status == 200
+        assert ev_stale.body_text()?.contains("event: snapshot")
+    }
+}
+
+@tag("native")
+test "QuotaRuntime polls Usage API after 15s debounce, respects opt-out, and enforces global budget cap" {
+    let cfg = arahkan.domain.parse_config(r#"
+[gateway]
+control_secret_ref = "env:ARAHKAN_CONTROL_TEST"
+
+[budgets]
+global_monthly_usd = "0.01"
+soft_warning_pct = 80
+
+[[providers]]
+id = "openai"
+dialect = "openai_chat"
+base_url = "https://api.openai.com"
+auth_kind = "none"
+usage_path = "/v1/usage"
+
+[[accounts]]
+id = "polled"
+provider = "openai"
+poll_usage = true
+
+[[accounts]]
+id = "quiet"
+provider = "openai"
+poll_usage = false
+
+[[routes]]
+name = "smart"
+strategy = "priority-fallback"
+[[routes.targets]]
+account = "polled"
+model = "gpt-4.1"
+[[routes.targets]]
+account = "quiet"
+model = "gpt-4.1"
+"#)?
+    let rt = RouterRuntime.from_config(cfg)
+    let rt_q = RouterRuntime.share(rt)
+    provide {
+        std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(),
+        arahkan.ledger.QuotaStore.Memory(), WidgetSnapshotSink.Memory(), http.SseHub.None,
+        GatewayExchangeWithRuntime(cfg, move rt),
+        QuotaRuntime.Live(cfg, move rt_q, arahkan.quota.compiled_in_limit_feed()),
+    } {
+        SecretStore.put("env:ARAHKAN_CONTROL_TEST", arahkan.domain.SecretBytes.from_str("control-test"))?
+        // Opening snapshot triggers debounced UiOpen poll for enabled accounts with poll_usage = true.
+        let _ = request_quota_snapshot()?
+        QuotaRuntime.poll_due()
+        assert UpstreamTransportCtrl.recorded_requests().is_empty()
+
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 15_000_000_000 })
+        UpstreamTransportCtrl.push_response(
+            metadata_head(200),
+            [std.bytes.of_str(r#"{"windows":[{"metric":"Credits","kind":"Balance","limit_units":100,"remaining_units":40}]}"#)],
+        )
+        QuotaRuntime.poll_due()
+        let polled_reqs = UpstreamTransportCtrl.recorded_requests()
+        assert polled_reqs.len() == 1
+        assert polled_reqs[0].url == "https://api.openai.com/v1/usage"
+
+        let after_poll = request_quota_snapshot()?
+        let found_polled = false
+        for acct in after_poll.accounts {
+            if acct.account_id == "polled" {
+                found_polled = true
+                assert acct.remaining_bps == 4000
+                assert acct.confidence == .Exact
+            }
+        }
+        assert found_polled
+
+        // Global budget cap blocks requests across all accounts at 100%.
+        assert infer_tokens(5000).status == 200
+        let blocked = http.call_exchange(http.TestReq.post("/v1/chat/completions")
+            .body_json(r#"{"model":"smart","messages":[]}"#))
+        assert blocked.status == 429
+        assert (blocked.header("x-arahkan-limit-reason") ?? "") == "local_budget_cap"
+    }
+}
+
+@tag("native")
+test "QuotaRuntime.Live subscribes to active http.SseHub without holding mutex across wakeup" {
+    let cfg = quota_test_config()?
+    provide {
+        std.sys.Host,
+        http.SseHub.Memory(http.SseHubConfig {}),
+    } {
+        let rt = RouterRuntime.from_config(cfg)
+        provide {
+            SecretStore.Memory(), UpstreamTransport.Memory(),
+            arahkan.ledger.QuotaStore.Memory(), WidgetSnapshotSink.Memory(),
+            QuotaRuntime.Live(cfg, move rt, arahkan.quota.compiled_in_limit_feed()),
+        } {
+            SecretStore.put("env:ARAHKAN_CONTROL_TEST", arahkan.domain.SecretBytes.from_str("control-test"))?
+            let meta = http.RequestMeta { request_id: 7, conn_id: http.ConnId { slot: 1u32, gen: 1u32 } }
+            let rx = std.bytes.Bytes.new()
+            rx.push_str("GET /api/v1/events HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer control-test\r\n\r\n")
+            let end = rx.len()
+            let head = http.parse_head(rx.view_of(), end)?
+            let empty = std.bytes.Span { off: end.to_u32(), len: 0u32 }
+            let req = http.Request.from_wire(http.WireRequest { head, body: empty, trailers: empty }, move rx)
+            match QuotaRuntime.control(meta, req) {
+                .Sse { head: sse_head, config, .. } => {
+                    assert sse_head.status == 200
+                    assert config.heartbeat_ms == EVENT_HEARTBEAT_MS
+                }
+                _ => assert false
+            }
+            assert http.SseHub.subscriber_count(SSE_TOPIC_EVENTS) == 1
+            QuotaRuntime.switch_profile(.CostSaver)
+            let deliveries = http.SseHub.drain_pending()
+            assert deliveries.len() == 2
+            assert deliveries[0].frame.event == "snapshot"
+            assert deliveries[1].frame.event == "profile.changed"
+            QuotaRuntime.on_close(meta.conn_id)
+            assert http.SseHub.subscriber_count(SSE_TOPIC_EVENTS) == 0
+        }
+    }
+}

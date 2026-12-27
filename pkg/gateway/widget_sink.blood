@@ -1,0 +1,133 @@
+namespace arahkan.gateway
+
+pub const WIDGET_DEBOUNCE_MS: u64 = 5_000
+pub const WIDGET_IMMEDIATE_DELTA_BPS: u64 = 500
+
+@derive(Copy, Eq, Show)
+pub enum WidgetSinkError {
+    IoFailed
+    InvalidPath
+}
+
+pub shareable service WidgetSnapshotSink {
+    fn write_snapshot(json_bytes: [u8]) fails { WidgetSinkError }
+}
+
+pub shareable service WidgetSnapshotSinkCtrl {
+    fn written_count() -> u64
+    fn last_snapshot() -> Option<Vec<u8>>
+}
+
+@derive(Copy, Eq, Show)
+pub enum WidgetFlushTrigger {
+    Routine
+    RateLimited429
+    ProfileSwitch
+}
+
+// Pure debounce policy for passive OS widget snapshots (`quota-snapshot.json`).
+@derive(Copy, Eq, Show)
+pub struct WidgetSnapshotDebouncer {
+    pub last_flushed_ms: Option<u64> = .None
+}
+
+pub fn WidgetSnapshotDebouncer.new() -> WidgetSnapshotDebouncer {
+    WidgetSnapshotDebouncer { last_flushed_ms: .None }
+}
+
+pub fn WidgetSnapshotDebouncer.should_flush(
+    d: WidgetSnapshotDebouncer,
+    now_ms: u64,
+    max_delta_bps: u64,
+    trigger: WidgetFlushTrigger,
+) -> bool {
+    if !(trigger is .Routine) || max_delta_bps >= WIDGET_IMMEDIATE_DELTA_BPS {
+        return true
+    }
+    match d.last_flushed_ms {
+        .None => true
+        .Some(last) => now_ms >= last && (now_ms - last) >= WIDGET_DEBOUNCE_MS
+    }
+}
+
+pub fn WidgetSnapshotDebouncer.mark_flushed(mut d: WidgetSnapshotDebouncer, now_ms: u64) {
+    d.last_flushed_ms = .Some(now_ms)
+}
+
+pub layer WidgetSnapshotSink.Noop: WidgetSnapshotSink {
+    fn write_snapshot(_json_bytes: [u8]) fails { WidgetSinkError } {
+    }
+}
+
+priv struct MemoryWidgetSinkState {
+    priv count: u64
+    priv last: Option<Vec<u8>>
+}
+
+priv fn release_memory_widget_sink(move store: std.sync.Shared<std.sync.Mutex<MemoryWidgetSinkState>>) {
+    std.sync.Shared.release_mutex<MemoryWidgetSinkState>(move store)
+}
+
+pub layer WidgetSnapshotSink.Memory(): WidgetSnapshotSink, WidgetSnapshotSinkCtrl {
+    let store: std.sync.Shared<std.sync.Mutex<MemoryWidgetSinkState>> = std.sync.Shared.new_mutex(
+        MemoryWidgetSinkState {
+            count: 0,
+            last: .None,
+        },
+    )
+    defer release_memory_widget_sink(move store)
+
+    fn write_snapshot(json_bytes: [u8]) fails { WidgetSinkError } {
+        let copy = json_bytes.to_vec()
+        std.sync.Shared.with_mutex<MemoryWidgetSinkState, ()>(store, { mut st =>
+            st.count += 1
+            st.last = .Some(move copy)
+        })
+    }
+
+    fn written_count() -> u64 {
+        std.sync.Shared.with_mutex<MemoryWidgetSinkState, u64>(store, { st =>
+            st.count
+        })
+    }
+
+    fn last_snapshot() -> Option<Vec<u8>> {
+        std.sync.Shared.with_mutex<MemoryWidgetSinkState, Option<Vec<u8>>>(store, { st =>
+            match st.last {
+                .Some(b) => .Some(b.clone())
+                .None => .None
+            }
+        })
+    }
+}
+
+priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { WidgetSinkError } {
+    let flavor = std.path.host_flavor()
+    let parent_opt = std.path.parent_view_in(flavor, path)
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent) catch {
+                std.sys.IoError { .. } => fail .IoFailed
+            }
+        }
+    }
+}
+
+priv fn validate_widget_path(path: str) -> str fails { WidgetSinkError } {
+    if path.trim_view().is_empty() {
+        fail .InvalidPath
+    }
+    path.clone()
+}
+
+// Writes `quota-snapshot.json` atomically using `std.sys.Fs.write_atomic`.
+pub layer WidgetSnapshotSink.File(path: str): WidgetSnapshotSink needs { std.sys.Fs } fails { WidgetSinkError } {
+    let target_path: str = validate_widget_path(path)?
+
+    fn write_snapshot(json_bytes: [u8]) fails { WidgetSinkError } {
+        ensure_parent_dir(target_path)?
+        std.sys.Fs.write_atomic(target_path, json_bytes) catch {
+            std.sys.IoError { .. } => fail .IoFailed
+        }
+    }
+}

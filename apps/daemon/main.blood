@@ -47,8 +47,288 @@ priv fn resolve_config_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } f
     .None
 }
 
+priv const MAINTENANCE_TICK_NS: u64 = 250_000_000
+priv const PRUNE_INTERVAL_MS: u64 = 3_600_000
+
+priv fn run_maintenance_loop(
+    move stop_rx: std.sync.Receiver<()>,
+    raw_retention_days: u32,
+) needs {
+    arahkan.gateway.QuotaRuntime,
+    arahkan.ledger.QuotaStore,
+    std.sys.Clock,
+} {
+    defer std.sync.Receiver.release(move stop_rx)
+    let last_prune_ms: u64 = arahkan.gateway.wall_ms()
+    loop {
+        match stop_rx.recv_timeout(MAINTENANCE_TICK_NS) {
+            .Err(.Timeout) => {
+                arahkan.gateway.QuotaRuntime.flush_due()
+                let now_ms = arahkan.gateway.wall_ms()
+                if now_ms >= last_prune_ms && (now_ms - last_prune_ms) >= PRUNE_INTERVAL_MS {
+                    last_prune_ms = now_ms
+                    let ts_i = if now_ms > std.i64.MAX.to_u64() { std.i64.MAX } else { now_ms.to_i64() }
+                    let _ = arahkan.ledger.QuotaStore.prune_expired(ts_i, raw_retention_days) catch {
+                        arahkan.ledger.QuotaStoreError.Database(_)
+                            | arahkan.ledger.QuotaStoreError.InvalidInput
+                            | arahkan.ledger.QuotaStoreError.Closed
+                            | arahkan.ledger.QuotaStoreError.QueueFull => 0
+                    }
+                }
+            }
+            .Ok(()) | .Err(.Closed) => break
+        }
+    }
+}
+
+priv fn run_poll_loop(
+    move stop_rx: std.sync.Receiver<()>,
+) needs {
+    arahkan.gateway.QuotaRuntime,
+} {
+    defer std.sync.Receiver.release(move stop_rx)
+    loop {
+        match stop_rx.recv_timeout(MAINTENANCE_TICK_NS) {
+            .Err(.Timeout) => {
+                arahkan.gateway.QuotaRuntime.poll_due()
+            }
+            .Ok(()) | .Err(.Closed) => break
+        }
+    }
+}
+
+priv fn serve_daemon_inner(
+    config: arahkan.domain.GatewayConfig,
+    feed: arahkan.quota.LimitFeedV1,
+) -> u8 needs {
+    arahkan.gateway.UpstreamTransport,
+    arahkan.gateway.SecretStore,
+    arahkan.ledger.QuotaStore,
+    arahkan.gateway.WidgetSnapshotSink,
+    http.SseHub,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let host = config.host.clone()
+    let port = config.port
+    let rt = arahkan.gateway.RouterRuntime.from_config(config)
+    let rt_q = arahkan.gateway.RouterRuntime.share(rt)
+    let result_code: u8 = 0u8
+    try {
+        provide {
+            arahkan.gateway.QuotaRuntime.Live(config, move rt_q, feed),
+            arahkan.gateway.GatewayExchangeWithRuntime(config, move rt),
+        } {
+            let stop_ch: std.sync.Channel<()> = std.sync.Channel.new(1)
+            let stop_sink = stop_ch.sink()
+            let retention_days = config.raw_retention_days
+            let cfg_err: Option<arahkan.domain.ConfigError> = .None
+            let io_err: Option<std.sys.IoError> = .None
+            let conflict_msg: Option<str> = .None
+            stop_ch.with_receiver { rx =>
+                scope {
+                    let maint = fork { run_maintenance_loop(rx.share(), retention_days) }
+                    let poller = fork { run_poll_loop(rx.share()) }
+                    try {
+                        let listener = arahkan.gateway.bind_address(host, port)?
+                        std.sys.Stdio.eprintln("arahkan-daemon: listening on http://${host}:${port}")
+                        arahkan.gateway.serve_listener(move listener)?
+                    } catch {
+                        arahkan.domain.ConfigError { path, message, line, col } => {
+                            cfg_err = .Some(arahkan.domain.ConfigError { path, message, line, col })
+                        }
+                        std.sys.IoError { kind, path } => {
+                            io_err = .Some(std.sys.IoError { kind, path })
+                        }
+                        err => {
+                            conflict_msg = .Some("$err")
+                        }
+                    }
+                    std.sync.Sink.close(stop_sink)
+                    std.sync.Sink.release(move stop_sink)
+                    std.tasks.Task.join_ok(move maint)
+                    std.tasks.Task.join_ok(move poller)
+                }
+            }
+            std.sync.Channel.release(move stop_ch)
+            if cfg_err is .Some(err) {
+                fail err
+            }
+            if io_err is .Some(err) {
+                fail err
+            }
+            if conflict_msg is .Some(msg) {
+                std.sys.Stdio.eprintln("arahkan-daemon: route conflict: $msg")
+                result_code = 1u8
+            }
+        }
+    } catch {
+        arahkan.domain.ConfigError { path, message, .. } => {
+            std.sys.Stdio.eprintln("arahkan-daemon: invalid bind address at $path: $message")
+            result_code = 1u8
+        }
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("arahkan-daemon: io error ($kind, $path)")
+            result_code = 1u8
+        }
+    }
+    result_code
+}
+
+priv fn run_with_widget_sink(
+    config: arahkan.domain.GatewayConfig,
+    feed: arahkan.quota.LimitFeedV1,
+) -> u8 needs {
+    arahkan.gateway.UpstreamTransport,
+    arahkan.gateway.SecretStore,
+    arahkan.ledger.QuotaStore,
+    http.SseHub,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    match config.widget_snapshot_path {
+        .Some(wp) if !wp.is_empty() => {
+            try {
+                provide { arahkan.gateway.WidgetSnapshotSink.File(wp) } {
+                    return serve_daemon_inner(config, feed)
+                }
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("arahkan-daemon: invalid widget_snapshot_path '$wp': $err")
+                    return 1u8
+                }
+            }
+        }
+        _ => {
+            provide { arahkan.gateway.WidgetSnapshotSink.Noop } {
+                serve_daemon_inner(config, feed)
+            }
+        }
+    }
+}
+
+priv fn run_daemon_in_current_sqlite(
+    config: arahkan.domain.GatewayConfig,
+    feed: arahkan.quota.LimitFeedV1,
+) -> u8 needs {
+    sql.Db,
+    sql.sqlite.Sqlite,
+    arahkan.gateway.UpstreamTransport,
+    arahkan.gateway.SecretStore,
+    http.SseHub,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails { arahkan.ledger.QuotaStoreError } {
+    arahkan.ledger.init_schema_store()?
+    let cmd_ch: std.sync.Channel<arahkan.ledger.Cmd> = std.sync.Channel.new(arahkan.ledger.DEFAULT_WRITER_CHANNEL_CAP)
+    let body_sink = cmd_ch.sink()
+    let shutdown_sink = body_sink.share()
+    let exit_code: u8 = 0u8
+    let shut_res: Result<(), arahkan.ledger.QuotaStoreError> = .Ok(())
+    let join_res: Result<(), arahkan.ledger.QuotaStoreError> = .Ok(())
+    cmd_ch.with_receiver { rx =>
+        scope {
+            let writer = fork { try arahkan.ledger.run_sqlite_writer(rx.share()) }
+            provide { arahkan.ledger.QuotaStore.Sqlite(move body_sink) } {
+                exit_code = run_with_widget_sink(config, feed)
+            }
+            shut_res = try arahkan.ledger.shutdown_writer_sink(shutdown_sink)
+            std.sync.Sink.release(move shutdown_sink)
+            join_res = std.tasks.Task.join_ok(move writer)
+        }
+    }
+    arahkan.ledger.drain_channel_closed(move cmd_ch)
+    if shut_res is .Err(e) {
+        fail e
+    }
+    if join_res is .Err(e) {
+        fail e
+    }
+    exit_code
+}
+
+priv fn run_daemon_server(
+    config: arahkan.domain.GatewayConfig,
+    feed: arahkan.quota.LimitFeedV1,
+) -> u8 needs {
+    arahkan.gateway.UpstreamTransport,
+    arahkan.gateway.SecretStore,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.sys.Random,
+    std.tasks.Tasks,
+} {
+    let exit_code: u8 = 0u8
+    try {
+        provide { http.SseHub.Memory(http.SseHubConfig {}) } {
+            match config.ledger_path {
+                .Some(lp) if !lp.is_empty() => {
+                    provide { sql.sqlite.Open(lp, .{}) } {
+                        exit_code = run_daemon_in_current_sqlite(config, feed)?
+                    }
+                }
+                _ => {
+                    provide { sql.sqlite.Memory } {
+                        exit_code = run_daemon_in_current_sqlite(config, feed)?
+                    }
+                }
+            }
+        }
+    } catch {
+        arahkan.ledger.QuotaStoreError.Database(err) => {
+            std.sys.Stdio.eprintln("arahkan-daemon: ledger database error: $err")
+            exit_code = 1u8
+        }
+        arahkan.ledger.QuotaStoreError.InvalidInput
+            | arahkan.ledger.QuotaStoreError.Closed
+            | arahkan.ledger.QuotaStoreError.QueueFull => {
+            std.sys.Stdio.eprintln("arahkan-daemon: ledger store error")
+            exit_code = 1u8
+        }
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("arahkan-daemon: event hub io error ($kind, $path)")
+            exit_code = 1u8
+        }
+        err => {
+            std.sys.Stdio.eprintln("arahkan-daemon: ledger or event hub error: $err")
+            exit_code = 1u8
+        }
+    }
+    exit_code
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Mask SIGINT and SIGTERM on the main thread before spawning PoolTasks workers so
+        // every carrier thread inherits the blocked mask and shutdown drains cleanly.
+        let root_signals = try {
+            std.sys.Signals.open([.Int, .Term])?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("arahkan-daemon: failed to open signal watcher ($kind, $path)")
+                return 1u8
+            }
+        }
+        defer { std.sys.Signals.close(move root_signals) ?? () }
+
         let config_path = try {
             resolve_config_path()?
         } catch {
@@ -84,8 +364,6 @@ pub fn main() -> u8 {
             .None => arahkan.domain.GatewayConfig.default()
         }
 
-        let host = config.host.clone()
-        let port = config.port
         let tls_cfg = arahkan.tls_ffi.resolve_tls_config(config)
         let secret_cfg = arahkan.platform_security_desktop.resolve_platform_secret_config(config)
 
@@ -97,27 +375,16 @@ pub fn main() -> u8 {
             arahkan.platform_security_desktop.SecretStore.Platform(move secret_cfg),
             arahkan.tls_ffi.TlsTransport.Rustls(tls_cfg.clone()),
             arahkan.gateway.UpstreamTransport.Live(tls_cfg),
-            arahkan.gateway.GatewayExchange(config),
         } {
-            try {
-                let listener = arahkan.gateway.bind_address(host, port)?
-                std.sys.Stdio.eprintln("arahkan-daemon: listening on http://${host}:${port}")
-                arahkan.gateway.serve_listener(move listener)?
-                0u8
+            let feed = try {
+                arahkan.gateway.load_limit_feed(config)?
             } catch {
-                arahkan.domain.ConfigError { path, message, .. } => {
-                    std.sys.Stdio.eprintln("arahkan-daemon: invalid bind address at $path: $message")
-                    1u8
-                }
-                std.sys.IoError { kind, path } => {
-                    std.sys.Stdio.eprintln("arahkan-daemon: io error ($kind, $path)")
-                    1u8
-                }
                 err => {
-                    std.sys.Stdio.eprintln("arahkan-daemon: route conflict: $err")
-                    1u8
+                    std.sys.Stdio.eprintln("arahkan-daemon: failed to load limit feed: $err")
+                    return 1u8
                 }
             }
+            run_daemon_server(config, feed)
         }
     }
 }

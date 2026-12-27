@@ -1,0 +1,605 @@
+namespace arahkan.quota
+
+pub const LIVE_HEADER_STALE_MS: u64 = 600_000
+pub const USAGE_API_STALE_MS: u64 = 1_800_000
+pub const BPS_SCALE: u32 = 10_000
+pub const QUOTA_SNAPSHOT_SCHEMA_VERSION: u32 = 1
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum Scope {
+    Account
+    Model
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum Metric {
+    Requests
+    Tokens
+    InputTokens
+    OutputTokens
+    CostUsd
+    Credits
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum WindowKind {
+    Fixed
+    Rolling
+    BillingCycle
+    Balance
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum SignalSource {
+    UsageApi
+    LiveHeaders
+    LocalOptimistic
+    LimitFeedDefault
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum Confidence {
+    Exact
+    Estimated
+    Stale
+    Unknown
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Window {
+    pub scope: Scope = .Model
+    pub account_id: str
+    pub provider_id: str
+    pub target_model: str = ""
+    pub metric: Metric
+    pub kind: WindowKind
+    pub period_sec: u64 = 0
+    pub limit_units: u64 = 0
+    pub used_units: u64 = 0
+    pub remaining_units: u64 = 0
+    pub remaining_bps: u32 = BPS_SCALE
+    pub resets_at_ms: u64 = 0
+    pub observed_at_ms: u64 = 0
+    pub local_mutated_at_ms: u64 = 0
+    pub source: SignalSource = .LimitFeedDefault
+    pub confidence: Confidence = .Unknown
+    pub is_bottleneck: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BudgetWarning {
+    pub scope: str
+    pub account_id: str = ""
+    pub used_pct: u32
+    pub hard_capped: bool = false
+    pub spent_usd: str
+    pub limit_usd: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AccountQuotaSummary {
+    pub account_id: str
+    pub provider_id: str
+    pub remaining_bps: u32
+    pub confidence: Confidence
+    pub bottleneck_metric: Option<Metric> = .None
+    pub bottleneck_kind: Option<WindowKind> = .None
+    pub bottleneck_resets_at_ms: u64 = 0
+    pub window_count: u32 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SnapshotV1 {
+    pub schema_version: u32 = QUOTA_SNAPSHOT_SCHEMA_VERSION
+    pub seq: u64 = 0
+    pub generated_at_ms: u64 = 0
+    pub active_profile: str
+    pub accounts: Vec<AccountQuotaSummary> = []
+    pub windows: Vec<Window> = []
+    pub budget_warnings: Vec<BudgetWarning> = []
+}
+
+
+pub struct EngineState {
+    priv accounts: Map<str, Vec<Window>>
+    priv burst_limiter: Option<ratelimit.KeyedLimiter<str>>
+}
+
+pub fn compute_remaining_bps(limit_units: u64, remaining_units: u64) -> u32 {
+    std.sys.telemetry_mul_div(std.num.min(remaining_units, limit_units), BPS_SCALE.to_u64(), limit_units).to_u32()
+}
+
+priv fn parse_u64_digits(raw: str) -> Option<u64> {
+    let s = raw.trim_view()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+    }
+    (try std.num.parse_u64(s)).ok()
+}
+
+// Parses Go-style duration strings used by OpenAI rate-limit reset headers (e.g. "6m0s", "500ms", "1.5s").
+pub fn parse_reset_duration_ms(raw: str) -> Option<u64> {
+    let s = raw.trim_view()
+    if s.is_empty() {
+        return .None
+    }
+    if parse_u64_digits(s) is .Some(secs) {
+        return .Some(secs.saturating_mul(1000))
+    }
+    let i: u64 = 0
+    let total_ms: u64 = 0
+    let saw_unit = false
+    while i < s.len() {
+        let num_start = i
+        let whole: u64 = 0
+        let saw_digit = false
+        while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' {
+            let d = (s.byte(i) - '0').to_u64()
+            if whole <= (std.u64.MAX - d) / 10 {
+                whole = whole * 10 + d
+            } else {
+                whole = std.u64.MAX
+            }
+            saw_digit = true
+            i += 1
+        }
+        let frac_num: u64 = 0
+        let frac_den: u64 = 1
+        if i < s.len() && s.byte(i) == '.' {
+            i += 1
+            while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' {
+                if frac_den < 1_000_000 {
+                    frac_num = frac_num * 10 + (s.byte(i) - '0').to_u64()
+                    frac_den = frac_den * 10
+                }
+                saw_digit = true
+                i += 1
+            }
+        }
+        if !saw_digit || i == num_start {
+            return .None
+        }
+        let unit_start = i
+        while i < s.len() && (s.byte(i) < '0' || s.byte(i) > '9') {
+            i += 1
+        }
+        let unit = s[unit_start..i]
+        let mult_ms: u64 = match unit {
+            "ms" => 1
+            "s" => 1000
+            "m" => 60_000
+            "h" => 3_600_000
+            "d" => 86_400_000
+            _ => return .None
+        }
+        let whole_ms = whole.saturating_mul(mult_ms)
+        let frac_ms = if frac_den > 1 { frac_num * mult_ms / frac_den } else { 0 }
+        total_ms = total_ms.saturating_add(whole_ms).saturating_add(frac_ms)
+        saw_unit = true
+    }
+    if saw_unit { .Some(total_ms) } else { .None }
+}
+
+pub fn parse_rfc3339_ms(raw: str) -> Option<u64> {
+    let ts = std.time.parse_rfc3339(raw.trim_view()) catch {
+        std.Malformed { .. } => return .None
+    }
+    if ts.ns < 0 { .None } else { .Some(ts.ns.to_u64() / 1_000_000) }
+}
+
+priv fn parse_reset_ms(raw: str, now_ms: u64) -> Option<u64> {
+    if parse_rfc3339_ms(raw) is .Some(ts_ms) {
+        return .Some(ts_ms)
+    }
+    if parse_reset_duration_ms(raw) is .Some(dur_ms) {
+        return .Some(now_ms.saturating_add(dur_ms))
+    }
+    .None
+}
+
+priv fn is_tighter(candidate: Window, current: Window) -> bool {
+    if candidate.remaining_bps < current.remaining_bps {
+        return true
+    }
+    if candidate.remaining_bps > current.remaining_bps {
+        return false
+    }
+    if candidate.resets_at_ms > 0 && current.resets_at_ms == 0 {
+        return true
+    }
+    if candidate.resets_at_ms > 0 && current.resets_at_ms > 0 && candidate.resets_at_ms < current.resets_at_ms {
+        return true
+    }
+    false
+}
+
+pub fn EngineState.new() -> EngineState {
+    let lim: Option<ratelimit.KeyedLimiter<str>> = (try {
+        ratelimit.KeyedLimiter.new<str>(ratelimit.KeyedConfig {
+            rate: ratelimit.Rate.unlimited(),
+            burst: 1000,
+            max_keys: 0,
+        })?
+    }).ok()
+    EngineState {
+        accounts: Map.new(),
+        burst_limiter: move lim,
+    }
+}
+
+pub fn EngineState.with_burst_limiter(
+    config: ratelimit.KeyedConfig,
+) -> EngineState fails { Error } {
+    let limiter = try {
+        ratelimit.KeyedLimiter.new<str>(config)?
+    } catch {
+        ratelimit.Error.InvalidConfig => fail .LimiterConfig { message: "invalid burst limiter configuration" }
+        ratelimit.Error.KeyLimitReached => fail .LimiterConfig { message: "burst limiter key limit reached" }
+    }
+    EngineState {
+        accounts: Map.new(),
+        burst_limiter: .Some(move limiter),
+    }
+}
+
+pub fn EngineState.check_local_burst(
+    mut s: EngineState,
+    key: str,
+    now_ms: u64,
+    weight: u64,
+) -> ratelimit.Decision fails { Error } {
+    let lim_opt = std.mem.replace(mut s.burst_limiter, .None)
+    let .Some(lim) = move lim_opt else {
+        return .Allowed
+    }
+    let now_ns = now_ms.saturating_mul(1_000_000)
+    let res = try {
+        lim.check_n(key, now_ns, weight)?
+    }
+    s.burst_limiter = .Some(move lim)
+    match res {
+        .Ok(decision) => decision
+        .Err(ratelimit.Error.InvalidConfig) => fail .LimiterConfig { message: "invalid burst limiter configuration" }
+        .Err(ratelimit.Error.KeyLimitReached) => fail .LimiterConfig { message: "burst limiter key limit reached" }
+    }
+}
+
+priv fn account_index(mut state: EngineState, account_id: str) -> u64 {
+    if state.accounts.index_of_opt(account_id) is .Some(idx) {
+        return idx
+    }
+    let idx = state.accounts.len()
+    state.accounts.insert(account_id.clone(), [])
+    idx
+}
+
+priv fn window_index(
+    windows: Vec<Window>,
+    scope: Scope,
+    model: str,
+    metric: Metric,
+    kind: WindowKind,
+    period_sec: u64,
+) -> Option<u64> {
+    for i in 0..windows.len() {
+        let w = windows[i]
+        if w.scope == scope && (scope is .Account || w.target_model == model)
+            && w.metric == metric && w.kind == kind && w.period_sec == period_sec {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn put_window(mut windows: Vec<Window>, move w: Window) {
+    if window_index(windows, w.scope, w.target_model, w.metric, w.kind, w.period_sec) is .Some(i) {
+        windows[i] = move w
+    } else {
+        windows.push(move w)
+    }
+}
+
+pub fn EngineState.get_window(
+    s: EngineState,
+    scope: Scope,
+    account_id: str,
+    target_model: str,
+    metric: Metric,
+    kind: WindowKind,
+    period_sec: u64,
+) -> Option<view Window> from { s } {
+    let .Some(windows) = s.accounts.get_view(account_id) else { return .None }
+    let .Some(i) = window_index(windows, scope, target_model, metric, kind, period_sec) else { return .None }
+    windows.get_view(i)
+}
+
+pub fn EngineState.seed_from_limit_feed(
+    mut s: EngineState,
+    provider_id: str,
+    account_id: str,
+    target_model: str,
+    def: LimitFeedWindowDef,
+    now_ms: u64,
+) {
+    if s.get_window(def.scope, account_id, target_model, def.metric, def.kind, def.period_sec).is_some() {
+        return
+    }
+    let idx = account_index(mut s, account_id)
+    let resets_at_ms: u64 = if (def.kind is .Fixed || def.kind is .Rolling) && def.period_sec > 0 {
+        now_ms.saturating_add(def.period_sec.saturating_mul(1000))
+    } else {
+        0
+    }
+    let accounts: [Vec<Window>] = s.accounts.values_view_mut()
+    accounts[idx].push(Window {
+        scope: def.scope, provider_id: provider_id.clone(), account_id: account_id.clone(),
+        target_model: if def.scope is .Account { "" } else { target_model.clone() },
+        metric: def.metric, kind: def.kind, period_sec: def.period_sec, limit_units: def.limit_units,
+        remaining_units: def.limit_units, remaining_bps: compute_remaining_bps(def.limit_units, def.limit_units),
+        resets_at_ms,
+        observed_at_ms: now_ms,
+    })
+}
+
+priv fn usage_delta(metric: Metric, usage: arahkan.domain.TokenUsage) -> u64 {
+    match metric {
+        .Requests => 1
+        .Tokens => if usage.total_tokens > 0 { usage.total_tokens } else { usage.prompt_tokens.saturating_add(usage.completion_tokens) }
+        .InputTokens => usage.prompt_tokens
+        .OutputTokens => usage.completion_tokens
+        .CostUsd | .Credits => 0
+    }
+}
+
+pub fn EngineState.record_optimistic_usage(
+    mut s: EngineState,
+    account_id: str,
+    target_model: str,
+    usage: arahkan.domain.TokenUsage,
+    now_ms: u64,
+) {
+    let _ = s.tick_staleness_and_resets_changed(now_ms)
+    let .Some(idx) = s.accounts.index_of_opt(account_id) else { return }
+    let accounts: [Vec<Window>] = s.accounts.values_view_mut()
+    for w in mut accounts[idx] {
+        if w.scope is .Model && w.target_model != target_model {
+            continue
+        }
+        let delta = usage_delta(w.metric, usage)
+        if delta == 0 { continue }
+        w.used_units = w.used_units.saturating_add(delta)
+        w.remaining_units = w.remaining_units.saturating_sub(delta)
+        w.remaining_bps = compute_remaining_bps(w.limit_units, w.remaining_units)
+        if now_ms > w.local_mutated_at_ms {
+            w.local_mutated_at_ms = now_ms
+        }
+        if w.confidence is .Unknown {
+            w.observed_at_ms = now_ms
+            w.source = .LocalOptimistic
+        }
+        if w.confidence != .Stale {
+            w.confidence = .Estimated
+        }
+    }
+}
+
+priv fn read_header(headers: [arahkan.domain.HeaderPair], name: str) -> Option<str> {
+    for h in headers {
+        if h.name.eq_ignore_ascii_case(name) { return .Some(h.value.trim()) }
+    }
+    .None
+}
+
+priv fn numeric_header(headers: [arahkan.domain.HeaderPair], name: str) -> Option<u64> {
+    let .Some(v) = read_header(headers, name) else { return .None }
+    parse_u64_digits(v)
+}
+
+priv fn apply_header(
+    mut windows: Vec<Window>,
+    provider_id: str,
+    account_id: str,
+    model: str,
+    metric: Metric,
+    headers: [arahkan.domain.HeaderPair],
+    prefix: str,
+    suffix: str,
+    now_ms: u64,
+) {
+    let limit = numeric_header(headers, "${prefix}limit${suffix}")
+    let remaining = numeric_header(headers, "${prefix}remaining${suffix}")
+    let reset = read_header(headers, "${prefix}reset${suffix}")
+    if limit.is_none() && remaining.is_none() && reset.is_none() { return }
+    let i = window_index(windows, .Model, model, metric, .Fixed, 60)
+    let w = match i {
+        .Some(pos) => windows[pos].clone()
+        .None => Window {
+            provider_id: provider_id.clone(), account_id: account_id.clone(),
+            target_model: model.clone(), metric, kind: .Fixed, period_sec: 60,
+        }
+    }
+    if limit is .Some(n) { w.limit_units = n }
+    if w.limit_units == 0 { return }
+    if remaining is .Some(n) {
+        w.remaining_units = std.num.min(n, w.limit_units)
+        w.used_units = w.limit_units - w.remaining_units
+        w.source = .LiveHeaders
+        w.observed_at_ms = now_ms
+        w.confidence = .Exact
+    } else {
+        w.remaining_units = w.limit_units.saturating_sub(w.used_units)
+    }
+    if reset is .Some(raw) {
+        w.resets_at_ms = parse_reset_ms(raw, now_ms) ?? w.resets_at_ms
+    }
+    w.remaining_bps = compute_remaining_bps(w.limit_units, w.remaining_units)
+    put_window(mut windows, move w)
+}
+
+/// Account for this attempt first. A live remaining count replaces only the matching
+/// estimate, so a model TPM header never suppresses a rolling account decrement.
+pub fn EngineState.reconcile_live_headers(
+    mut s: EngineState,
+    provider_id: str,
+    account_id: str,
+    target_model: str,
+    status: u16,
+    headers: [arahkan.domain.HeaderPair],
+    usage: arahkan.domain.TokenUsage,
+    now_ms: u64,
+) -> Option<u64> {
+    let _ = s.tick_staleness_and_resets_changed(now_ms)
+    s.record_optimistic_usage(account_id, target_model, usage, now_ms)
+    let idx = account_index(mut s, account_id)
+    let accounts: [Vec<Window>] = s.accounts.values_view_mut()
+    apply_header(mut accounts[idx], provider_id, account_id, target_model, .Requests, headers, "x-ratelimit-", "-requests", now_ms)
+    apply_header(mut accounts[idx], provider_id, account_id, target_model, .Tokens, headers, "x-ratelimit-", "-tokens", now_ms)
+    apply_header(mut accounts[idx], provider_id, account_id, target_model, .Requests, headers, "anthropic-ratelimit-requests-", "", now_ms)
+    apply_header(mut accounts[idx], provider_id, account_id, target_model, .Tokens, headers, "anthropic-ratelimit-tokens-", "", now_ms)
+    apply_header(mut accounts[idx], provider_id, account_id, target_model, .InputTokens, headers, "anthropic-ratelimit-input-tokens-", "", now_ms)
+    apply_header(mut accounts[idx], provider_id, account_id, target_model, .OutputTokens, headers, "anthropic-ratelimit-output-tokens-", "", now_ms)
+    let _ = status
+    numeric_header(headers, "retry-after").map { move secs => secs.saturating_mul(1000) }
+}
+
+priv fn bottleneck_idx(windows: Vec<Window>, model: Option<str>) -> Option<u64> {
+    let winner: Option<u64> = .None
+    for i in 0..windows.len() {
+        if model is .Some(id) {
+            if windows[i].scope is .Model && windows[i].target_model != id { continue }
+        }
+        if winner is .Some(best) {
+            if !is_tighter(windows[i], windows[best]) { continue }
+        }
+        winner = .Some(i)
+    }
+    winner
+}
+
+pub fn EngineState.select_bottleneck(
+    s: EngineState,
+    account_id: str,
+) -> Option<view Window> from { s } {
+    let .Some(windows) = s.accounts.get_view(account_id) else { return .None }
+    let .Some(i) = bottleneck_idx(windows, .None) else { return .None }
+    windows.get_view(i)
+}
+
+pub fn EngineState.remaining_quota_bps(s: EngineState, account_id: str) -> u32 {
+    let .Some(w) = s.select_bottleneck(account_id) else { return BPS_SCALE }
+    w.remaining_bps
+}
+
+pub fn EngineState.target_remaining_quota_bps(s: EngineState, account_id: str, target_model: str) -> u32 {
+    let .Some(windows) = s.accounts.get_view(account_id) else { return BPS_SCALE }
+    let .Some(i) = bottleneck_idx(windows, .Some(target_model.clone())) else { return BPS_SCALE }
+    windows[i].remaining_bps
+}
+
+pub fn EngineState.reconcile_usage_api(
+    mut s: EngineState,
+    window: Window,
+    now_ms: u64,
+) {
+    let next = window.clone()
+    if next.scope is .Account { next.target_model = "" }
+    if next.observed_at_ms == 0 || next.observed_at_ms > now_ms { next.observed_at_ms = now_ms }
+    if s.get_window(next.scope, next.account_id, next.target_model, next.metric, next.kind, next.period_sec) is .Some(old) {
+        if old.source != .LimitFeedDefault && (old.observed_at_ms > next.observed_at_ms || old.local_mutated_at_ms > next.observed_at_ms) {
+            return
+        }
+    }
+    next.source = .UsageApi
+    next.confidence = .Exact
+    next.local_mutated_at_ms = 0
+    next.remaining_units = std.num.min(next.remaining_units, next.limit_units)
+    next.used_units = next.limit_units - next.remaining_units
+    next.remaining_bps = compute_remaining_bps(next.limit_units, next.remaining_units)
+    next.is_bottleneck = false
+    let idx = account_index(mut s, next.account_id)
+    let accounts: [Vec<Window>] = s.accounts.values_view_mut()
+    put_window(mut accounts[idx], move next)
+}
+
+pub fn EngineState.tick_staleness_and_resets_changed(mut s: EngineState, now_ms: u64) -> Vec<str> {
+    let changed: Vec<str> = []
+    s.accounts.for_each_mut { acct_id, mut windows =>
+        let acct_changed = false
+        for w in mut windows {
+            if w.resets_at_ms > 0 && now_ms >= w.resets_at_ms {
+                w.used_units = 0
+                w.remaining_units = w.limit_units
+                w.remaining_bps = compute_remaining_bps(w.limit_units, w.limit_units)
+                w.resets_at_ms = if (w.kind is .Fixed || w.kind is .Rolling) && w.period_sec > 0 {
+                    now_ms.saturating_add(w.period_sec.saturating_mul(1000))
+                } else {
+                    0
+                }
+                w.observed_at_ms = now_ms
+                w.local_mutated_at_ms = 0
+                w.confidence = .Unknown
+                acct_changed = true
+            } else if w.confidence != .Unknown && w.confidence != .Stale {
+                let age = now_ms.saturating_sub(w.observed_at_ms)
+                if (w.source is .LiveHeaders && age >= LIVE_HEADER_STALE_MS)
+                    || (w.source is .UsageApi && age >= USAGE_API_STALE_MS) {
+                    w.confidence = .Stale
+                    acct_changed = true
+                }
+            }
+        }
+        if acct_changed {
+            changed.push(acct_id.clone())
+        }
+    }
+    changed
+}
+
+pub fn EngineState.tick_staleness_and_resets(mut s: EngineState, now_ms: u64) {
+    let _ = s.tick_staleness_and_resets_changed(now_ms)
+}
+
+pub fn EngineState.window_count(s: EngineState) -> u64 {
+    let count: u64 = 0
+    for windows in s.accounts.values_view() {
+        count += windows.len()
+    }
+    count
+}
+
+pub fn EngineState.build_snapshot(
+    mut s: EngineState,
+    seq: u64,
+    now_ms: u64,
+    active_profile: str,
+    budget_warnings: [BudgetWarning],
+) -> SnapshotV1 {
+    s.tick_staleness_and_resets(now_ms)
+    let snapshot = SnapshotV1 { seq, generated_at_ms: now_ms, active_profile: active_profile.clone() }
+    for windows in s.accounts.values_view() {
+        let .Some(best) = bottleneck_idx(windows, .None) else { continue }
+        let w = windows[best]
+        snapshot.accounts.push(AccountQuotaSummary {
+            account_id: w.account_id.clone(),
+            provider_id: w.provider_id.clone(),
+            remaining_bps: w.remaining_bps,
+            confidence: w.confidence,
+            bottleneck_metric: .Some(w.metric),
+            bottleneck_kind: .Some(w.kind),
+            bottleneck_resets_at_ms: w.resets_at_ms,
+            window_count: windows.len().to_u32(),
+        })
+        for i in 0..windows.len() {
+            let entry = windows[i].clone()
+            entry.is_bottleneck = i == best
+            snapshot.windows.push(move entry)
+        }
+    }
+    for warning in budget_warnings {
+        snapshot.budget_warnings.push(warning.clone())
+    }
+    snapshot
+}

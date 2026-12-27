@@ -1,0 +1,194 @@
+namespace arahkan.gateway
+
+test "EventRing replays after cursor and falls back to snapshot on wrap-around" {
+    let ring = EventRing.new(EVENT_RING_CAPACITY)
+    assert ring.latest_seq() == 0
+    assert ring.replay_or_snapshot_check()
+
+    for i in 1..=EVENT_RING_CAPACITY {
+        let seq = ring.push(EventKind.wire_name(.QuotaDelta), "{\"n\":$i}")
+        assert seq == i
+    }
+    assert ring.len() == EVENT_RING_CAPACITY
+    assert ring.latest_seq() == EVENT_RING_CAPACITY
+
+    // Cursor 0 is exactly oldest - 1 (oldest == 1), so all 512 events replay.
+    match ring.replay_since(.Some(0)) {
+        .Events(ev) => {
+            assert ev.len() == EVENT_RING_CAPACITY
+            assert ev[0].id == 1
+            assert ev[EVENT_RING_CAPACITY - 1].id == EVENT_RING_CAPACITY
+        }
+        .NeedSnapshot => assert false
+    }
+
+    // Cursor equal to latest returns empty replay list.
+    match ring.replay_since(.Some(EVENT_RING_CAPACITY)) {
+        .Events(ev) => assert ev.is_empty()
+        .NeedSnapshot => assert false
+    }
+
+    // Push 10 more events to evict ids 1..=10.
+    for i in 1..=10 {
+        let seq = ring.push(EventKind.wire_name(.QuotaDelta), "{\"extra\":$i}")
+        assert seq == EVENT_RING_CAPACITY + i
+    }
+    assert ring.len() == EVENT_RING_CAPACITY
+
+    // Missing cursor -> NeedSnapshot.
+    assert ring.replay_since(.None) == .NeedSnapshot
+    // Future cursor -> NeedSnapshot.
+    assert ring.replay_since(.Some(999)) == .NeedSnapshot
+    // Evicted cursor 9 (oldest is 11, 9 + 1 = 10 < 11) -> NeedSnapshot.
+    assert ring.replay_since(.Some(9)) == .NeedSnapshot
+    // Boundary cursor 10 (oldest is 11, 10 + 1 == 11) -> replays 11..=522.
+    match ring.replay_since(.Some(10)) {
+        .Events(ev) => {
+            assert ev.len() == EVENT_RING_CAPACITY
+            assert ev[0].id == 11
+            assert ev[EVENT_RING_CAPACITY - 1].id == 522
+        }
+        .NeedSnapshot => assert false
+    }
+}
+
+priv fn EventRing.replay_or_snapshot_check(ring: EventRing) -> bool {
+    ring.replay_since(.None) == .NeedSnapshot
+}
+
+test "EventCoalescer coalesces bursts to 4 Hz and checks 15 s heartbeat" {
+    let c = EventCoalescer.new()
+
+    // First delta flushes immediately.
+    c.queue_delta("{\"p\":1}", 1000)
+    assert c.flush_due(1000) == .Some("{\"p\":1}")
+    assert c.flush_due(1000) == .None
+
+    // Updates inside 250 ms coalesce to the latest payload.
+    c.queue_delta("{\"p\":2}", 1050)
+    assert c.flush_due(1050) == .None
+    c.queue_delta("{\"p\":3}", 1200)
+    assert c.flush_due(1249) == .None
+
+    // At exactly 250 ms since last flush (1250), latest payload flushes.
+    assert c.flush_due(1250) == .Some("{\"p\":3}")
+    assert c.flush_due(1300) == .None
+
+    // Heartbeat cadence is 15_000 ms.
+    assert !c.is_heartbeat_due(1000, 15_999)
+    assert c.is_heartbeat_due(1000, 16_000)
+    assert c.is_heartbeat_due(1000, 20_000)
+
+    // clear_pending drops stale queued routine snapshots after a newer critical snapshot.
+    c.queue_delta("{\"stale\":true}", 20_100)
+    c.clear_pending(20_100)
+    assert c.flush_due(25_000) == .None
+}
+
+test "EventRing generation IDs force snapshot recovery across daemon restarts" {
+    let ring = EventRing.new(4, 777)
+    let seq = ring.push(EventKind.wire_name(.ProfileChanged), "{}")
+    assert seq == 1
+    assert ring.format_wire_id(seq) == "777-1"
+    // Matching generation parses to exact sequence number.
+    assert ring.parse_cursor("777-1") == .Some(1)
+    // Mismatched generation or legacy un-prefixed cursor forces snapshot recovery.
+    assert ring.parse_cursor("555-1") == .None
+    assert ring.parse_cursor("1") == .None
+    assert ring.replay_since(ring.parse_cursor("555-1")) == .NeedSnapshot
+}
+
+test "format_sse_record and format_heartbeat follow SSE framing" {
+    let rec = SseEventRecord {
+        id: 42,
+        event: EventKind.wire_name(.ProfileChanged),
+        data: "line1\nline2",
+    }
+    assert format_sse_record(rec) == "id: 42\nevent: profile.changed\ndata: line1\ndata: line2\n\n"
+    assert format_heartbeat() == ": heartbeat\n\n"
+}
+
+test "WidgetSnapshotDebouncer enforces 5 s debounce and immediate triggers" {
+    let d = WidgetSnapshotDebouncer.new()
+    assert d.should_flush(1000, 0, .Routine)
+    d.mark_flushed(1000)
+
+    // Routine small change inside 5 s is debounced.
+    assert !d.should_flush(3000, 499, .Routine)
+    assert !d.should_flush(5999, 100, .Routine)
+
+    // Routine change at >= 5 s flushes.
+    assert d.should_flush(6000, 0, .Routine)
+
+    // Immediate triggers inside 5 s: >= 5% (500 bps), HTTP 429, profile switch.
+    assert d.should_flush(2000, WIDGET_IMMEDIATE_DELTA_BPS, .Routine)
+    assert d.should_flush(2000, 0, .RateLimited429)
+    assert d.should_flush(2000, 0, .ProfileSwitch)
+}
+
+@tag("native")
+test "WidgetSnapshotSink.Noop and Memory record snapshots cleanly" {
+    provide { WidgetSnapshotSink.Noop } {
+        WidgetSnapshotSink.write_snapshot(std.bytes.of_str("{}"))?
+    }
+
+    provide { WidgetSnapshotSink.Memory() } {
+        assert WidgetSnapshotSinkCtrl.written_count() == 0
+        assert WidgetSnapshotSinkCtrl.last_snapshot() == .None
+
+        let first = std.bytes.of_str("{\"v\":1}")
+        let second = std.bytes.of_str("{\"v\":2}")
+        WidgetSnapshotSink.write_snapshot(first.view_of())?
+        WidgetSnapshotSink.write_snapshot(second.view_of())?
+
+        assert WidgetSnapshotSinkCtrl.written_count() == 2
+        assert WidgetSnapshotSinkCtrl.last_snapshot() == .Some(second)
+    }
+}
+
+@tag("native")
+test "WidgetSnapshotSink.File writes atomically and creates missing parent directory" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("arahkan-widget-sink")?
+        defer { tmp.close() ?? () }
+
+        let target = std.path.join(tmp.path(), "nested/quota-snapshot.json")
+        provide { WidgetSnapshotSink.File(target) } {
+            WidgetSnapshotSink.write_snapshot(std.bytes.of_str("{\"ok\":1}"))?
+            WidgetSnapshotSink.write_snapshot(std.bytes.of_str("{\"ok\":2}"))?
+        }
+        let content = std.sys.Fs.read_text(target)?
+        assert content == "{\"ok\":2}"
+    }
+}
+
+@tag("native")
+test "EventHub coalesces deltas, emits critical events immediately, and replays ring" {
+    let hub = EventHub.new(4)
+    defer EventHub.release(move hub)
+
+    let first = hub.publish_delta("{\"d\":1}", 100)
+    assert first == .Some(SseEventRecord { id: 1, event: "quota.delta", data: "{\"d\":1}" })
+
+    // Coalesced inside 250 ms.
+    assert hub.publish_delta("{\"d\":2}", 200) == .None
+    assert hub.publish_delta("{\"d\":3}", 300) == .None
+
+    // Critical transition bypasses coalescing immediately.
+    let crit = hub.publish_critical(.QuotaExhausted, "{\"acct\":\"a1\"}")
+    assert crit == SseEventRecord { id: 2, event: "quota.exhausted", data: "{\"acct\":\"a1\"}" }
+
+    // Coalesced delta flushes once 250 ms elapses from id 1.
+    let flushed = hub.flush_coalesced(350)
+    assert flushed == .Some(SseEventRecord { id: 3, event: "quota.delta", data: "{\"d\":3}" })
+    assert hub.latest_seq() == 3
+
+    match hub.replay_or_snapshot(.Some(1)) {
+        .Events(ev) => {
+            assert ev.len() == 2
+            assert ev[0].id == 2
+            assert ev[1].id == 3
+        }
+        .NeedSnapshot => assert false
+    }
+}

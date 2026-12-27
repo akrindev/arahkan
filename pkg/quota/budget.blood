@@ -1,0 +1,142 @@
+namespace arahkan.quota
+
+pub const LIMIT_REASON_HEADER: str = "x-arahkan-limit-reason"
+pub const LIMIT_REASON_LOCAL_BUDGET: str = "local_budget_cap"
+
+@derive(Eq, Show)
+pub enum Error {
+    InvalidDecimal { value: str }
+    NegativeValue { field: str, value: str }
+    Overflow { context: str }
+    FeedTooLarge { len: u64, max: u64 }
+    InvalidSchema { message: str }
+    ForbiddenField { field: str }
+    LimiterConfig { message: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ModelPricing {
+    pub input_usd_per_million: str = "0"
+    pub output_usd_per_million: str = "0"
+    pub cached_input_usd_per_million: str = "0"
+}
+
+@derive(Copy, Eq, Show)
+pub enum BudgetDecision {
+    Ok
+    SoftWarning { used_pct: u32 }
+    HardCapExceeded { used_pct: u32 }
+}
+
+pub fn parse_usd_decimal(raw: str) -> decimal.Decimal fails { Error } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail .InvalidDecimal { value: raw.clone() }
+    }
+    if trimmed.byte(0) == '-' {
+        fail .NegativeValue { field: "usd", value: trimmed.clone() }
+    }
+    if !arahkan.domain.is_usd_amount(trimmed, 28) {
+        fail .InvalidDecimal { value: trimmed.clone() }
+    }
+    let parsed = try {
+        decimal.Decimal.parse_exact(trimmed)?
+    } catch {
+        std.Malformed { .. } | decimal.Inexact => {
+            fail .InvalidDecimal { value: trimmed.clone() }
+        }
+        std.Overflow => {
+            fail .Overflow { context: "parse_usd_decimal" }
+        }
+    }
+    if parsed.is_negative() {
+        fail .NegativeValue { field: "usd", value: trimmed.clone() }
+    }
+    parsed
+}
+
+pub fn compute_request_cost_usd(
+    usage: arahkan.domain.TokenUsage,
+    pricing: ModelPricing,
+) -> decimal.Decimal fails { Error } {
+    let in_rate = parse_usd_decimal(pricing.input_usd_per_million)?
+    let out_rate = parse_usd_decimal(pricing.output_usd_per_million)?
+    let cached_rate = parse_usd_decimal(pricing.cached_input_usd_per_million)?
+
+    let cached = if usage.cached_tokens > usage.prompt_tokens {
+        usage.prompt_tokens
+    } else {
+        usage.cached_tokens
+    }
+    let uncached_input = usage.prompt_tokens - cached
+    let output = usage.completion_tokens
+
+    try {
+        let in_part = decimal.Decimal.checked_mul(decimal.Decimal.from_u64(uncached_input), in_rate)?
+        let cached_part = decimal.Decimal.checked_mul(decimal.Decimal.from_u64(cached), cached_rate)?
+        let out_part = decimal.Decimal.checked_mul(decimal.Decimal.from_u64(output), out_rate)?
+        let sum_a = decimal.Decimal.checked_add(in_part, cached_part)?
+        let total_scaled = decimal.Decimal.checked_add(sum_a, out_part)?
+        let one_million = decimal.Decimal.from_u64(1_000_000)
+        decimal.Decimal.div_exact(total_scaled, one_million)?
+    } catch {
+        std.Overflow | std.DivByZero | decimal.Inexact => {
+            fail .Overflow { context: "compute_request_cost_usd" }
+        }
+    }
+}
+
+pub fn cost_to_micro_usd(d: decimal.Decimal) -> i64 fails { Error } {
+    try {
+        let one_million = decimal.Decimal.from_u64(1_000_000)
+        let micros = decimal.Decimal.checked_mul(d, one_million)?
+        let rounded = decimal.Decimal.round_dp_with(micros, 0u8, .HalfEven)?
+        rounded.to_i64_trunc()?
+    } catch {
+        std.Overflow => fail .Overflow { context: "cost_to_micro_usd" }
+    }
+}
+
+pub fn evaluate_budget(
+    spent: decimal.Decimal,
+    limit: decimal.Decimal,
+    soft_warning_pct: u8,
+    hard_cap_enabled: bool,
+) -> BudgetDecision {
+    if limit.is_zero() || limit.is_negative() {
+        return if hard_cap_enabled {
+            .HardCapExceeded { used_pct: 100 }
+        } else {
+            .SoftWarning { used_pct: 100 }
+        }
+    }
+
+    let used_pct: u32 = try {
+        let hundred = decimal.Decimal.from_u64(100)
+        let scaled = decimal.Decimal.checked_mul(spent, hundred)?
+        let pct_dec = decimal.Decimal.div_rounded(scaled, limit, 0u8, .Floor)?
+        if pct_dec.is_negative() {
+            0u32
+        } else {
+            let pct_u64 = pct_dec.to_u64_trunc()?
+            if pct_u64 > std.u32.MAX.to_u64() { std.u32.MAX } else { pct_u64.to_u32() }
+        }
+    } catch {
+        std.Overflow | std.DivByZero | decimal.InvalidScale => {
+            if spent.ge(limit) { 100u32 } else { 0u32 }
+        }
+    }
+
+    if spent.ge(limit) {
+        return if hard_cap_enabled {
+            .HardCapExceeded { used_pct }
+        } else {
+            .SoftWarning { used_pct }
+        }
+    }
+
+    if used_pct >= soft_warning_pct.to_u32() {
+        return .SoftWarning { used_pct }
+    }
+    .Ok
+}

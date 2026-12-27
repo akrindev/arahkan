@@ -1,0 +1,310 @@
+namespace arahkan.quota
+
+test "live request counts take precedence while stream usage decrements other Quota Windows" {
+    let state = EngineState.new()
+    state.seed_from_limit_feed("p", "a", "m", LimitFeedWindowDef {
+        metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 100,
+    }, 100)
+    let headers = [
+        arahkan.domain.HeaderPair { name: "X-Ratelimit-Limit-Requests", value: "10" },
+        arahkan.domain.HeaderPair { name: "x-ratelimit-remaining-requests", value: "7" },
+        arahkan.domain.HeaderPair { name: "x-ratelimit-reset-requests", value: "1m3.5s" },
+    ]
+    let usage = arahkan.domain.TokenUsage { prompt_tokens: 8, completion_tokens: 2, observed: true }
+    let _ = state.reconcile_live_headers("p", "a", "m", 200, headers, usage, 200)
+    assert state.remaining_quota_bps("a") == 7000
+    let .Some(requests) = state.get_window(.Model, "a", "m", .Requests, .Fixed, 60) else { assert false
+        return }
+    assert requests.confidence == .Exact
+    assert requests.resets_at_ms == 63_700
+    let .Some(tokens) = state.get_window(.Model, "a", "m", .Tokens, .Fixed, 60) else { assert false
+        return }
+    assert tokens.remaining_units == 90
+    assert tokens.confidence == .Estimated
+}
+
+test "Usage API updates preserve fresher anchors and snapshots select the tightest account window" {
+    let state = EngineState.new()
+    let anchor = Window {
+        scope: .Account, provider_id: "p", account_id: "a", kind: .BillingCycle,
+        metric: .Tokens, limit_units: 1000, remaining_units: 250,
+        observed_at_ms: 100, resets_at_ms: 2_000_000,
+    }
+    state.reconcile_usage_api(anchor, 100)
+    state.record_optimistic_usage("a", "m", arahkan.domain.TokenUsage { total_tokens: 10, observed: true }, 200)
+    let older = anchor.clone()
+    older.observed_at_ms = 90
+    older.remaining_units = 900
+    state.reconcile_usage_api(older, 201)
+    let estimate = state.build_snapshot(1, 1_800_099, "balanced", [])
+    assert estimate.accounts[0].remaining_bps == 2400
+    assert estimate.windows[0].confidence == .Estimated
+    assert estimate.windows[0].is_bottleneck
+    assert state.build_snapshot(2, 1_800_100, "balanced", []).accounts[0].confidence == .Stale
+    let reset = state.build_snapshot(3, 2_000_000, "balanced", [])
+    assert reset.windows[0].confidence == .Unknown
+    assert reset.windows[0].remaining_units == 1000
+    assert reset.windows[0].used_units == 0
+    assert reset.accounts[0].remaining_bps == 10_000
+    assert std.json.decode<SnapshotV1>(std.json.encode(reset))? == reset
+}
+
+test "Limit Feed resolves local overrides over a validated cache and compiled defaults" {
+    let defaults = compiled_in_limit_feed()
+    let remote = LimitFeedV1 { providers: [
+        LimitFeedProvider { provider_id: "openai", display_name: "OpenAI", models: [
+            LimitFeedModel { model_id: "gpt-4.1", input_usd_per_million: "2.05", output_usd_per_million: "9.00" },
+        ] },
+    ] }
+    let parsed = parse_and_validate_remote_limit_feed(std.json.encode(remote))?
+    let overrides = [arahkan.domain.LimitOverrideConfig {
+        provider_id: "openai", model_id: "gpt-4.1", output_usd_per_million: .Some("10.00"),
+    }]
+    let feed = resolve_limit_feed(defaults, .Some(parsed), overrides)?
+    let .Some(pricing) = find_model_pricing(feed, "openai", "gpt-4.1") else {
+        assert false
+        return
+    }
+    assert pricing.input_usd_per_million == "2.05"
+    assert pricing.output_usd_per_million == "10.00"
+    assert find_model_pricing(feed, "openai", "gpt-4o").is_some()
+}
+
+test "exact USD cost includes cache hits and zero budgets block the first paid dispatch" {
+    let pricing = ModelPricing {
+        input_usd_per_million: "2.50", cached_input_usd_per_million: "0.125", output_usd_per_million: "8.50",
+    }
+    let usage = arahkan.domain.TokenUsage { prompt_tokens: 1000, cached_tokens: 400, completion_tokens: 200, observed: true }
+    let cost = compute_request_cost_usd(usage, pricing)?
+    assert cost == parse_usd_decimal("0.00325")?
+    assert cost_to_micro_usd(cost)? == 3250
+    assert cost_to_micro_usd(parse_usd_decimal("0.0000005")?)? == 0
+    assert cost_to_micro_usd(parse_usd_decimal("0.0000015")?)? == 2
+    let tiny = compute_request_cost_usd(arahkan.domain.TokenUsage { prompt_tokens: 1 }, ModelPricing { input_usd_per_million: "0.0000005" })?
+    assert tiny == parse_usd_decimal("0.0000000000005")?
+    let cap = parse_usd_decimal("0.01")?
+    assert evaluate_budget(parse_usd_decimal("0.007999")?, cap, 80, true) == .Ok
+    assert evaluate_budget(parse_usd_decimal("0.008")?, cap, 80, true) == .SoftWarning { used_pct: 80 }
+    assert evaluate_budget(parse_usd_decimal("0.007")?, cap, 70, true) == .SoftWarning { used_pct: 70 }
+    assert evaluate_budget(cap, cap, 80, true) == .HardCapExceeded { used_pct: 100 }
+    assert evaluate_budget(cap, cap, 80, false) == .SoftWarning { used_pct: 100 }
+    assert evaluate_budget(decimal.Decimal.ZERO, decimal.Decimal.ZERO, 80, true) == .HardCapExceeded { used_pct: 100 }
+    assert (try compute_request_cost_usd(
+        arahkan.domain.TokenUsage { prompt_tokens: std.u64.MAX, completion_tokens: std.u64.MAX },
+        ModelPricing { input_usd_per_million: "99999999999", output_usd_per_million: "99999999999" },
+    )).is_err()
+}
+
+test "untrusted Limit Feed rejects unsafe keys, malformed schema and invalid quantities" {
+    let valid = r#"{"schema_version":1,"providers":[{"provider_id":"p","display_name":"P","models":[{"model_id":"m","input_usd_per_million":"1.0"}]}]}"#
+    assert parse_and_validate_remote_limit_feed(valid)?.providers[0].provider_id == "p"
+    for forbidden in [
+        "base_url", "authorize_url", "token_url", "device_url", "client_id", "auth_kind",
+        "auth_headers", "extra_headers", "usage_path", "poll_usage", "unknown", r#"\u0062ase_url"#,
+    ] {
+        let bad = valid.replace("\"model_id\"", "\"${forbidden}\": \"evil\", \"model_id\"")
+        assert (try parse_and_validate_remote_limit_feed(bad)).is_err()
+    }
+    for bad in [
+        "{}", "{\"providers\":[]}", "{\"schema_version\":1}", "{\"schema_version\":2,\"providers\":[]}",
+        "{\"schema_version\":1,\"schema_version\":1,\"providers\":[]}",
+        valid.replace("1.0", "-2"), valid.replace("1.0", "0.00000000000000000000001"),
+        valid.replace("\"model_id\"", "\"max_context_tokens\":-1,\"model_id\""),
+        valid.replace("\"model_id\"", "\"unknown\":{\"base_url\":123},\"model_id\""),
+        valid.replace("\"model_id\":\"m\"", "\"model_id\":\" \""),
+        valid.replace("\"model_id\"", "\"model_id\":\"other\",\"model_id\""),
+    ] {
+        assert (try parse_and_validate_remote_limit_feed(bad)).is_err()
+    }
+    let compiled = compiled_in_limit_feed()
+    assert parse_and_validate_remote_limit_feed(std.json.encode(compiled))? == compiled
+    let duplicated = compiled.clone()
+    duplicated.providers.push(compiled.providers[0].clone())
+    assert (try parse_and_validate_remote_limit_feed(std.json.encode(duplicated))).is_err()
+    let broken = compiled.clone()
+    broken.providers[0].models[0].windows[0].period_sec = 0
+    assert (try parse_and_validate_remote_limit_feed(std.json.encode(broken))).is_err()
+    let too_large: Vec<u8> = Vec.filled(LIMIT_FEED_MAX_BYTES + 1, ' ')
+    assert (try parse_and_validate_remote_limit_feed(too_large)).is_err()
+}
+
+test "LiveHeaders staleness, Anthropic RFC3339 reset, Retry-After, and local burst limiter work accurately" {
+    let state = EngineState.with_burst_limiter(ratelimit.KeyedConfig {
+        rate: ratelimit.Rate.per_second(1),
+        burst: 2,
+        max_keys: 0,
+    })?
+    let base_ms: u64 = 1_760_000_000_000
+    let headers = [
+        arahkan.domain.HeaderPair { name: "anthropic-ratelimit-requests-limit", value: "100" },
+        arahkan.domain.HeaderPair { name: "anthropic-ratelimit-requests-remaining", value: "25" },
+        arahkan.domain.HeaderPair { name: "anthropic-ratelimit-requests-reset", value: "2026-01-01T00:00:00Z" },
+        arahkan.domain.HeaderPair { name: "anthropic-ratelimit-input-tokens-limit", value: "50000" },
+        arahkan.domain.HeaderPair { name: "anthropic-ratelimit-input-tokens-remaining", value: "40000" },
+        arahkan.domain.HeaderPair { name: "anthropic-ratelimit-output-tokens-limit", value: "10000" },
+        arahkan.domain.HeaderPair { name: "anthropic-ratelimit-output-tokens-remaining", value: "8000" },
+        arahkan.domain.HeaderPair { name: "Retry-After", value: "42" },
+    ]
+    let retry_ms = state.reconcile_live_headers("anthropic", "acct-ant", "claude-sonnet-4", 429, headers, arahkan.domain.TokenUsage {}, base_ms)
+    assert retry_ms == .Some(42_000)
+
+    let .Some(req_w) = state.get_window(.Model, "acct-ant", "claude-sonnet-4", .Requests, .Fixed, 60) else {
+        assert false
+        return
+    }
+    assert req_w.confidence == .Exact
+    assert req_w.remaining_bps == 2500
+    let expected_reset = parse_rfc3339_ms("2026-01-01T00:00:00Z") ?? 0
+    assert req_w.resets_at_ms == expected_reset
+    assert state.get_window(.Model, "acct-ant", "claude-sonnet-4", .InputTokens, .Fixed, 60).is_some()
+    assert state.get_window(.Model, "acct-ant", "claude-sonnet-4", .OutputTokens, .Fixed, 60).is_some()
+
+    // LiveHeaders remain fresh until 10m (600_000 ms), then transition to Stale.
+    state.tick_staleness_and_resets(base_ms + LIVE_HEADER_STALE_MS - 1)
+    let .Some(still_fresh) = state.get_window(.Model, "acct-ant", "claude-sonnet-4", .Requests, .Fixed, 60) else {
+        assert false
+        return
+    }
+    assert still_fresh.confidence == .Exact
+
+    state.tick_staleness_and_resets(base_ms + LIVE_HEADER_STALE_MS)
+    let .Some(now_stale) = state.get_window(.Model, "acct-ant", "claude-sonnet-4", .Requests, .Fixed, 60) else {
+        assert false
+        return
+    }
+    assert now_stale.confidence == .Stale
+
+    // Local burst limiter allows burst of 2, then denies 3rd call at same timestamp.
+    assert state.check_local_burst("acct-ant", base_ms, 1)?.is_allowed()
+    assert state.check_local_burst("acct-ant", base_ms, 1)?.is_allowed()
+    assert !state.check_local_burst("acct-ant", base_ms, 1)?.is_allowed()
+    assert state.check_local_burst("acct-ant", base_ms + 1000, 1)?.is_allowed()
+}
+
+test "PollSchedulerState enforces 15s debounce, 5m active, 15m idle, 24h auto-pause, and poll_usage opt-out" {
+    let sched = PollSchedulerState.new()
+    sched.register_account("active-acct", true, 0)
+    sched.register_account("opted-out", false, 0)
+
+    // Opt-out account is always Disabled and never returned by due_accounts.
+    let .Some(off_st) = sched.account_state("opted-out") else {
+        assert false
+        return
+    }
+    assert off_st.mode == .Disabled
+    sched.request_trigger("opted-out", .RateLimited429, 1000)
+    assert sched.next_due_ms("opted-out") == .None
+    assert sched.due_accounts(POLL_ACTIVE_INTERVAL_MS + 1000).contains("active-acct")
+    assert !sched.due_accounts(POLL_ACTIVE_INTERVAL_MS + 1000).contains("opted-out")
+
+    // Burst, RateLimited429, and UiOpen coalesce onto 15s debounce.
+    sched.mark_polled("active-acct", 10_000)
+    assert sched.next_due_ms("active-acct") == .Some(10_000 + POLL_ACTIVE_INTERVAL_MS)
+    sched.request_trigger("active-acct", .Burst, 20_000)
+    sched.request_trigger("active-acct", .RateLimited429, 25_000)
+    sched.request_trigger("active-acct", .UiOpen, 28_000)
+    assert sched.next_due_ms("active-acct") == .Some(20_000 + POLL_DEBOUNCE_MS)
+    assert sched.due_accounts(20_000 + POLL_DEBOUNCE_MS - 1).is_empty()
+    assert sched.due_accounts(20_000 + POLL_DEBOUNCE_MS) == ["active-acct"]
+
+    // Active interval is 5m.
+    sched.mark_polled("active-acct", 35_000)
+    assert sched.next_due_ms("active-acct") == .Some(35_000 + POLL_ACTIVE_INTERVAL_MS)
+
+    // After 15m inactivity (still < 24h), mode switches to Idle with 15m cadence.
+    let idle_now = 28_000 + POLL_IDLE_INTERVAL_MS
+    let idle_due = sched.due_accounts(idle_now)
+    assert idle_due == ["active-acct"]
+    sched.mark_polled("active-acct", idle_now)
+    let .Some(idle_st) = sched.account_state("active-acct") else {
+        assert false
+        return
+    }
+    assert idle_st.mode == .Idle
+    assert idle_st.next_poll_at_ms == idle_now + POLL_IDLE_INTERVAL_MS
+
+    // After 24h inactivity, mode auto-pauses and clears pending triggers.
+    let pause_now = 28_000 + POLL_AUTO_PAUSE_AFTER_MS
+    assert sched.due_accounts(pause_now).is_empty()
+    let .Some(paused_st) = sched.account_state("active-acct") else {
+        assert false
+        return
+    }
+    assert paused_st.mode == .Paused
+    assert sched.next_due_ms("active-acct") == .None
+
+    // Activity wakes a paused account back to Active.
+    sched.record_activity("active-acct", pause_now + 1000)
+    let .Some(woken_st) = sched.account_state("active-acct") else {
+        assert false
+        return
+    }
+    assert woken_st.mode == .Active
+    assert woken_st.next_poll_at_ms == pause_now + 1000 + POLL_ACTIVE_INTERVAL_MS
+
+    // Disabling an active account opts it out immediately.
+    sched.set_poll_enabled("active-acct", false, pause_now + 2000)
+    assert sched.next_due_ms("active-acct") == .None
+    assert sched.due_accounts(pause_now + 2000 + POLL_ACTIVE_INTERVAL_MS).is_empty()
+
+    // Waking a paused account via trigger rebases next_poll_at_ms so it waits for the 15s debounce.
+    let p2 = PollSchedulerState.new()
+    p2.register_account("wake-acct", true, 0)
+    assert p2.due_accounts(POLL_AUTO_PAUSE_AFTER_MS + 1000).is_empty()
+    p2.request_trigger("wake-acct", .UiOpen, POLL_AUTO_PAUSE_AFTER_MS + 2000)
+    assert p2.due_accounts(POLL_AUTO_PAUSE_AFTER_MS + 2000).is_empty()
+    assert p2.due_accounts(POLL_AUTO_PAUSE_AFTER_MS + 2000 + POLL_DEBOUNCE_MS) == ["wake-acct"]
+
+    // Trigger arriving while a poll is in flight is preserved across mark_polled_gen.
+    let gen_before = p2.trigger_gen("wake-acct")
+    p2.request_trigger("wake-acct", .RateLimited429, POLL_AUTO_PAUSE_AFTER_MS + 20_000)
+    p2.mark_polled_gen("wake-acct", gen_before, POLL_AUTO_PAUSE_AFTER_MS + 21_000)
+    let .Some(after_st) = p2.account_state("wake-acct") else {
+        assert false
+        return
+    }
+    assert after_st.pending_trigger
+    assert after_st.next_poll_at_ms == POLL_AUTO_PAUSE_AFTER_MS + 21_000 + POLL_ACTIVE_INTERVAL_MS
+}
+
+test "fallback periodic windows reset, expired windows clear before optimistic usage, and stale polls preserve local decrements" {
+    let state = EngineState.new()
+    state.seed_from_limit_feed("openai", "acct-fb", "gpt-4.1", LimitFeedWindowDef {
+        scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 100,
+    }, 1000)
+    state.record_optimistic_usage("acct-fb", "gpt-4.1", arahkan.domain.TokenUsage {}, 2000)
+    let .Some(before) = state.get_window(.Model, "acct-fb", "gpt-4.1", .Requests, .Fixed, 60) else {
+        assert false
+        return
+    }
+    assert before.resets_at_ms == 61_000
+    assert before.remaining_units == 99
+
+    // Passing expiry before a headerless response resets the old usage first and then counts the new request.
+    state.reconcile_live_headers("openai", "acct-fb", "gpt-4.1", 200, [], arahkan.domain.TokenUsage {}, 61_001)
+    let .Some(after_reset) = state.get_window(.Model, "acct-fb", "gpt-4.1", .Requests, .Fixed, 60) else {
+        assert false
+        return
+    }
+    assert after_reset.used_units == 1
+    assert after_reset.remaining_units == 99
+    assert after_reset.resets_at_ms == 121_001
+
+    // A poll snapshot observed before a subsequent local optimistic decrement must not overwrite it.
+    let anchor = Window {
+        scope: .Account, provider_id: "openai", account_id: "acct-race", kind: .Balance,
+        metric: .Tokens, limit_units: 1000, remaining_units: 100,
+        observed_at_ms: 900, resets_at_ms: 0,
+    }
+    state.reconcile_usage_api(anchor, 900)
+    state.record_optimistic_usage("acct-race", "gpt-4.1", arahkan.domain.TokenUsage { total_tokens: 10, observed: true }, 1010)
+    let delayed_poll = anchor.clone()
+    delayed_poll.observed_at_ms = 1000
+    delayed_poll.remaining_units = 100
+    state.reconcile_usage_api(delayed_poll, 1020)
+    let .Some(preserved) = state.get_window(.Account, "acct-race", "", .Tokens, .Balance, 0) else {
+        assert false
+        return
+    }
+    assert preserved.remaining_units == 90
+}

@@ -1,0 +1,41 @@
+namespace arahkan.gateway
+
+@tag("native")
+test "Usage polling authenticates to the Provider origin and stamps Quota Windows locally" {
+    let cfg = test_gateway_config()?
+    cfg.providers[0].usage_path = .Some("/billing/usage")
+    provide { SecretStore.Memory(), UpstreamTransport.Memory() } {
+        SecretStore.put("openai:primary", arahkan.domain.SecretBytes.from_str("sample-token"))?
+        UpstreamTransportCtrl.push_auth_response(.Bearer, "sample-token", metadata_head(200), [
+            std.bytes.of_str(r#"{"windows":[{"metric":"Credits","kind":"Balance","limit_units":100,"remaining_units":80},"#),
+            std.bytes.of_str(r#"{"target_model":"gpt-4.1","metric":"Tokens","kind":"Rolling","period_sec":18000,"limit_units":5000,"remaining_units":1500,"resets_at_ms":18001000}]}"#),
+        ])
+        let windows = fetch_usage_windows(cfg, "acct-primary", 1000)?
+        assert windows.len() == 2
+        assert windows[0].scope is .Account
+        assert windows[0].remaining_bps == 8000
+        assert windows[0].used_units == 20
+        assert windows[1].scope is .Model
+        assert windows[1].target_model == "gpt-4.1"
+        assert windows[1].remaining_bps == 3000
+        assert windows[1].resets_at_ms == 18_001_000
+        for window in windows {
+            assert window.account_id == "acct-primary"
+            assert window.provider_id == "openai"
+            assert window.observed_at_ms == 1000
+            assert window.source is .UsageApi
+            assert window.confidence is .Exact
+        }
+
+        let requests = UpstreamTransportCtrl.recorded_requests()
+        assert requests.len() == 1
+        assert requests[0].url == "https://api.openai.com/billing/usage"
+        assert requests[0].method is .Get
+        assert requests[0].auth_matched
+        assert has_header_exact(requests[0].headers, arahkan.domain.HeaderPair { name: "OpenAI-Organization", value: "org-arahkan" })
+        for h in requests[0].headers {
+            assert !h.name.eq_ignore_ascii_case("Authorization")
+            assert !h.name.eq_ignore_ascii_case("Content-Length")
+        }
+    }
+}

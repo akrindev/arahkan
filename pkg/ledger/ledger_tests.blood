@@ -1,0 +1,243 @@
+namespace arahkan.ledger
+
+priv fn sample_event(ts_ms: i64, account_id: str, status: u16, prompt: u64, completion: u64, cost_micro: i64) -> UsageLedgerEvent {
+    let amount = decimal.Decimal.from_i64_scale(cost_micro, 6) ?? decimal.Decimal.ZERO
+    UsageLedgerEvent {
+        timestamp_ms: ts_ms,
+        route_name: "default",
+        provider_id: "openai",
+        account_id: account_id.clone(),
+        model_id: "gpt-4.1",
+        status,
+        streamed: true,
+        prompt_tokens: prompt,
+        completion_tokens: completion,
+        cached_tokens: 10,
+        latency_ms: 120,
+        cost_usd: amount.to_str(),
+        cost_micro_usd: cost_micro,
+        limit_reason: "",
+    }
+}
+
+test "bucket helpers and UsageLedgerEvent JSON round-trip stay pure" {
+    assert bucket_start_ms(3_600_000 + 12_345, HOUR_MS) == 3_600_000
+    assert bucket_start_ms(86_400_000 + 3_600_001, DAY_MS) == 86_400_000
+    assert bucket_start_ms(-1, HOUR_MS) == -HOUR_MS
+    assert !is_error_status(200)
+    assert is_error_status(429)
+    assert is_error_status(500)
+    assert retention_cutoff_ms(31 * DAY_MS, 30) == DAY_MS
+
+    let ev = sample_event(1000, "acct-1", 200, 100, 50, 1500)
+    let encoded = std.json.encode(ev)
+    let decoded: UsageLedgerEvent = std.json.decode(encoded)?
+    assert decoded == ev
+}
+
+@tag("native")
+test "QuotaStore.Memory aggregates rollups, account spend, and prunes raw rows safely" {
+    provide { QuotaStore.Memory() } {
+        let base_day: i64 = 40 * DAY_MS
+        let old_ts = base_day - (31 * DAY_MS)
+
+        QuotaStore.record_event(sample_event(old_ts, "acct-a", 200, 100, 20, 500))?
+        QuotaStore.record_event(sample_event(base_day + 1000, "acct-a", 200, 200, 40, 1000))?
+        QuotaStore.record_event(sample_event(base_day + 2000, "acct-a", 429, 50, 0, 200))?
+        QuotaStore.record_event(sample_event(base_day + 3000, "acct-b", 200, 300, 60, 2500))?
+        QuotaStore.flush()?
+
+        let recent = QuotaStore.query_recent_events(0, 10)?
+        assert recent.len() == 4
+        assert QuotaStore.account_spend_micro_usd("acct-a", 0)? == 1700
+        assert QuotaStore.account_spend_micro_usd("acct-a", base_day)? == 1200
+
+        let removed = QuotaStore.prune_expired(base_day, DEFAULT_RETENTION_DAYS)?
+        assert removed == 1
+        let after_prune = QuotaStore.query_recent_events(0, 10)?
+        assert after_prune.len() == 3
+
+        // Permanent rollups keep the pruned bucket intact.
+        let daily = QuotaStore.query_rollups(GRANULARITY_DAY, 0)?
+        assert daily.len() == 3
+        let total_reqs: i64 = 0
+        for row in daily {
+            total_reqs += row.request_count
+        }
+        assert total_reqs == 4
+    }
+}
+
+@derive(sql.Row)
+priv struct TableInfoRow {
+    priv name: str
+}
+
+@tag("native")
+test "usage_events schema stores strictly metadata without body columns" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        let cols: Vec<TableInfoRow> = sql"PRAGMA table_info(usage_events)".query_as<TableInfoRow>()?
+        assert cols.len() > 0
+        for c in cols {
+            assert c.name != "prompt"
+            assert c.name != "prompt_body"
+            assert c.name != "completion"
+            assert c.name != "completion_body"
+            assert c.name != "body"
+            assert c.name != "content"
+            assert c.name != "messages"
+        }
+    }
+}
+
+@tag("native")
+test "Usage Ledger preserves exact fractional costs in permanent rollups" {
+    provide { QuotaStore.Memory() } {
+        let event = sample_event(0, "acct-1", 200, 1, 0, 0)
+        event.cost_usd = "0.000000375"
+        QuotaStore.record_event(event)?
+        QuotaStore.record_event(event)?
+        assert QuotaStore.prune_expired(31 * DAY_MS, 30)? == 2
+        let totals = QuotaStore.query_rollups(GRANULARITY_DAY, 0)?
+        assert totals.len() == 1
+        assert totals[0].total_cost_usd == "0.00000075"
+        assert totals[0].total_cost_micro_usd == 1
+    }
+}
+
+@tag("native")
+test "QuotaStore.Sqlite memory writer micro-batches 64 events, preserves exact decimal rollups, and prunes 30-day raw rows" {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        init_schema_store()?
+        let cmd_ch: std.sync.Channel<Cmd> = std.sync.Channel.new(DEFAULT_WRITER_CHANNEL_CAP)
+        let body_sink = cmd_ch.sink()
+        let shutdown_sink = body_sink.share()
+        let (body_res, shut_res, join_res) = cmd_ch.with_receiver { rx =>
+            scope {
+                let writer = fork { try run_sqlite_writer(rx.share()) }
+                let bres: Result<(), QuotaStoreError> = try {
+                    provide { QuotaStore.Sqlite(move body_sink) } {
+                        let base_day: i64 = 40 * DAY_MS
+                        let old_ts = base_day - (31 * DAY_MS)
+
+                        // Record 64 events in one micro-batch (triggers automatic 64-event flush).
+                        for i in 0..64 {
+                            let ts = if i < 2 { old_ts } else { base_day + i.to_i64() * 100 }
+                            let status: u16 = if i == 5 { 429 } else { 200 }
+                            QuotaStore.record_event(sample_event(ts, "acct-1", status, 10, 5, 100))?
+                        }
+                        // Add 2 events with fractional sub-micro USD costs.
+                        let frac = sample_event(base_day + 10_000, "acct-frac", 200, 1, 0, 0)
+                        frac.cost_usd = "0.000000375"
+                        QuotaStore.record_event(frac)?
+                        QuotaStore.record_event(frac)?
+
+                        let recent = QuotaStore.query_recent_events(0, 100)?
+                        assert recent.len() == 66
+                        assert QuotaStore.account_spend_micro_usd("acct-1", 0)? == 6400
+                        assert QuotaStore.account_spend_micro_usd("acct-1", base_day)? == 6200
+
+                        QuotaStore.checkpoint(false)?
+                        let removed = QuotaStore.prune_expired(base_day, DEFAULT_RETENTION_DAYS)?
+                        assert removed == 2
+                        assert QuotaStore.query_recent_events(0, 100)?.len() == 64
+
+                        let daily = QuotaStore.query_rollups(GRANULARITY_DAY, 0)?
+                        let found_frac = false
+                        let total_reqs: i64 = 0
+                        let total_errors: i64 = 0
+                        for row in daily {
+                            total_reqs += row.request_count
+                            total_errors += row.error_count
+                            if row.account_id == "acct-frac" {
+                                found_frac = true
+                                assert row.total_cost_usd == "0.00000075"
+                                assert row.total_cost_micro_usd == 1
+                            }
+                        }
+                        assert found_frac
+                        assert total_reqs == 66
+                        assert total_errors == 1
+                    }
+                }
+                let sres = try shutdown_writer_sink(shutdown_sink)
+                std.sync.Sink.release(move shutdown_sink)
+                let jres = std.tasks.Task.join_ok(move writer)
+                (bres, sres, jres)
+            }
+        }
+        drain_channel_closed(move cmd_ch)
+        body_res?
+        shut_res?
+        join_res?
+    }
+}
+
+@tag("native")
+test "QuotaStore.Sqlite file-backed WAL persists across clean TRUNCATE shutdown and reopen" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("arahkan-ledger-wal")?
+        defer { tmp.close() ?? () }
+        let db_path = std.path.join(tmp.path(), "usage-ledger.sqlite")
+        let base_day: i64 = 50 * DAY_MS
+
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            init_schema_store()?
+            let cmd_ch: std.sync.Channel<Cmd> = std.sync.Channel.new(DEFAULT_WRITER_CHANNEL_CAP)
+            let body_sink = cmd_ch.sink()
+            let shutdown_sink = body_sink.share()
+            let (body_res, shut_res, join_res) = cmd_ch.with_receiver { rx =>
+                scope {
+                    let writer = fork { try run_sqlite_writer(rx.share()) }
+                    let bres: Result<(), QuotaStoreError> = try {
+                        provide { QuotaStore.Sqlite(move body_sink) } {
+                            QuotaStore.record_event(sample_event(base_day + 1000, "acct-wal", 200, 100, 50, 1500))?
+                            QuotaStore.record_event(sample_event(base_day + 2000, "acct-wal", 200, 200, 100, 2500))?
+                        }
+                    }
+                    let sres = try shutdown_writer_sink(shutdown_sink)
+                    std.sync.Sink.release(move shutdown_sink)
+                    let jres = std.tasks.Task.join_ok(move writer)
+                    (bres, sres, jres)
+                }
+            }
+            drain_channel_closed(move cmd_ch)
+            body_res?
+            shut_res?
+            join_res?
+        }
+
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            init_schema_store()?
+            let cmd_ch: std.sync.Channel<Cmd> = std.sync.Channel.new(DEFAULT_WRITER_CHANNEL_CAP)
+            let body_sink = cmd_ch.sink()
+            let shutdown_sink = body_sink.share()
+            let (body_res, shut_res, join_res) = cmd_ch.with_receiver { rx =>
+                scope {
+                    let writer = fork { try run_sqlite_writer(rx.share()) }
+                    let bres: Result<(), QuotaStoreError> = try {
+                        provide { QuotaStore.Sqlite(move body_sink) } {
+                            let recent = QuotaStore.query_recent_events(0, 10)?
+                            assert recent.len() == 2
+                            assert QuotaStore.account_spend_micro_usd("acct-wal", base_day)? == 4000
+                            let daily = QuotaStore.query_rollups(GRANULARITY_DAY, 0)?
+                            assert daily.len() == 1
+                            assert daily[0].request_count == 2
+                            assert daily[0].total_cost_micro_usd == 4000
+                        }
+                    }
+                    let sres = try shutdown_writer_sink(shutdown_sink)
+                    std.sync.Sink.release(move shutdown_sink)
+                    let jres = std.tasks.Task.join_ok(move writer)
+                    (bres, sres, jres)
+                }
+            }
+            drain_channel_closed(move cmd_ch)
+            body_res?
+            shut_res?
+            join_res?
+        }
+    }
+}
+
