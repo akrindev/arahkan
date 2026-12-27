@@ -38,8 +38,7 @@ pub fn resolve_route_targets(
     }
     let ranked: Vec<RankedTarget> = []
     for i in 0..route.targets.len() {
-        let rt = route.targets[i].clone()
-        let .Some(acct) = config.find_account(rt.account_id) else {
+        let .Some(acct) = config.find_account(route.targets[i].account_id) else {
             continue
         }
         if !acct.enabled {
@@ -59,8 +58,8 @@ pub fn resolve_route_targets(
                 extra_headers: prov.extra_headers.clone(),
                 account_id: acct.id.clone(),
                 secret_ref: acct.secret_ref.clone(),
-                model_id: rt.model_id.clone(),
-                priority: rt.priority,
+                model_id: route.targets[i].model_id.clone(),
+                priority: route.targets[i].priority,
             },
         })
     }
@@ -68,16 +67,9 @@ pub fn resolve_route_targets(
         fail .NoAvailableTargets { route_name: route_name.clone() }
     }
     ranked.sort_by { a, b =>
-        if a.target.priority < b.target.priority {
-            .Less
-        } else if a.target.priority > b.target.priority {
-            .Greater
-        } else if a.order_idx < b.order_idx {
-            .Less
-        } else if a.order_idx > b.order_idx {
-            .Greater
-        } else {
-            .Equal
+        match a.target.priority.cmp(b.target.priority) {
+            .Equal => a.order_idx.cmp(b.order_idx)
+            ord => ord
         }
     }
     let out: Vec<ResolvedTarget> = []
@@ -92,6 +84,8 @@ pub fn select_primary_target(
     route_name: str,
 ) -> ResolvedTarget fails { RouteError } {
     let resolved = resolve_route_targets(config, route_name)?
-    let primary = resolved[0].clone()
-    primary
+    for item in move resolved {
+        return item
+    }
+    fail .NoAvailableTargets { route_name: route_name.clone() }
 }

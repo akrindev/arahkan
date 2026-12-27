@@ -1,36 +1,65 @@
 namespace arahkan.daemon
 
-priv fn resolve_config_path() -> Option<(str, bool)> needs { std.sys.Env, std.sys.Fs } {
+@derive(Eq, Show)
+priv struct CliError {
+    priv message: str
+}
+
+priv fn resolve_config_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { CliError } {
     let args = std.os.args()
     let i: u64 = 0
     while i < args.len() {
         let arg = args[i].clone()
-        if arg == "--config" && i + 1 < args.len() {
-            return .Some((args[i + 1].clone(), true))
+        if arg == "--config" {
+            if i + 1 >= args.len() || args[i + 1].trim_view().is_empty() {
+                fail CliError { message: "--config requires a non-empty file path" }
+            }
+            return .Some(args[i + 1].clone())
         }
         if arg.starts_with("--config=") {
-            let p = ""
-            p.push(arg[9..arg.len()])
-            return .Some((p, true))
+            let p = arg[9..]
+            if p.trim_view().is_empty() {
+                fail CliError { message: "--config= requires a non-empty file path" }
+            }
+            return .Some(p.clone())
         }
         i += 1
     }
     if std.sys.Env.var("ARAHKAN_CONFIG") is .Some(env_path) {
-        if !env_path.trim().is_empty() {
-            return .Some((env_path, true))
+        if !env_path.trim_view().is_empty() {
+            return .Some(env_path)
         }
     }
-    let exists = std.sys.Fs.exists("arahkan.toml") ?? false
+    let exists = try {
+        std.sys.Fs.exists("arahkan.toml")?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                false
+            } else {
+                fail CliError { message: "failed to inspect default arahkan.toml ($kind)" }
+            }
+        }
+    }
     if exists {
-        return .Some(("arahkan.toml", false))
+        return .Some("arahkan.toml")
     }
     .None
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        let config = match resolve_config_path() {
-            .Some((path, _explicit)) => try {
+        let config_path = try {
+            resolve_config_path()?
+        } catch {
+            CliError { message } => {
+                std.sys.Stdio.eprintln("arahkan-daemon: $message")
+                return 1u8
+            }
+        }
+
+        let config = match config_path {
+            .Some(path) => try {
                 arahkan.gateway.load_config_file(path)?
             } catch {
                 arahkan.gateway.LoadConfigError.ReadFailed { path: p, message } => {
@@ -42,7 +71,13 @@ pub fn main() -> u8 {
                     return 1u8
                 }
                 arahkan.gateway.LoadConfigError.InvalidConfig { err } => {
-                    std.sys.Stdio.eprintln("arahkan-daemon: invalid config at ${err.path}: ${err.message}")
+                    if err.line > 0 {
+                        std.sys.Stdio.eprintln(
+                            "arahkan-daemon: invalid config at ${err.path} (line ${err.line}, col ${err.col}): ${err.message}",
+                        )
+                    } else {
+                        std.sys.Stdio.eprintln("arahkan-daemon: invalid config at ${err.path}: ${err.message}")
+                    }
                     return 1u8
                 }
             }
@@ -59,11 +94,15 @@ pub fn main() -> u8 {
             arahkan.gateway.GatewayApp(config),
         } {
             try {
-                let listener = arahkan.gateway.bind_loopback(port)?
+                let listener = arahkan.gateway.bind_address(host, port)?
                 std.sys.Stdio.eprintln("arahkan-daemon: listening on http://${host}:${port}")
                 arahkan.gateway.serve_listener(move listener)?
                 0u8
             } catch {
+                arahkan.domain.ConfigError { path, message, .. } => {
+                    std.sys.Stdio.eprintln("arahkan-daemon: invalid bind address at $path: $message")
+                    1u8
+                }
                 std.sys.IoError { kind, path } => {
                     std.sys.Stdio.eprintln("arahkan-daemon: io error ($kind, $path)")
                     1u8

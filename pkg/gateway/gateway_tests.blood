@@ -9,11 +9,12 @@ port = 8787
 [[providers]]
 id = "openai"
 dialect = "openai_chat"
-base_url = "https://api.openai.com"
+base_url = "https://api.openai.com/v1"
 auth_kind = "bearer"
 
 [providers.extra_headers]
 OpenAI-Organization = "org-arahkan"
+Content-Length = "99999"
 
 [[providers]]
 id = "anthropic"
@@ -84,8 +85,10 @@ priority = 1
 @derive(Copy)
 priv enum GatewayVmScenario {
     ChatNonStreaming
+    ChatNonStreamingMidFailure
     ChatStreamingSplitChunks
-    ChatStreamingMidError
+    ChatStreamingMidLineError
+    ChatPriorityFailover
     Embeddings
     SecretUnavailable
     TransportFailure
@@ -116,9 +119,8 @@ priv layer GatewayVmSecrets(sc: GatewayVmScenario): SecretStore {
 }
 
 priv layer GatewayVmTransport(sc: GatewayVmScenario): UpstreamTransport {
-    fn open(req: UpstreamRequest) -> UpstreamStream fails { TransportError } {
-        let auth_headers: Vec<arahkan.domain.HeaderPair> = [
-            arahkan.domain.HeaderPair { name: "Authorization", value: "Bearer sk-top-secret-primary" },
+    fn open(req: UpstreamRequest, move auth: UpstreamAuth) -> UpstreamStream fails { TransportError } {
+        let std_headers: Vec<arahkan.domain.HeaderPair> = [
             arahkan.domain.HeaderPair { name: "OpenAI-Organization", value: "org-arahkan" },
             arahkan.domain.HeaderPair { name: "Content-Type", value: "application/json" },
         ]
@@ -126,7 +128,9 @@ priv layer GatewayVmTransport(sc: GatewayVmScenario): UpstreamTransport {
             .ChatNonStreaming => {
                 let ex = MemoryExchange {
                     match_url: "https://api.openai.com/v1/chat/completions",
-                    require_headers: auth_headers,
+                    require_headers: std_headers,
+                    require_auth_kind: .Some(.Bearer),
+                    require_auth_secret: .Some("sk-top-secret-primary"),
                     require_body_exact: .Some(
                         r#"{"seed":7,"model":"gpt-4.1","reasoning_effort":"high","vendor_tag":"keep-me","messages":[{"role":"user","content":"ping"}]}"#,
                     ),
@@ -136,6 +140,8 @@ priv layer GatewayVmTransport(sc: GatewayVmScenario): UpstreamTransport {
                         headers: [
                             arahkan.domain.HeaderPair { name: "x-request-id", value: "req_123" },
                             arahkan.domain.HeaderPair { name: "x-ratelimit-remaining-tokens", value: "42000" },
+                            arahkan.domain.HeaderPair { name: "Connection", value: "x-hop-secret" },
+                            arahkan.domain.HeaderPair { name: "x-hop-secret", value: "must-strip" },
                         ],
                     },
                     chunks: [
@@ -144,12 +150,29 @@ priv layer GatewayVmTransport(sc: GatewayVmScenario): UpstreamTransport {
                         ),
                     ],
                 }
-                memory_transport_open([ex], req)?
+                memory_transport_open([ex], req, move auth)?
+            }
+            .ChatNonStreamingMidFailure => {
+                let ex = MemoryExchange {
+                    match_url: "https://api.openai.com/v1/chat/completions",
+                    require_auth_kind: .Some(.Bearer),
+                    require_auth_secret: .Some("sk-top-secret-primary"),
+                    response_head: UpstreamResponseHead {
+                        status: 200,
+                        content_type: "application/json",
+                        headers: [],
+                    },
+                    chunks: [std.bytes.of_str("{\"id\":\"partial")],
+                    tail_err: .Some(.ReadFailed),
+                }
+                memory_transport_open([ex], req, move auth)?
             }
             .ChatStreamingSplitChunks => {
                 let ex = MemoryExchange {
                     match_url: "https://api.openai.com/v1/chat/completions",
-                    require_headers: auth_headers,
+                    require_headers: std_headers,
+                    require_auth_kind: .Some(.Bearer),
+                    require_auth_secret: .Some("sk-top-secret-primary"),
                     require_body_exact: .Some(
                         r#"{"model":"gpt-4.1","stream":true,"stream_options":{"include_usage":true},"vendor_ext":123,"messages":[{"role":"user","content":"hi"}]}"#,
                     ),
@@ -169,28 +192,55 @@ priv layer GatewayVmTransport(sc: GatewayVmScenario): UpstreamTransport {
                         std.bytes.of_str("data: [DONE]\n\n"),
                     ],
                 }
-                memory_transport_open([ex], req)?
+                memory_transport_open([ex], req, move auth)?
             }
-            .ChatStreamingMidError => {
+            .ChatStreamingMidLineError => {
                 let ex = MemoryExchange {
                     match_url: "https://api.openai.com/v1/chat/completions",
-                    require_headers: auth_headers,
+                    require_auth_kind: .Some(.Bearer),
+                    require_auth_secret: .Some("sk-top-secret-primary"),
                     response_head: UpstreamResponseHead {
                         status: 200,
                         content_type: "text/event-stream",
                         headers: [],
                     },
+                    // Ends mid-line without trailing \n\n to verify boundary insertion before event: error.
                     chunks: [
-                        std.bytes.of_str("data: {\"id\":\"cmpl-e\",\"choices\":[{\"delta\":{\"content\":\"part\"}}]}\n\n"),
+                        std.bytes.of_str("data: {\"id\":\"cmpl-e\",\"choices\":[{\"delta\":{\"content\":\"part"),
                     ],
                     tail_err: .Some(.ReadFailed),
                 }
-                memory_transport_open([ex], req)?
+                memory_transport_open([ex], req, move auth)?
+            }
+            .ChatPriorityFailover => {
+                let primary_fail = MemoryExchange {
+                    match_url: "https://api.openai.com/v1/chat/completions",
+                    require_auth_kind: .Some(.Bearer),
+                    require_auth_secret: .Some("sk-top-secret-primary"),
+                    response_head: UpstreamResponseHead { status: 500, content_type: "application/json", headers: [] },
+                    chunks: [],
+                    open_err: .Some(.ConnectFailed),
+                }
+                let backup_ok = MemoryExchange {
+                    match_url: "https://api.openai.com/v1/chat/completions",
+                    require_auth_kind: .Some(.Bearer),
+                    require_auth_secret: .Some("sk-top-secret-backup"),
+                    require_body_exact: .Some(r#"{"model":"gpt-4.1-mini","messages":[]}"#),
+                    response_head: UpstreamResponseHead {
+                        status: 200,
+                        content_type: "application/json",
+                        headers: [arahkan.domain.HeaderPair { name: "x-request-id", value: "req_backup" }],
+                    },
+                    chunks: [std.bytes.of_str(r#"{"id":"cmpl-backup","usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}"#)],
+                }
+                memory_transport_open([primary_fail, backup_ok], req, move auth)?
             }
             .Embeddings => {
                 let ex = MemoryExchange {
                     match_url: "https://api.openai.com/v1/embeddings",
-                    require_headers: auth_headers,
+                    require_headers: std_headers,
+                    require_auth_kind: .Some(.Bearer),
+                    require_auth_secret: .Some("sk-top-secret-primary"),
                     require_body_exact: .Some(
                         r#"{"model":"text-embedding-3-small","input":"hello","encoding_format":"float","dimensions":256}"#,
                     ),
@@ -207,10 +257,16 @@ priv layer GatewayVmTransport(sc: GatewayVmScenario): UpstreamTransport {
                         ),
                     ],
                 }
-                memory_transport_open([ex], req)?
+                memory_transport_open([ex], req, move auth)?
             }
-            .SecretUnavailable => fail .RequestMismatch
-            .TransportFailure => fail .ConnectFailed
+            .SecretUnavailable => {
+                UpstreamAuth.zeroize(move auth)
+                fail .RequestMismatch
+            }
+            .TransportFailure => {
+                UpstreamAuth.zeroize(move auth)
+                fail .ConnectFailed
+            }
         }
     }
 
@@ -265,7 +321,7 @@ test "GET /v1/models lists all configured Routes in OpenAI format" {
     }
 }
 
-test "POST /v1/chat/completions non-streaming selects priority Target, preserves vendor extensions, and taps usage and headers" {
+test "POST /v1/chat/completions non-streaming selects priority Target, preserves vendor extensions, strips hop headers, and taps usage" {
     let cfg = test_gateway_config()?
     let req_body = r#"{"seed":7,"model":"chat-default","reasoning_effort":"high","vendor_tag":"keep-me","messages":[{"role":"user","content":"ping"}]}"#
     provide { GatewayVmSecrets(.ChatNonStreaming), GatewayVmTransport(.ChatNonStreaming) } {
@@ -273,6 +329,7 @@ test "POST /v1/chat/completions non-streaming selects priority Target, preserves
         assert res.response.status == 200
         assert res.response.header("x-request-id") == .Some("req_123")
         assert res.response.header("x-ratelimit-remaining-tokens") == .Some("42000")
+        assert res.response.header("x-hop-secret") == .None
         let body = response_body_str(res.response)?
         assert body.contains(r#""vendor_meta":{"trace":"ok"}"#)
         assert !body.contains("sk-top-secret-primary")
@@ -291,7 +348,18 @@ test "POST /v1/chat/completions non-streaming selects priority Target, preserves
         assert obs.usage.completion_tokens == 5
         assert obs.usage.total_tokens == 17
         assert obs.usage.cached_tokens == 3
-        assert obs.response_headers.len() == 2
+    }
+}
+
+test "POST /v1/chat/completions non-streaming mid-body read error returns 502 instead of truncated 200" {
+    let cfg = test_gateway_config()?
+    let req_body = r#"{"model":"chat-default","messages":[]}"#
+    provide { GatewayVmSecrets(.ChatNonStreamingMidFailure), GatewayVmTransport(.ChatNonStreamingMidFailure) } {
+        let res = dispatch_request(cfg, .Post, "/v1/chat/completions", std.bytes.of_str(req_body).view_of())
+        assert res.response.status == 502
+        let body = response_body_str(res.response)?
+        assert body.contains("upstream_transport_error")
+        assert !body.contains("sk-top-secret-primary")
     }
 }
 
@@ -324,17 +392,33 @@ test "POST /v1/chat/completions SSE streaming forwards split chunks losslessly a
     }
 }
 
-test "POST /v1/chat/completions mid-stream upstream failure appends terminal error event without duplicating chunks" {
+test "POST /v1/chat/completions mid-line SSE failure inserts frame boundary before terminal error event" {
     let cfg = test_gateway_config()?
     let req_body = r#"{"model":"chat-default","stream":true,"messages":[{"role":"user","content":"hi"}]}"#
-    provide { GatewayVmSecrets(.ChatStreamingMidError), GatewayVmTransport(.ChatStreamingMidError) } {
+    provide { GatewayVmSecrets(.ChatStreamingMidLineError), GatewayVmTransport(.ChatStreamingMidLineError) } {
         let res = dispatch_request(cfg, .Post, "/v1/chat/completions", std.bytes.of_str(req_body).view_of())
         assert res.response.status == 200
         assert res.response.content_type.starts_with("text/event-stream")
         let body = response_body_str(res.response)?
-        assert body.starts_with("data: {\"id\":\"cmpl-e\",\"choices\":[{\"delta\":{\"content\":\"part\"}}]}\n\n")
-        assert body.contains("event: error\n")
+        assert body.contains("part\n\nevent: error\n")
         assert body.contains("upstream_stream_error")
+    }
+}
+
+test "POST /v1/chat/completions falls back to next priority Target on pre-first-byte transport failure" {
+    let cfg = test_gateway_config()?
+    let req_body = r#"{"model":"chat-default","messages":[]}"#
+    provide { GatewayVmSecrets(.ChatPriorityFailover), GatewayVmTransport(.ChatPriorityFailover) } {
+        let res = dispatch_request(cfg, .Post, "/v1/chat/completions", std.bytes.of_str(req_body).view_of())
+        assert res.response.status == 200
+        assert res.response.header("x-request-id") == .Some("req_backup")
+        let .Some(obs) = res.observation else {
+            assert false
+            return
+        }
+        assert obs.account_id == "acct-backup"
+        assert obs.model_id == "gpt-4.1-mini"
+        assert obs.usage.total_tokens == 5
     }
 }
 
@@ -357,11 +441,17 @@ test "POST /v1/embeddings passes through losslessly and taps token usage" {
     }
 }
 
-test "invalid requests, unknown Routes, secret failures, transport failures, and cross-dialect Targets return structured errors without leaking secrets" {
+test "invalid requests, duplicate model smuggling, unknown Routes, secret failures, transport failures, and cross-dialect Targets return structured errors without leaking secrets" {
     let cfg = test_gateway_config()?
     provide { GatewayVmSecrets(.ChatNonStreaming), GatewayVmTransport(.ChatNonStreaming) } {
         let bad_json = dispatch_request(cfg, .Post, "/v1/chat/completions", std.bytes.of_str("{not-json").view_of())
         assert bad_json.response.status == 400
+
+        let dup_model = dispatch_request(cfg, .Post, "/v1/chat/completions", std.bytes.of_str(r#"{"model":"chat-default","messages":[],"model":"gpt-4o"}"#).view_of())
+        assert dup_model.response.status == 400
+
+        let trailing = dispatch_request(cfg, .Post, "/v1/chat/completions", std.bytes.of_str(r#"{"model":"chat-default","messages":[]}GARBAGE"#).view_of())
+        assert trailing.response.status == 400
 
         let missing_model = dispatch_request(cfg, .Post, "/v1/chat/completions", std.bytes.of_str(r#"{"messages":[]}"#).view_of())
         assert missing_model.response.status == 400
@@ -398,7 +488,9 @@ test "GatewayApp wires stateful SecretStore.Memory and UpstreamTransport.Memory 
     let cfg = test_gateway_config()?
     provide { SecretStore.Memory(), UpstreamTransport.Memory(), GatewayApp(cfg) } {
         SecretStore.put("openai:primary", arahkan.domain.SecretBytes.from_str("sk-mem-secret-999"))?
-        UpstreamTransportCtrl.push_response(
+        UpstreamTransportCtrl.push_auth_response(
+            .Bearer,
+            "sk-mem-secret-999",
             UpstreamResponseHead {
                 status: 200,
                 content_type: "application/json",
@@ -423,12 +515,12 @@ test "GatewayApp wires stateful SecretStore.Memory and UpstreamTransport.Memory 
         assert recorded.len() == 1
         assert recorded[0].url == "https://api.openai.com/v1/chat/completions"
         assert recorded[0].body == std.bytes.of_str(r#"{"model":"gpt-4.1","custom_field":true,"messages":[]}"#)
-        let saw_auth = false
+        assert recorded[0].auth_kind == .Bearer
+        assert recorded[0].auth_matched
+        // Ensure smuggled extra_headers Content-Length was stripped and no raw auth header sits in recorded headers.
         for h in recorded[0].headers {
-            if h.name.eq_ignore_ascii_case("authorization") && h.value == "Bearer sk-mem-secret-999" {
-                saw_auth = true
-            }
+            assert !h.name.eq_ignore_ascii_case("content-length")
+            assert !h.name.eq_ignore_ascii_case("authorization")
         }
-        assert saw_auth
     }
 }

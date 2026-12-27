@@ -42,8 +42,9 @@ pub layer GatewayApp(config: arahkan.domain.GatewayConfig): http.App needs { Ups
     }
 }
 
-pub fn bind_loopback(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
-    http.listen(port)?
+pub fn bind_address(host: str, port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError, arahkan.domain.ConfigError } {
+    let addr_bits = arahkan.domain.parse_bind_ipv4(host)?
+    http.listen_on(addr_bits, port)?
 }
 
 pub fn serve_listener(move listener: std.os.Fd) needs {

@@ -11,14 +11,17 @@ pub enum EndpointKind {
     Unknown
 }
 
-pub fn classify_path(request_path: str) -> EndpointKind {
-    let path: view str = try {
+pub fn strip_query(request_path: str) -> view str from { request_path } {
+    try {
         let q = request_path.find("?")?
         request_path[0..q]
     } catch {
         NotFound {} => request_path
     }
-    match path {
+}
+
+pub fn classify_path(request_path: str) -> EndpointKind {
+    match strip_query(request_path) {
         "/health" => .Health
         "/v1/chat/completions" => .OpenAiChat
         "/v1/responses" => .OpenAiResponses
@@ -38,4 +41,12 @@ pub fn dialect_of(kind: EndpointKind) -> Option<arahkan.domain.Dialect> {
         .AnthropicMessages => .Some(.AnthropicMessages)
         .Health | .Unknown => .None
     }
+}
+
+// Joins a Provider base_url with an endpoint path without duplicating a trailing /v1 prefix.
+pub fn join_upstream_url(base_url: str, endpoint_path: str) -> str {
+    if base_url.ends_with("/v1") && endpoint_path.starts_with("/v1/") {
+        return "${base_url}${endpoint_path[3..]}"
+    }
+    "${base_url}$endpoint_path"
 }

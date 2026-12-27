@@ -24,12 +24,11 @@ priv layer VmSecretFixture(mode: SeamFixture): SecretStore {
 }
 
 priv layer VmTransportFixture: UpstreamTransport {
-    fn open(req: UpstreamRequest) -> UpstreamStream fails { TransportError } {
+    fn open(req: UpstreamRequest, move auth: UpstreamAuth) -> UpstreamStream fails { TransportError } {
         let ex = MemoryExchange {
             match_url: "https://api.openai.com/v1/chat/completions",
-            require_headers: [
-                arahkan.domain.HeaderPair { name: "Authorization", value: "Bearer sk-vm-secret" },
-            ],
+            require_auth_kind: .Some(.Bearer),
+            require_auth_secret: .Some("sk-vm-secret"),
             response_head: UpstreamResponseHead {
                 status: 200,
                 content_type: "text/event-stream",
@@ -42,7 +41,7 @@ priv layer VmTransportFixture: UpstreamTransport {
                 std.bytes.of_str("data: [DONE]\n\n"),
             ],
         }
-        memory_transport_open([ex], req)?
+        memory_transport_open([ex], req, move auth)?
     }
 
     fn read_chunk(mut stream: UpstreamStream) -> Option<Vec<u8>> fails { TransportError } {
@@ -57,18 +56,17 @@ priv layer VmTransportFixture: UpstreamTransport {
 test "shareable SecretStore and UpstreamTransport seams execute cleanly under VM engine" {
     provide { VmSecretFixture(.Normal), VmTransportFixture } {
         let secret = SecretStore.get("openai:primary")?
-        defer arahkan.domain.SecretBytes.zeroize(move secret)
-        let bearer = "Bearer ${secret.as_str()?}"
+        let auth = UpstreamAuth.Bearer { secret: move secret }
 
         let req = UpstreamRequest {
             method: .Post,
             url: "https://api.openai.com/v1/chat/completions",
             headers: [
-                arahkan.domain.HeaderPair { name: "Authorization", value: bearer },
+                arahkan.domain.HeaderPair { name: "Content-Type", value: "application/json" },
             ],
             body: std.bytes.of_str(r#"{"model":"gpt-4.1"}"#),
         }
-        let stream = UpstreamTransport.open(req)?
+        let stream = UpstreamTransport.open(req, move auth)?
         defer UpstreamTransport.close(move stream)
         assert stream.head.status == 200
         assert UpstreamTransport.read_chunk(mut stream)? == .Some(std.bytes.of_str("data: {\"id\":\"1\"}\n\n"))
@@ -95,7 +93,7 @@ test "SecretStore.Memory stores, retrieves, deletes, and injects faults" {
         {
             let fetched = SecretStore.get("openai:primary")?
             defer arahkan.domain.SecretBytes.zeroize(move fetched)
-            assert fetched.as_str()? == "sk-live-secret"
+            assert fetched.to_str()? == "sk-live-secret"
         }
 
         SecretStoreCtrl.fail_next(.Unavailable)
@@ -121,7 +119,62 @@ test "SecretStore.Memory stores, retrieves, deletes, and injects faults" {
 }
 
 @tag("native")
-test "UpstreamTransport.Memory records outgoing requests and streams scripted chunks" {
+test "load_config_file, load_env_secrets, and SecretStore.Snapshot ignore bare env refs and disabled accounts" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let toml_doc = r#"
+[[providers]]
+id = "openai"
+dialect = "openai_chat"
+base_url = "https://api.openai.com"
+auth_kind = "bearer"
+
+[[accounts]]
+id = "acct-env"
+provider = "openai"
+secret_ref = "env:ARAHKAN_UNIT_KEY"
+
+[[accounts]]
+id = "acct-bare"
+provider = "openai"
+secret_ref = "HOME"
+
+[[accounts]]
+id = "acct-disabled"
+provider = "openai"
+secret_ref = "env:ARAHKAN_DISABLED_KEY"
+enabled = false
+"#
+        std.sys.Fs.write("arahkan.toml", std.bytes.of_str(toml_doc))?
+        let cfg = load_config_file("arahkan.toml")?
+        assert cfg.accounts.len() == 3
+
+        std.sys.Env.TestControl.set("ARAHKAN_UNIT_KEY", "sk-from-env")
+        std.sys.Env.TestControl.set("HOME", "/should/not/be/read")
+        std.sys.Env.TestControl.set("ARAHKAN_DISABLED_KEY", "sk-disabled")
+
+        let entries = load_env_secrets(cfg)
+        assert entries.len() == 1
+        assert entries[0].secret_ref == "env:ARAHKAN_UNIT_KEY"
+
+        provide { SecretStore.Snapshot(move entries) } {
+            let s = SecretStore.get("env:ARAHKAN_UNIT_KEY")?
+            defer arahkan.domain.SecretBytes.zeroize(move s)
+            assert s.to_str()? == "sk-from-env"
+
+            match (try SecretStore.get("HOME")) {
+                .Err(.NotFound) => ()
+                .Err(_) => assert false
+                .Ok(leak) => {
+                    arahkan.domain.SecretBytes.zeroize(move leak)
+                    assert false
+                }
+            }
+        }
+    }
+}
+
+@tag("native")
+test "UpstreamTransport.Memory verifies linear auth and records sanitized requests without raw secrets" {
     provide { UpstreamTransport.Memory() } {
         let head = UpstreamResponseHead {
             status: 200,
@@ -130,7 +183,9 @@ test "UpstreamTransport.Memory records outgoing requests and streams scripted ch
                 arahkan.domain.HeaderPair { name: "x-ratelimit-remaining-requests", value: "99" },
             ],
         }
-        UpstreamTransportCtrl.push_response(
+        UpstreamTransportCtrl.push_auth_response(
+            .Bearer,
+            "sk-auth-only-in-linear",
             head,
             [
                 std.bytes.of_str("data: {\"id\":\"1\"}\n\n"),
@@ -146,7 +201,8 @@ test "UpstreamTransport.Memory records outgoing requests and streams scripted ch
             ],
             body: std.bytes.of_str(r#"{"model":"gpt-4.1"}"#),
         }
-        let stream = UpstreamTransport.open(req)?
+        let auth = UpstreamAuth.Bearer { secret: arahkan.domain.SecretBytes.from_str("sk-auth-only-in-linear") }
+        let stream = UpstreamTransport.open(req, move auth)?
         defer UpstreamTransport.close(move stream)
         assert stream.head.status == 200
         assert UpstreamTransport.read_chunk(mut stream)? == .Some(std.bytes.of_str("data: {\"id\":\"1\"}\n\n"))
@@ -156,5 +212,44 @@ test "UpstreamTransport.Memory records outgoing requests and streams scripted ch
         let recorded = UpstreamTransportCtrl.recorded_requests()
         assert recorded.len() == 1
         assert recorded[0].url == "https://api.openai.com/v1/chat/completions"
+        assert recorded[0].auth_kind == .Bearer
+        assert recorded[0].auth_matched
+    }
+}
+
+@tag("native")
+test "UpstreamTransport.CleartextHttp rejects https URLs with TlsNotConfigured and rejects bad URLs" {
+    provide { std.sys.Net.Live, std.sys.Dns.Memory, UpstreamTransport.CleartextHttp } {
+        let https_req = UpstreamRequest {
+            method: .Post,
+            url: "https://api.openai.com/v1/chat/completions",
+            headers: [],
+            body: [],
+        }
+        let https_rejected = match (try UpstreamTransport.open(https_req, .None)) {
+            .Err(.TlsNotConfigured) => true
+            .Err(_) => false
+            .Ok(s) => {
+                UpstreamTransport.close(move s)
+                false
+            }
+        }
+        assert https_rejected
+
+        let bad_req = UpstreamRequest {
+            method: .Post,
+            url: "not-a-valid-url",
+            headers: [],
+            body: [],
+        }
+        let bad_rejected = match (try UpstreamTransport.open(bad_req, .None)) {
+            .Err(.BadUrl) => true
+            .Err(_) => false
+            .Ok(s) => {
+                UpstreamTransport.close(move s)
+                false
+            }
+        }
+        assert bad_rejected
     }
 }

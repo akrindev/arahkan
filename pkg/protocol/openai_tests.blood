@@ -1,6 +1,6 @@
 namespace arahkan.protocol
 
-test "parse_openai_request_meta parses model and stream flags and rejects malformed payloads" {
+test "parse_openai_request_meta validates full JSON, handles stream null, and rejects duplicate keys and trailing garbage" {
     let meta = parse_openai_request_meta(
         std.bytes.of_str(r#"{"model":"chat-default","messages":[{"role":"user","content":"hi"}],"stream":true}"#),
     )?
@@ -10,6 +10,26 @@ test "parse_openai_request_meta parses model and stream flags and rejects malfor
     let nostream = parse_openai_request_meta(std.bytes.of_str(r#"{"model":"embed-1","input":"hello"}"#))?
     assert nostream.model == "embed-1"
     assert !nostream.stream
+
+    let null_stream = parse_openai_request_meta(std.bytes.of_str(r#"{"model":"chat-default","stream":null,"messages":[]}"#))?
+    assert null_stream.model == "chat-default"
+    assert !null_stream.stream
+
+    // Duplicate "model" key smuggling must be rejected with duplicate_model_field.
+    match (try parse_openai_request_meta(std.bytes.of_str(r#"{"model":"free-route","messages":[],"model":"paid-model"}"#))) {
+        .Err(err) => assert err.code == "duplicate_model_field"
+        .Ok(_) => assert false
+    }
+
+    // Trailing garbage or broken syntax after "model" must be rejected as invalid_json.
+    match (try parse_openai_request_meta(std.bytes.of_str(r#"{"model":"chat-default","stream":false, BROKEN"#))) {
+        .Err(err) => assert err.code == "invalid_json"
+        .Ok(_) => assert false
+    }
+    match (try parse_openai_request_meta(std.bytes.of_str(r#"{"model":"chat-default","messages":[]}GARBAGE"#))) {
+        .Err(err) => assert err.code == "invalid_json"
+        .Ok(_) => assert false
+    }
 
     assert (try parse_openai_request_meta(std.bytes.of_str(r#"{"messages":[]}"#))).is_err()
     assert (try parse_openai_request_meta(std.bytes.of_str(r#"{"model":"","messages":[]}"#))).is_err()
@@ -24,9 +44,21 @@ test "rewrite_openai_model_lossless replaces only model while keeping vendor ext
     let rewritten = std.text.from_utf8(rewritten_bytes)?
     let expected = r#"{"seed":42,"model":"gpt-4.1-mini","reasoning_effort":"high","vendor_ext":{"nested":[1,2.50,true],"keep":"raw"},"messages":[{"role":"user","content":"hello"}]}"#
     assert rewritten == expected
+
+    // Duplicate model keys must also be rejected when rewriting.
+    assert (try rewrite_openai_model_lossless(
+        std.bytes.of_str(r#"{"model":"a","model":"b"}"#),
+        "gpt-4.1",
+    )).is_err()
 }
 
-test "extract_openai_usage extracts token counts and cached tokens without trapping on absent usage" {
+test "join_upstream_url avoids duplicating /v1 prefixes" {
+    assert join_upstream_url("https://api.openai.com", "/v1/chat/completions") == "https://api.openai.com/v1/chat/completions"
+    assert join_upstream_url("https://api.openai.com/v1", "/v1/chat/completions") == "https://api.openai.com/v1/chat/completions"
+    assert join_upstream_url("http://127.0.0.1:11434/v1", "/v1/embeddings") == "http://127.0.0.1:11434/v1/embeddings"
+}
+
+test "extract_openai_usage handles nested cached_tokens, null details fallback, and ignores empty usage objects" {
     let resp = r#"{"id":"cmpl-1","choices":[],"usage":{"prompt_tokens":120,"completion_tokens":45,"total_tokens":165,"prompt_tokens_details":{"cached_tokens":32}}}"#
     let usage = extract_openai_usage(std.bytes.of_str(resp))
     assert usage.observed
@@ -35,15 +67,22 @@ test "extract_openai_usage extracts token counts and cached tokens without trapp
     assert usage.total_tokens == 165
     assert usage.cached_tokens == 32
 
-    let no_usage = extract_openai_usage(std.bytes.of_str(r#"{"id":"cmpl-2","usage":null}"#))
-    assert !no_usage.observed
+    let null_details = r#"{"usage":{"prompt_tokens":10,"completion_tokens":5,"prompt_tokens_details":null,"cached_tokens":2}}"#
+    let u2 = extract_openai_usage(std.bytes.of_str(null_details))
+    assert u2.observed
+    assert u2.total_tokens == 15
+    assert u2.cached_tokens == 2
+
+    assert !extract_openai_usage(std.bytes.of_str(r#"{"id":"cmpl-2","usage":null}"#)).observed
+    assert !extract_openai_usage(std.bytes.of_str(r#"{"id":"cmpl-3","usage":{}}"#)).observed
 }
 
-test "tap_sse_usage captures final streaming usage frame and ignores delta frames and [DONE]" {
+test "tap_sse_usage captures final streaming usage frame and does not clobber on empty usage or [DONE]" {
     let usage = arahkan.domain.TokenUsage {}
     tap_sse_usage(mut usage, r#"{"id":"chatcmpl-1","choices":[{"delta":{"content":"hi"}}],"usage":null}"#)
     assert !usage.observed
     tap_sse_usage(mut usage, r#"{"id":"chatcmpl-1","choices":[],"usage":{"prompt_tokens":18,"completion_tokens":7,"total_tokens":25,"prompt_tokens_details":{"cached_tokens":4}}}"#)
+    tap_sse_usage(mut usage, r#"{"id":"chatcmpl-1","choices":[],"usage":{}}"#)
     tap_sse_usage(mut usage, "[DONE]")
     assert usage.observed
     assert usage.prompt_tokens == 18
