@@ -319,7 +319,6 @@ priv fn control_edit_response(
     let id = req.param(0) ?? ""
     if method is .Delete {
         let found = if path.starts_with("/api/v1/providers/") {
-            if !admin && provider_has_credentials(next, id) { return control_admin_required() }
             for account in next.accounts {
                 if account.provider_id == id {
                     return control_error(400, "provider_in_use", "Remove its Upstream Accounts before deleting this Provider")
@@ -353,12 +352,6 @@ priv fn control_edit_response(
     } else if path == "/api/v1/providers" {
         let .Ok(input) = try std.json.decode_bytes<arahkan.domain.ProviderWriteRequest>(body) else { return invalid_control_body() }
         let .Ok(item) = try updated_provider(next, input) else { return invalid_control_body() }
-        if !admin && provider_has_credentials(next, input.id) {
-            let .Some(old) = view.config.find_provider(input.id) else { return control_admin_required() }
-            if item.base_url != old.base_url || item.dialect != old.dialect || item.auth_kind != old.auth_kind {
-                return control_admin_required()
-            }
-        }
         replace_control_entry(mut next.providers, move item, { provider => provider.id == input.id })
     } else if path == "/api/v1/accounts" {
         let .Ok(input) = try std.json.decode_bytes<arahkan.domain.AccountWriteRequest>(body) else { return invalid_control_body() }
@@ -426,14 +419,6 @@ priv fn control_edit_response(
             "The Gateway was started without a config file, so configuration edits cannot be persisted; restart with --config <path> to enable editing",
         )
     }
-}
-
-priv fn provider_has_credentials(config: arahkan.domain.GatewayConfig, id: str) -> bool {
-    if config.find_provider(id) is .Some(provider) && !provider.extra_headers.is_empty() { return true }
-    for account in config.accounts {
-        if account.provider_id == id && !account.secret_ref.is_empty() { return true }
-    }
-    false
 }
 
 priv fn control_admin_required() -> http.Outcome {

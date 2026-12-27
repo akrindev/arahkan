@@ -93,8 +93,12 @@ Edit `arahkan.toml` to add Upstream Accounts, change the models behind a Route, 
 
 ## Control Plane API
 
-The Gateway serves an authenticated Control Plane on the same loopback
-listener as inference. The Dashboard page is not available yet (issue
+The Gateway serves inference on the configured `host:port` listener
+and an authenticated Control Plane on a separate loopback listener
+bound to `127.0.0.1` on an ephemeral port, published in the owner-only
+`runtime.json` discovery file. The `/api/v1/*` routes exist only on
+that Control Plane listener, not on the inference listener. The
+Dashboard page is not available yet (issue
 #32): `arahkan ui` refuses explicitly instead of opening a page nothing
 serves, and pairing works through the CLI (`arahkan pair [--ttl 5m]`)
 and the API below. Gateway Target selection is likewise not wired into
