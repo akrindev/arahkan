@@ -121,9 +121,11 @@ jobs:
           mkdir -p target dist
           blood build arahkan.daemon.main -o target/arahkan-daemon
           [[ "$(target/arahkan-daemon --version)" == "arahkan-daemon $RELEASE_VERSION" ]]
+          blood build arahkan.web --target wasm32-unknown-unknown --emit cdylib -o apps/web/web/surface.wasm
           python3 scripts/ci/package-release.py binary "$RELEASE_VERSION" linux-x64 target/arahkan-daemon dist
           BLOOD_CPU=generic blood build arahkan.daemon.main -o target/arahkan-daemon-baseline
           [[ "$(target/arahkan-daemon-baseline --version)" == "arahkan-daemon $RELEASE_VERSION" ]]
+          blood build arahkan.web --target wasm32-unknown-unknown --emit cdylib -o apps/web/web/surface.wasm
           python3 scripts/ci/package-release.py binary "$RELEASE_VERSION" linux-x64-baseline target/arahkan-daemon-baseline dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -158,6 +160,7 @@ jobs:
           mkdir -p target dist
           blood build arahkan.daemon.main -o target/arahkan-daemon
           [[ "$(target/arahkan-daemon --version)" == "arahkan-daemon $RELEASE_VERSION" ]]
+          blood build arahkan.web --target wasm32-unknown-unknown --emit cdylib -o apps/web/web/surface.wasm
           python3 scripts/ci/package-release.py binary "$RELEASE_VERSION" linux-arm64 target/arahkan-daemon dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -233,6 +236,7 @@ jobs:
             exit 1
           fi
           [[ "$(target/arahkan-daemon --version)" == "arahkan-daemon $RELEASE_VERSION" ]]
+          blood build arahkan.web --target wasm32-unknown-unknown --emit cdylib -o apps/web/web/surface.wasm
           python3 scripts/ci/package-release.py binary "$RELEASE_VERSION" "$PLATFORM" target/arahkan-daemon dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -268,6 +272,7 @@ jobs:
           mkdir -p target dist
           blood build arahkan.daemon.main -o target/arahkan-daemon
           [[ "$(target/arahkan-daemon --version)" == "arahkan-daemon $RELEASE_VERSION" ]]
+          blood build arahkan.web --target wasm32-unknown-unknown --emit cdylib -o apps/web/web/surface.wasm
           python3 scripts/ci/package-release.py macos "$RELEASE_VERSION" target/arahkan-daemon dist "$RUNNER_TEMP/macos-package"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -351,6 +356,8 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $version -ne "arahkan-daemon $env:RELEASE_VERSION") {
             throw "Unexpected daemon version: $version"
           }
+          blood build arahkan.web --target wasm32-unknown-unknown --emit cdylib -o apps/web/web/surface.wasm
+          if ($LASTEXITCODE -ne 0) { throw "surface.wasm build failed ($LASTEXITCODE)" }
           python scripts/ci/package-release.py binary $env:RELEASE_VERSION windows-x64 target/arahkan-daemon.exe dist
           if ($LASTEXITCODE -ne 0) { throw "portable zip packaging failed ($LASTEXITCODE)" }
       - name: Build WiX installer
@@ -393,10 +400,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Package the Web bundle when the Dashboard exists
+      - uses: ./.github/actions/setup-blood
+        with:
+          save_caches: "false"
+      - name: Build and package the Web bundle
         run: |
           set -euo pipefail
           mkdir -p dist
+          blood build arahkan.web --target wasm32-unknown-unknown --emit cdylib -o apps/web/web/surface.wasm
           python3 scripts/ci/package-release.py web "$RELEASE_VERSION" apps/web/web dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: hashFiles('dist/*') != ''
@@ -514,8 +525,8 @@ jobs:
           set -euo pipefail
           context="$RUNNER_TEMP/container-context"
           mkdir -p "$context/amd64" "$context/arm64"
-          tar -xzf "dist/arahkan-$RELEASE_VERSION-linux-x64-musl.tar.gz" -C "$context/amd64" arahkan-daemon
-          tar -xzf "dist/arahkan-$RELEASE_VERSION-linux-arm64-musl.tar.gz" -C "$context/arm64" arahkan-daemon
+          tar -xzf "dist/arahkan-$RELEASE_VERSION-linux-x64-musl.tar.gz" -C "$context/amd64" arahkan-daemon web
+          tar -xzf "dist/arahkan-$RELEASE_VERSION-linux-arm64-musl.tar.gz" -C "$context/arm64" arahkan-daemon web
           cp distribution/container/Dockerfile "$context/Dockerfile"
           cp LICENSE "$context/LICENSE"
           cp /etc/ssl/certs/ca-certificates.crt "$context/ca-certificates.crt"

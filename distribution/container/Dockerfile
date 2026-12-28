@@ -4,6 +4,7 @@
 FROM scratch
 ARG TARGETARCH
 COPY ${TARGETARCH}/arahkan-daemon /usr/local/bin/arahkan-daemon
+COPY ${TARGETARCH}/web /usr/local/bin/web
 COPY ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY LICENSE /LICENSE
 ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
