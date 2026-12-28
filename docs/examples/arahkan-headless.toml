@@ -1,0 +1,28 @@
+# Headless server deployment (see docs/headless.md).
+# Set ARAHKAN_ADMIN_TOKEN, ARAHKAN_INFERENCE_TOKEN, and OPENAI_API_KEY in
+# the environment, or switch the references to file:/run/secrets/... .
+[gateway]
+host = "0.0.0.0"
+port = 8787
+control_secret_ref = "env:ARAHKAN_ADMIN_TOKEN"
+inference_secret_ref = "env:ARAHKAN_INFERENCE_TOKEN"
+tls_cert_path = "/etc/arahkan/tls/tls.crt"
+tls_key_path = "/etc/arahkan/tls/tls.key"
+
+# Remote Control Plane over the same TLS material. Omit this section (or
+# keep host on 127.0.0.1) to keep the Control Plane loopback-only.
+[control_plane]
+host = "0.0.0.0"
+port = 8788
+
+[[accounts]]
+id = "openai-main"
+provider = "openai"
+secret_ref = "env:OPENAI_API_KEY"
+
+[[routes]]
+name = "chat"
+
+[[routes.targets]]
+account = "openai-main"
+model = "gpt-6-luna"

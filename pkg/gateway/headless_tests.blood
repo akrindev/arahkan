@@ -1,0 +1,57 @@
+namespace arahkan.gateway
+
+@tag("native")
+test "TLS proxy splices decrypted bytes to the loopback listener and back" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks,
+        TlsTransport.Memory(MemoryTlsPolicy {}),
+    } {
+        // Loopback echo target standing in for the internal BoundServer.
+        let (echo_listener, echo_port) = open_loopback_pair_listener()?
+        let raw_echo = std.os.into_raw(move echo_listener)
+        let (client_fd, proxy_fd) = open_loopback_pair()?
+        scope {
+            let echo_task = fork {
+                let listener = std.os.from_raw(raw_echo)
+                let accepted = try std.sys.Net.accept(listener)
+                std.sys.Net.close_quiet(move listener)
+                match move accepted {
+                    .Ok(peer) => {
+                        let buf = std.bytes.Bytes.new()
+                        let read_ok = (try std.sys.Net.recv_upto(peer, mut buf, 4096)).is_ok()
+                        let sent = read_ok && (try std.sys.Net.send(peer, buf.view_of())).is_ok()
+                        std.sys.Net.close_quiet(move peer)
+                        sent
+                    }
+                    .Err(_) => false
+                }
+            }
+            let raw_proxy = std.os.into_raw(move proxy_fd)
+            let proxy_task = fork {
+                proxy_tls_connection(
+                    std.os.from_raw(raw_proxy), echo_port,
+                    std.bytes.of_str("cert"), std.bytes.of_str("key"),
+                )
+            }
+            let sent = (try std.sys.Net.send(client_fd, std.bytes.of_str("GET /health HTTP/1.1\r\n\r\n"))).is_ok()
+            let buf = std.bytes.Bytes.new()
+            let received = try std.sys.Net.recv_upto(client_fd, mut buf, 4096)
+            std.sys.Net.close_quiet(move client_fd)
+            assert sent
+            assert received == .Ok(24)
+            assert (buf.to_str() ?? "") == "GET /health HTTP/1.1\r\n\r\n"
+            assert std.tasks.Task.join_ok(move proxy_task)
+            assert std.tasks.Task.join_ok(move echo_task)
+        }
+    }
+}
+
+priv fn open_loopback_pair_listener() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 },
+        std.sys.ListenOptions { backlog: 4 },
+    )?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    (move listener, port)
+}

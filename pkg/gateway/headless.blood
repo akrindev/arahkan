@@ -1,0 +1,220 @@
+namespace arahkan.gateway
+
+// Inbound HTTPS for headless deployments. The public listener terminates TLS
+// through TlsTransport server mode (rustls-ffi) and splices plaintext to the
+// internal loopback BoundServer, so the Control Plane and inference
+// listeners themselves never bind a non-loopback plaintext socket. This
+// preserves the fail-closed loopback boundary from the Control Plane slice:
+// remote access exists only behind TLS plus bearer authentication.
+
+priv const TLS_PROXY_CHUNK_BYTES: u64 = 16 * 1024
+priv const TLS_PROXY_SLICE_NS: u64 = 50_000_000
+priv const TLS_HANDSHAKE_TIMEOUT_NS: u64 = 10_000_000_000
+pub const TLS_PROXY_MAX_CONNECTIONS: u64 = 256
+
+priv fn send_all_plain(
+    fd: std.os.Fd,
+    data: [u8],
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.with_capacity(data.len())
+    bytes.push_bytes(data)
+    let offset: u64 = 0
+    while offset < bytes.len() {
+        match try std.sys.Net.send_from(fd, bytes, offset) {
+            .Ok(n) if n > 0 => { offset += n }
+            .Ok(_) => fail std.sys.IoError { kind: .BrokenPipe, path: "" }
+            .Err(err) if err.kind is .WouldBlock => {
+                let poll = std.sys.Poll.open()?
+                defer { std.sys.Poll.close(mut poll) ?? () }
+                std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))?
+                let events: Vec<std.sys.PollEvent> = []
+                let deadline = std.sys.Clock.now() + TLS_PROXY_SLICE_NS * 20
+                match http.poll.wait_until(mut poll, mut events, .Some(deadline))? {
+                    .Ready => ()
+                    .TimedOut => fail std.sys.IoError { kind: .TimedOut, path: "" }
+                    .Cancelled => fail std.sys.IoError { kind: .Other { code: std.os.EINTR }, path: "" }
+                }
+            }
+            .Err(err) => fail err
+        }
+    }
+}
+
+// Handles one inbound TLS connection: handshake, connect to the loopback
+// target, then splice both directions on this task with short TLS read
+// deadline slices so neither direction can starve the other. Returns false
+// when the handshake or target connection fails; the socket is always
+// closed and plaintext is never served as a fallback.
+pub fn proxy_tls_connection(
+    move fd: std.os.Fd,
+    target_port: u16,
+    cert_pem: [u8],
+    key_pem: [u8],
+) -> bool needs { TlsTransport, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let handshake_deadline = std.sys.Clock.now() + TLS_HANDSHAKE_TIMEOUT_NS
+    let session = match try TlsTransport.accept(move fd, cert_pem, key_pem, .Some(handshake_deadline)) {
+        .Ok(accepted) => move accepted
+        .Err(_) => return false
+    }
+    let target = match try std.sys.Net.connect(
+        std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: target_port },
+        .Some(std.os.Timespec { sec: 5, nsec: 0 }),
+    ) {
+        .Ok(connected) => move connected
+        .Err(_) => {
+            TlsTransport.close(move session)
+            return false
+        }
+    }
+    defer std.sys.Net.close_quiet(move target)
+    defer TlsTransport.close(move session)
+    if (try std.sys.Net.set_nonblocking(target, true)).is_err() {
+        return false
+    }
+    let from_client = std.bytes.Bytes.with_capacity(TLS_PROXY_CHUNK_BYTES)
+    let from_target = std.bytes.Bytes.with_capacity(TLS_PROXY_CHUNK_BYTES)
+    loop {
+        // Client -> target, bounded by a short deadline slice.
+        if (try session.use_deadline(std.sys.Clock.now() + TLS_PROXY_SLICE_NS)).is_err() {
+            return false
+        }
+        from_client.clear()
+        match try TlsTransport.read(mut session, mut from_client, TLS_PROXY_CHUNK_BYTES) {
+            .Ok(0) => return true
+            .Ok(_) => {
+                if (try send_all_plain(target, from_client.view_of())).is_err() {
+                    return false
+                }
+            }
+            .Err(.TimedOut) => ()
+            .Err(_) => return false
+        }
+        // Target -> client, nonblocking.
+        from_target.clear()
+        match try std.sys.Net.recv_upto(target, mut from_target, TLS_PROXY_CHUNK_BYTES) {
+            .Ok(0) => return true
+            .Ok(_) => {
+                if (try session.use_deadline(std.sys.Clock.now() + TLS_HANDSHAKE_TIMEOUT_NS)).is_err() {
+                    return false
+                }
+                if (try TlsTransport.write_all(mut session, from_target.view_of())).is_err() {
+                    return false
+                }
+            }
+            .Err(err) if err.kind is .WouldBlock => ()
+            .Err(_) => return false
+        }
+    }
+}
+
+// Accept loop for one public TLS listener. Runs until the stop receiver
+// closes or receives, spawning one task per connection up to a fixed cap;
+// connections past the cap are refused immediately rather than queued
+// without bound.
+pub struct TlsProxyMaterial {
+    pub cert_pem: Vec<u8>
+    pub key_pem: Vec<u8>
+}
+
+pub fn new_tls_proxy_material(
+    move cert_pem: Vec<u8>,
+    move key_pem: Vec<u8>,
+) -> std.sync.Shared<std.sync.Mutex<TlsProxyMaterial>> {
+    std.sync.Shared.new_mutex(TlsProxyMaterial { cert_pem, key_pem })
+}
+
+pub fn release_tls_proxy_material(
+    move material: std.sync.Shared<std.sync.Mutex<TlsProxyMaterial>>,
+) {
+    std.sync.Shared.release_mutex_with<TlsProxyMaterial>(move material, { move held =>
+        arahkan.domain.zeroize_bytes(mut held.key_pem)
+    })
+}
+
+pub fn run_tls_proxy(
+    move listener: std.os.Fd,
+    target_port: u16,
+    move material: std.sync.Shared<std.sync.Mutex<TlsProxyMaterial>>,
+    move stop: std.sync.Receiver<()>,
+) -> bool needs { TlsTransport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    defer std.sys.Net.close_quiet(move listener)
+    defer std.sync.Receiver.release(move stop)
+    defer release_tls_proxy_material(move material)
+    if (try std.sys.Net.set_nonblocking(listener, true)).is_err() {
+        return false
+    }
+    let active = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex(move active)
+    scope {
+        let connection_tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let accept_failed = false
+        loop {
+            match stop.recv_timeout(TLS_PROXY_SLICE_NS) {
+                .Ok(()) | .Err(.Closed) => break
+                .Err(.Timeout) => ()
+            }
+            let peer_opt: Option<std.os.Fd> = try {
+                .Some(std.sys.Net.accept(listener)?)
+            } catch {
+                err => {
+                    if err.kind is .WouldBlock {
+                        .None
+                    } else {
+                        accept_failed = true
+                        .None
+                    }
+                }
+            }
+            let .Some(peer) = move peer_opt else {
+                if accept_failed { break }
+                continue
+            }
+            let admitted = std.sync.Shared.with_mutex<u64, bool>(active, { mut count =>
+                if count >= TLS_PROXY_MAX_CONNECTIONS {
+                    false
+                } else {
+                    count += 1
+                    true
+                }
+            })
+            if !admitted {
+                std.sys.Net.close_quiet(move peer)
+                continue
+            }
+            let raw_peer = std.os.into_raw(move peer)
+            let task = fork {
+                let counter = active.share()
+                let held_material = material.share()
+                let (cert, key) = std.sync.Shared.with_mutex<TlsProxyMaterial, (Vec<u8>, Vec<u8>)>(held_material, { held =>
+                    (held.cert_pem.clone(), held.key_pem.clone())
+                })
+                release_tls_proxy_material(move held_material)
+                let _ok = proxy_tls_connection(std.os.from_raw(raw_peer), target_port, cert, key)
+                arahkan.domain.zeroize_bytes(mut key)
+                std.sync.Shared.with_mutex<u64, ()>(counter, { mut count =>
+                    if count > 0 { count -= 1 }
+                })
+                std.sync.Shared.release_mutex(move counter)
+            }
+            Vec.push_linear(mut connection_tasks, move task)
+        }
+        Vec.drain_with(move connection_tasks, { move task => std.tasks.Task.join_ok(move task) })
+        if accept_failed {
+            return false
+        }
+    }
+    true
+}
+
+// Binds one public inbound TLS listener. Host syntax is validated at config
+// parse time, so address errors surface as IoError here.
+pub fn bind_tls_listener(host: str, port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = try {
+        arahkan.domain.parse_bind_ipv4(host)?
+    } catch {
+        arahkan.domain.ConfigError { .. } => {
+            fail std.sys.IoError { kind: .Invalid, path: host.clone() }
+        }
+    }
+    http.listen_on(addr, port)?
+}

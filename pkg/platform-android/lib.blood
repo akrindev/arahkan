@@ -1,0 +1,38 @@
+namespace arahkan.platform_android
+
+// Isolated Android library seam (ADR 0007/0008). The Kotlin host and the
+// AndroidKeyStore adapter arrive with the Android application; this pure
+// package is the cross-compiled cdylib entry that CI builds for
+// arm64-v8a today so target, ABI, and 16 KiB page alignment regressions
+// surface before the host shell exists. It holds no secrets and requests
+// no capabilities.
+
+pub const ANDROID_ABI: str = "arm64-v8a"
+pub const ANDROID_MIN_API: u32 = 28
+pub const ANDROID_PAGE_ALIGNMENT: u64 = 16384
+
+pub fn seam_version() -> str {
+    arahkan.domain.VERSION.clone()
+}
+
+pub fn supports_page_size(page_size: u64) -> bool {
+    page_size == 4096 || page_size == ANDROID_PAGE_ALIGNMENT
+}
+
+// C ABI surface for the Kotlin host. Blood cdylib builds root at the
+// package and require @export functions; without them the Android CI
+// seam cannot link libarahkan.so at all.
+@export("arahkan_android_min_api")
+pub fn android_min_api() -> u32 {
+    ANDROID_MIN_API
+}
+
+@export("arahkan_android_page_alignment")
+pub fn android_page_alignment() -> u64 {
+    ANDROID_PAGE_ALIGNMENT
+}
+
+@export("arahkan_android_supports_page_size")
+pub fn android_supports_page_size(page_size: u64) -> bool {
+    supports_page_size(page_size)
+}

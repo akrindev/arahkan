@@ -92,6 +92,9 @@ pub fn load_env_and_file_env_secrets(
     if config.control_secret_ref is .Some(control_ref) {
         let _ = refs.insert(control_ref.clone())
     }
+    if config.inference_secret_ref is .Some(inference_ref) {
+        let _ = refs.insert(inference_ref.clone())
+    }
     for acct in config.accounts {
         if acct.enabled {
             let _ = refs.insert(acct.secret_ref.clone())

@@ -129,6 +129,7 @@ test "SecretStore.Platform resolves env:, *_FILE, file: fail-closed and zeroizes
         let toml_doc = r#"
 [gateway]
 control_secret_ref = "env:ARAHKAN_CONTROL_TEST"
+inference_secret_ref = "env:ARAHKAN_INFERENCE_TEST"
 
 [[providers]]
 id = "openai"
@@ -148,6 +149,7 @@ secret_ref = "env:ARAHKAN_FILE_ENV"
 "#
         let cfg = arahkan.domain.parse_config(toml_doc)?
         std.sys.Env.TestControl.set("ARAHKAN_CONTROL_TEST", "test-control-token")
+        std.sys.Env.TestControl.set("ARAHKAN_INFERENCE_TEST", "test-inference-token")
         std.sys.Env.TestControl.set("ARAHKAN_DIRECT_ENV", "sk-direct-env")
         std.sys.Env.TestControl.set("ARAHKAN_FILE_ENV_FILE", env_file_path)
 
@@ -157,6 +159,11 @@ secret_ref = "env:ARAHKAN_FILE_ENV"
                 let control = arahkan.gateway.SecretStore.get("env:ARAHKAN_CONTROL_TEST")?
                 defer arahkan.domain.SecretBytes.zeroize(move control)
                 assert control.to_str()? == "test-control-token"
+            }
+            {
+                let inference = arahkan.gateway.SecretStore.get("env:ARAHKAN_INFERENCE_TEST")?
+                defer arahkan.domain.SecretBytes.zeroize(move inference)
+                assert inference.to_str()? == "test-inference-token"
             }
             {
                 let s1 = arahkan.gateway.SecretStore.get("env:ARAHKAN_DIRECT_ENV")?

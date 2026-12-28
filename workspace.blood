@@ -10,6 +10,7 @@ Workspace {
         "pkg/tls-ffi"
         "pkg/platform-security-desktop"
         "pkg/ui-shared"
+        "pkg/platform-android"
         "apps/daemon"
         "apps/web"
     ]

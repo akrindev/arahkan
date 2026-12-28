@@ -32,6 +32,88 @@ priv fn parse_config_option(args: Vec<str>) -> (Option<str>, Vec<str>) fails { C
     (move config_path, move remaining)
 }
 
+// Startup options resolved once in main: headless fail-closed mode,
+// API-only deployment, and inbound TLS material read from
+// gateway.tls_cert_path / gateway.tls_key_path. The private key bytes are
+// zeroized by the caller after serving stops.
+priv struct DaemonOptions {
+    priv headless: bool = false
+    priv no_web_ui: bool = false
+    priv cert_pem: Vec<u8> = []
+    priv key_pem: Vec<u8> = []
+    priv web_root: Option<str> = .None
+}
+
+priv fn parse_daemon_flags(args: Vec<str>) -> (bool, bool, Vec<str>) {
+    let headless = false
+    let no_web_ui = false
+    let remaining: Vec<str> = []
+    for arg in args {
+        if arg == "--headless" {
+            headless = true
+        } else if arg == "--no-web-ui" {
+            no_web_ui = true
+        } else {
+            remaining.push(arg.clone())
+        }
+    }
+    (headless, no_web_ui, move remaining)
+}
+
+priv fn secret_resolves(secret_ref: str) -> Option<Vec<u8>> needs { arahkan.gateway.SecretStore } {
+    match try arahkan.gateway.SecretStore.get(secret_ref) {
+        .Ok(secret) => {
+            let copy = secret.as_bytes().to_vec()
+            arahkan.domain.SecretBytes.zeroize(move secret)
+            if copy.is_empty() {
+                arahkan.domain.zeroize_bytes(mut copy)
+                .None
+            } else {
+                .Some(move copy)
+            }
+        }
+        .Err(_) => .None
+    }
+}
+
+// Headless secrets must resolve at startup, not on first request: admin and
+// inference tokens exist, are non-empty, and differ, and every enabled
+// Upstream Account credential resolves through the explicit backend.
+priv fn headless_secrets_error(config: arahkan.domain.GatewayConfig) -> Option<str> needs { arahkan.gateway.SecretStore } {
+    let .Some(control_ref) = config.control_secret_ref else {
+        return .Some("headless mode requires gateway.control_secret_ref")
+    }
+    let .Some(inference_ref) = config.inference_secret_ref else {
+        return .Some("headless mode requires gateway.inference_secret_ref")
+    }
+    let .Some(control_value) = secret_resolves(control_ref) else {
+        return .Some("headless admin secret gateway.control_secret_ref did not resolve to a non-empty value")
+    }
+    defer arahkan.domain.zeroize_bytes(mut control_value)
+    let .Some(inference_value) = secret_resolves(inference_ref) else {
+        return .Some("headless inference secret gateway.inference_secret_ref did not resolve to a non-empty value")
+    }
+    defer arahkan.domain.zeroize_bytes(mut inference_value)
+    if control_value == inference_value {
+        return .Some("headless admin and inference secrets must have different values")
+    }
+    for account in config.accounts {
+        if !account.enabled { continue }
+        let .Some(value) = secret_resolves(account.secret_ref) else {
+            return .Some("headless Upstream Account secret accounts.${account.id}.secret_ref did not resolve to a non-empty value")
+        }
+        arahkan.domain.zeroize_bytes(mut value)
+        if account.oauth is .Some(oauth) && oauth.client_secret_ref is .Some(client_ref) {
+            let .Some(client_value) = secret_resolves(client_ref) else {
+                return .Some("headless OAuth client secret accounts.${account.id}.oauth.client_secret_ref did not resolve to a non-empty value")
+            }
+            arahkan.domain.zeroize_bytes(mut client_value)
+        }
+    }
+    .None
+}
+
+
 priv fn resolve_config_path(explicit: Option<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { CliError } {
     if explicit.is_some() { return explicit.clone() }
     if std.sys.Env.var("ARAHKAN_CONFIG") is .Some(env_path) {
@@ -250,9 +332,10 @@ priv fn serve_daemon_inner(
     config: arahkan.domain.GatewayConfig,
     feed: arahkan.quota.LimitFeedV1,
     config_path: Option<str>,
-    web_root: Option<str>,
+    options: DaemonOptions,
 ) -> u8 needs {
     arahkan.gateway.UpstreamTransport,
+    arahkan.gateway.TlsTransport,
     arahkan.gateway.SecretStore,
     arahkan.gateway.OAuthCrypto,
     arahkan.gateway.ControlCrypto,
@@ -296,17 +379,63 @@ priv fn serve_daemon_inner(
     let (callback_listener, callback_port) = move callback_binding
     let callback_socket = std.sync.Shared.new_mutex(move callback_listener)
     defer release_callback_socket(move callback_socket)
+    let has_tls = !options.cert_pem.is_empty()
+    let control_remote = !arahkan.domain.is_loopback_bind_host(config.control_plane.host)
+    let control_public = has_tls && (control_remote || config.control_plane.port != 0)
     let result_code: u8 = 0u8
     try {
-        let inference_server = arahkan.gateway.bind_inference_server(host, port)?
-        let control_server = arahkan.gateway.bind_control_server("127.0.0.1", 0) catch {
+        // With inbound TLS the plaintext listeners stay on loopback and the
+        // public sockets are TLS proxies splicing to them; without TLS the
+        // inference listener binds directly and the Control Plane stays
+        // loopback-only.
+        let inference_server = if has_tls {
+            arahkan.gateway.bind_inference_server("127.0.0.1", 0)?
+        } else {
+            arahkan.gateway.bind_inference_server(host, port)?
+        }
+        let inference_internal_port = inference_server.port()
+        let control_internal_port: u16 = if control_public { 0 } else { config.control_plane.port }
+        let control_server = arahkan.gateway.bind_control_server("127.0.0.1", control_internal_port) catch {
             err => {
                 http.BoundServer.close(move inference_server)
                 fail err
             }
         }
         let control_port = control_server.port()
+        let inference_proxy: Option<std.os.Fd> = if has_tls {
+            match try arahkan.gateway.bind_tls_listener(host, port) {
+                .Ok(listener) => .Some(move listener)
+                .Err(err) => {
+                    http.BoundServer.close(move control_server)
+                    http.BoundServer.close(move inference_server)
+                    fail err
+                }
+            }
+        } else {
+            .None
+        }
+        let control_proxy: Option<std.os.Fd> = if control_public {
+            match try arahkan.gateway.bind_tls_listener(config.control_plane.host, config.control_plane.port) {
+                .Ok(listener) => .Some(move listener)
+                .Err(err) => {
+                    if move inference_proxy is .Some(listener) {
+                        std.sys.Net.close_quiet(move listener)
+                    }
+                    http.BoundServer.close(move control_server)
+                    http.BoundServer.close(move inference_server)
+                    fail err
+                }
+            }
+        } else {
+            .None
+        }
         if (try publish_control_discovery(control_port, runtime_path, admin_token)) is .Err(err) {
+            if move inference_proxy is .Some(listener) {
+                std.sys.Net.close_quiet(move listener)
+            }
+            if move control_proxy is .Some(listener) {
+                std.sys.Net.close_quiet(move listener)
+            }
             http.BoundServer.close(move control_server)
             http.BoundServer.close(move inference_server)
             std.sys.Stdio.eprintln("arahkan-daemon: could not publish runtime discovery ($err)")
@@ -323,59 +452,111 @@ priv fn serve_daemon_inner(
             .Some(InferenceListener { server: move inference_server, runtime: move rt }),
         )
         defer release_inference_server(move pending_inference)
+        let tls_material = arahkan.gateway.new_tls_proxy_material(options.cert_pem.clone(), options.key_pem.clone())
+        defer arahkan.gateway.release_tls_proxy_material(move tls_material)
         provide {
             arahkan.gateway.OAuthRuntime.Live(config),
             arahkan.gateway.QuotaRuntime.Live(config, move rt_q, feed),
             arahkan.gateway.OAuthLogin.Live(config, callback_port),
-            arahkan.gateway.ControlPlane.Live(config, admin_token, "http://127.0.0.1:$control_port", config_path, true, web_root.clone()),
+            arahkan.gateway.ControlPlane.Live(config, admin_token, "http://127.0.0.1:$control_port", config_path, true, options.web_root.clone()),
             arahkan.gateway.ControlExchange,
         } {
             let stop_ch: std.sync.Channel<()> = std.sync.Channel.new(1)
             let stop_sink = stop_ch.sink()
+            let proxy_stop_ch: std.sync.Channel<()> = std.sync.Channel.new(1)
+            let proxy_stop_sink = proxy_stop_ch.sink()
             let io_err: Option<std.sys.IoError> = .None
             let conflict_msg: Option<str> = .None
             stop_ch.with_receiver { rx =>
-                scope {
-                    let maint = fork { run_maintenance_loop(rx.share(), config) }
-                    let poller = fork { run_poll_loop(rx.share()) }
-                    let callback = fork { run_callback_listener(callback_socket.share(), rx) }
-                    let inference = fork {
-                        run_inference_listener(pending_inference.share(), stop_control.share(), config)
-                    }
-                    let oauth_tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-                    for index in 0..config.accounts.len() {
-                        let account = config.accounts[index]
-                        if account.oauth.is_some() {
-                            let task = fork { run_oauth_loop(rx.share(), config.accounts[index].id) }
-                            Vec.push_linear(mut oauth_tasks, move task)
+                proxy_stop_ch.with_receiver { proxy_rx =>
+                    scope {
+                        let maint = fork { run_maintenance_loop(rx.share(), config) }
+                        let poller = fork { run_poll_loop(rx.share()) }
+                        let callback = fork { run_callback_listener(callback_socket.share(), rx) }
+                        let inference_proxy_raw: i32 = match move inference_proxy {
+                            .Some(listener) => std.os.into_raw(move listener)
+                            .None => -1
                         }
-                    }
-                    try {
-                        std.sys.Stdio.eprintln("arahkan-daemon: inference listening on http://$host:$port")
-                        std.sys.Stdio.eprintln("arahkan-daemon: Control Plane listening on http://127.0.0.1:$control_port")
-                        arahkan.gateway.serve_bound_server(move control_server, stop_inference)?
-                    } catch {
-                        std.sys.IoError { kind, path } => {
-                            io_err = .Some(std.sys.IoError { kind, path })
+                        let control_proxy_raw: i32 = match move control_proxy {
+                            .Some(listener) => std.os.into_raw(move listener)
+                            .None => -1
                         }
-                        _ => {
-                            std.sys.Stdio.eprintln("arahkan-daemon: could not start or serve the Control Plane")
-                            result_code = 1u8
+                        let control_proxy_stop = proxy_rx.share()
+                        let inference_proxy_task = fork {
+                            if inference_proxy_raw >= 0 {
+                                arahkan.gateway.run_tls_proxy(std.os.from_raw(inference_proxy_raw), inference_internal_port, tls_material.share(), proxy_rx.share())
+                            } else {
+                                true
+                            }
                         }
-                    }
-                    stop_inference.shutdown()
-                    std.sync.Sink.close(stop_sink)
-                    std.sync.Sink.release(move stop_sink)
-                    std.tasks.Task.join_ok(move maint)
-                    std.tasks.Task.join_ok(move poller)
-                    if !std.tasks.Task.join_ok(move inference) { result_code = 1u8 }
-                    Vec.drain_with(move oauth_tasks, { move task => std.tasks.Task.join_ok(move task) })
-                    if !std.tasks.Task.join_ok(move callback) {
-                        conflict_msg = .Some("OAuth callback listener failed")
+                        let control_proxy_task = fork {
+                            if control_proxy_raw >= 0 {
+                                arahkan.gateway.run_tls_proxy(std.os.from_raw(control_proxy_raw), control_port, tls_material.share(), control_proxy_stop.share())
+                            } else {
+                                true
+                            }
+                        }
+                        let inference = fork {
+                            run_inference_listener(pending_inference.share(), stop_control.share(), config)
+                        }
+                        let oauth_tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                        for index in 0..config.accounts.len() {
+                            let account = config.accounts[index]
+                            if account.oauth.is_some() {
+                                let task = fork { run_oauth_loop(rx.share(), config.accounts[index].id) }
+                                Vec.push_linear(mut oauth_tasks, move task)
+                            }
+                        }
+                        try {
+                            let scheme = if has_tls { "https" } else { "http" }
+                            std.sys.Stdio.eprintln("arahkan-daemon: inference listening on $scheme://$host:$port")
+                            if control_public {
+                                std.sys.Stdio.eprintln(
+                                    "arahkan-daemon: Control Plane listening on https://${config.control_plane.host}:${config.control_plane.port}",
+                                )
+                            } else {
+                                std.sys.Stdio.eprintln("arahkan-daemon: Control Plane listening on http://127.0.0.1:$control_port")
+                            }
+                            if options.headless {
+                                std.sys.Stdio.eprintln("arahkan-daemon: headless mode with fail-closed authentication")
+                            }
+                            if options.no_web_ui {
+                                std.sys.Stdio.eprintln("arahkan-daemon: Web UI disabled (--no-web-ui), API only")
+                            }
+                            arahkan.gateway.serve_bound_server(move control_server, stop_inference)?
+                        } catch {
+                            std.sys.IoError { kind, path } => {
+                                io_err = .Some(std.sys.IoError { kind, path })
+                            }
+                            _ => {
+                                std.sys.Stdio.eprintln("arahkan-daemon: could not start or serve the Control Plane")
+                                result_code = 1u8
+                            }
+                        }
+                        stop_inference.shutdown()
+                        std.sync.Sink.close(stop_sink)
+                        std.sync.Sink.release(move stop_sink)
+                        std.sync.Sink.close(proxy_stop_sink)
+                        std.sync.Sink.release(move proxy_stop_sink)
+                        std.tasks.Task.join_ok(move maint)
+                        std.tasks.Task.join_ok(move poller)
+                        if !std.tasks.Task.join_ok(move inference) { result_code = 1u8 }
+                        Vec.drain_with(move oauth_tasks, { move task => std.tasks.Task.join_ok(move task) })
+                        if !std.tasks.Task.join_ok(move callback) {
+                            conflict_msg = .Some("OAuth callback listener failed")
+                        }
+                        if !std.tasks.Task.join_ok(move inference_proxy_task) {
+                            conflict_msg = .Some("inbound TLS inference listener failed")
+                        }
+                        if !std.tasks.Task.join_ok(move control_proxy_task) {
+                            conflict_msg = .Some("inbound TLS Control Plane listener failed")
+                        }
+                        std.sync.Receiver.release(move control_proxy_stop)
                     }
                 }
             }
             std.sync.Channel.release(move stop_ch)
+            std.sync.Channel.release(move proxy_stop_ch)
             if io_err is .Some(err) {
                 fail err
             }
@@ -401,9 +582,10 @@ priv fn run_with_widget_sink(
     config: arahkan.domain.GatewayConfig,
     feed: arahkan.quota.LimitFeedV1,
     config_path: Option<str>,
-    web_root: Option<str>,
+    options: DaemonOptions,
 ) -> u8 needs {
     arahkan.gateway.UpstreamTransport,
+    arahkan.gateway.TlsTransport,
     arahkan.gateway.SecretStore,
     arahkan.gateway.OAuthCrypto,
     arahkan.gateway.ControlCrypto,
@@ -424,7 +606,7 @@ priv fn run_with_widget_sink(
         .Some(wp) if !wp.is_empty() => {
             try {
                 provide { arahkan.gateway.WidgetSnapshotSink.File(wp) } {
-                    return serve_daemon_inner(config, feed, config_path, web_root)
+                    return serve_daemon_inner(config, feed, config_path, options)
                 }
             } catch {
                 err => {
@@ -435,7 +617,7 @@ priv fn run_with_widget_sink(
         }
         _ => {
             provide { arahkan.gateway.WidgetSnapshotSink.Noop } {
-                serve_daemon_inner(config, feed, config_path, web_root)
+                serve_daemon_inner(config, feed, config_path, options)
             }
         }
     }
@@ -445,11 +627,12 @@ priv fn run_daemon_in_current_sqlite(
     config: arahkan.domain.GatewayConfig,
     feed: arahkan.quota.LimitFeedV1,
     config_path: Option<str>,
-    web_root: Option<str>,
+    options: DaemonOptions,
 ) -> u8 needs {
     sql.Db,
     sql.sqlite.Sqlite,
     arahkan.gateway.UpstreamTransport,
+    arahkan.gateway.TlsTransport,
     arahkan.gateway.SecretStore,
     arahkan.gateway.OAuthCrypto,
     arahkan.gateway.ControlCrypto,
@@ -476,7 +659,7 @@ priv fn run_daemon_in_current_sqlite(
         scope {
             let writer = fork { try arahkan.ledger.run_sqlite_writer(rx.share()) }
             provide { arahkan.ledger.QuotaStore.Sqlite(move body_sink) } {
-                exit_code = run_with_widget_sink(config, feed, config_path, web_root.clone())
+                exit_code = run_with_widget_sink(config, feed, config_path, options)
             }
             shut_res = try arahkan.ledger.shutdown_writer_sink(shutdown_sink)
             std.sync.Sink.release(move shutdown_sink)
@@ -497,9 +680,10 @@ priv fn run_daemon_server(
     config: arahkan.domain.GatewayConfig,
     feed: arahkan.quota.LimitFeedV1,
     config_path: Option<str>,
-    web_root: Option<str>,
+    options: DaemonOptions,
 ) -> u8 needs {
     arahkan.gateway.UpstreamTransport,
+    arahkan.gateway.TlsTransport,
     arahkan.gateway.SecretStore,
     arahkan.gateway.OAuthCrypto,
     arahkan.gateway.ControlCrypto,
@@ -521,12 +705,12 @@ priv fn run_daemon_server(
             match config.ledger_path {
                 .Some(lp) if !lp.is_empty() => {
                     provide { sql.sqlite.Open(lp, .{}) } {
-                        exit_code = run_daemon_in_current_sqlite(config, feed, config_path, web_root)?
+                        exit_code = run_daemon_in_current_sqlite(config, feed, config_path, options)?
                     }
                 }
                 _ => {
                     provide { sql.sqlite.Memory } {
-                        exit_code = run_daemon_in_current_sqlite(config, feed, config_path, web_root)?
+                        exit_code = run_daemon_in_current_sqlite(config, feed, config_path, options)?
                     }
                 }
             }
@@ -586,9 +770,15 @@ pub fn main() -> u8 {
                 return 1u8
             }
         }
-        let (explicit, command_args) = move launch
-        if command_args.contains("--headless") {
-            std.sys.Stdio.eprintln("arahkan-daemon: headless mode requires inbound TLS support")
+        let (explicit, raw_command_args) = move launch
+        let (headless, no_web_ui, command_args) = parse_daemon_flags(raw_command_args)
+        let is_subcommand = command_args.len() > 0 && (command_args[0] == "pair" || command_args[0] == "ui")
+        if !is_subcommand && command_args.len() > 0 {
+            std.sys.Stdio.eprintln("arahkan-daemon: unknown argument '${command_args[0]}' (expected --headless, --no-web-ui, --config PATH, pair, or ui)")
+            return 1u8
+        }
+        if is_subcommand && (headless || no_web_ui) {
+            std.sys.Stdio.eprintln("arahkan-daemon: --headless and --no-web-ui apply to serving, not to pair or ui")
             return 1u8
         }
         let config_path = try {
@@ -626,8 +816,52 @@ pub fn main() -> u8 {
             .None => arahkan.domain.GatewayConfig.default()
         }
 
+        // Fail-closed startup gates run before any listener binds: a remote
+        // Control Plane requires headless inbound TLS, and headless mode
+        // requires explicit auth plus an explicit secret backend.
+        let has_tls_paths = config.tls_cert_path.is_some() && config.tls_key_path.is_some()
+        if !arahkan.domain.is_loopback_bind_host(config.control_plane.host) && !(headless && has_tls_paths) {
+            std.sys.Stdio.eprintln(
+                "arahkan-daemon: a non-loopback control_plane.host requires --headless with gateway.tls_cert_path and gateway.tls_key_path",
+            )
+            return 1u8
+        }
+        let cert_pem: Vec<u8> = []
+        let key_pem: Vec<u8> = []
+        defer arahkan.domain.zeroize_bytes(mut key_pem)
+        if has_tls_paths {
+            let cert_path = config.tls_cert_path.clone() ?? ""
+            let key_path = config.tls_key_path.clone() ?? ""
+            match try std.sys.Fs.read(cert_path) {
+                .Ok(bytes) => { cert_pem = move bytes }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("arahkan-daemon: could not read gateway.tls_cert_path '$cert_path' ($err)")
+                    return 1u8
+                }
+            }
+            match try std.sys.Fs.read(key_path) {
+                .Ok(bytes) => { key_pem = move bytes }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("arahkan-daemon: could not read gateway.tls_key_path '$key_path' ($err)")
+                    return 1u8
+                }
+            }
+            if cert_pem.is_empty() || key_pem.is_empty() {
+                std.sys.Stdio.eprintln("arahkan-daemon: gateway.tls_cert_path and gateway.tls_key_path must not be empty")
+                return 1u8
+            }
+        }
         let tls_cfg = arahkan.tls_ffi.resolve_tls_config(config)
         let secret_cfg = arahkan.platform_security_desktop.resolve_platform_secret_config(config)
+        if headless {
+            let vault_configured = (secret_cfg.vault_path.is_some() && secret_cfg.vault_key.is_some())
+                || std.os.target() is .MacOs
+                || std.os.target() is .Windows
+            if arahkan.domain.headless_config_error(config, vault_configured) is .Some(message) {
+                std.sys.Stdio.eprintln("arahkan-daemon: $message")
+                return 1u8
+            }
+        }
 
         provide {
             arahkan.tls_ffi.TlsFfi,
@@ -647,6 +881,18 @@ pub fn main() -> u8 {
             if command_args.len() > 0 && (command_args[0] == "pair" || command_args[0] == "ui") {
                 return run_pair_command(command_args, config)
             }
+            if has_tls_paths && !arahkan.tls_ffi.validate_server_pem(cert_pem, key_pem) {
+                std.sys.Stdio.eprintln(
+                    "arahkan-daemon: gateway.tls_cert_path and gateway.tls_key_path are not a valid matching TLS certificate and key pair",
+                )
+                return 1u8
+            }
+            if headless {
+                if headless_secrets_error(config) is .Some(message) {
+                    std.sys.Stdio.eprintln("arahkan-daemon: $message")
+                    return 1u8
+                }
+            }
             let feed = try {
                 arahkan.gateway.load_limit_feed(config)?
             } catch {
@@ -655,7 +901,7 @@ pub fn main() -> u8 {
                     return 1u8
                 }
             }
-            run_daemon_server(config, feed, config_path, resolve_web_root(command_args.contains("--no-web-ui")))
+            run_daemon_server(config, feed, config_path, DaemonOptions { headless, no_web_ui, cert_pem: cert_pem.clone(), key_pem: key_pem.clone(), web_root: resolve_web_root(no_web_ui) })
         }
     }
 }

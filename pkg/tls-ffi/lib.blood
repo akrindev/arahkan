@@ -269,6 +269,22 @@ pub fn drive_handshake_blocking(
     read_negotiated_alpn(conn)
 }
 
+// Startup validation for inbound TLS material: true only when rustls
+// accepts the certificate chain and private key as a matching pair, so a
+// headless Gateway refuses to start instead of failing every handshake.
+pub fn validate_server_pem(cert_pem: [u8], key_pem: [u8]) -> bool needs { TlsFfi } {
+    if cert_pem.is_empty() || key_pem.is_empty() {
+        return false
+    }
+    match TlsFfi.server_config_new(cert_pem, key_pem, 0u8) {
+        .Some(server_cfg) => {
+            TlsFfi.server_config_free(server_cfg)
+            true
+        }
+        .None => false
+    }
+}
+
 pub layer TlsTransport.Rustls(default_cfg: arahkan.gateway.TlsConfig): arahkan.gateway.TlsTransport needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, TlsFfi,
 } {
@@ -311,6 +327,37 @@ pub layer TlsTransport.Rustls(default_cfg: arahkan.gateway.TlsConfig): arahkan.g
             session.use_deadline(deadline_ns) catch { _ => fail .HandshakeFailed }
         }
 
+        let negotiated = drive_handshake_blocking(conn, session)?
+        session.set_alpn(negotiated)
+        session
+    }
+
+    fn accept(
+        move fd: std.os.Fd,
+        cert_pem: [u8],
+        key_pem: [u8],
+        deadline_ns: Option<u64>,
+    ) -> arahkan.gateway.TlsSession fails { arahkan.gateway.TlsError } {
+        if cert_pem.is_empty() || key_pem.is_empty() {
+            std.sys.Net.close_quiet(move fd)
+            fail .NotConfigured
+        }
+        // Inbound HTTP is HTTP/1.1 only; ALPN h2 stays off so clients never
+        // negotiate a protocol the Gateway exchange does not serve inbound.
+        let .Some(server_cfg) = TlsFfi.server_config_new(cert_pem, key_pem, 0u8) else {
+            std.sys.Net.close_quiet(move fd)
+            fail .HandshakeFailed
+        }
+        defer TlsFfi.server_config_free(server_cfg)
+        let .Some(conn) = TlsFfi.conn_new_server(server_cfg) else {
+            std.sys.Net.close_quiet(move fd)
+            fail .HandshakeFailed
+        }
+        let session = arahkan.gateway.TlsSession.from_opaque(conn.raw(), move fd, .None)
+        errdefer free_conn_and_close_fd(move session)
+        if deadline_ns is .Some(deadline) {
+            session.use_deadline(deadline) catch { _ => fail .HandshakeFailed }
+        }
         let negotiated = drive_handshake_blocking(conn, session)?
         session.set_alpn(negotiated)
         session
