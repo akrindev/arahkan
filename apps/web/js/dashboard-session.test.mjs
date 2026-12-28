@@ -1,0 +1,88 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { SessionCustody, SseConnection } from "./dashboard-session.js";
+
+function memoryStorage() {
+  const entries = new Map();
+  return {
+    getItem: (key) => entries.get(key) ?? null,
+    setItem: (key, value) => entries.set(key, value),
+    removeItem: (key) => entries.delete(key),
+    entries,
+  };
+}
+
+test("Lock removes the remembered token even without an in-memory session", () => {
+  const storage = memoryStorage();
+  const custody = new SessionCustody(storage);
+  custody.adopt("token-a", "http://127.0.0.1:8787", true);
+  custody.token = null; // e.g. a pairing fragment superseded the restore
+  custody.lock();
+  assert.equal(storage.entries.size, 0);
+  assert.equal(custody.restore("http://127.0.0.1:8787"), null);
+});
+
+test("A remembered token is bound to its Gateway origin", () => {
+  const storage = memoryStorage();
+  const custody = new SessionCustody(storage);
+  custody.adopt("token-a", "http://127.0.0.1:8787", true);
+
+  const switched = new SessionCustody(storage);
+  assert.equal(switched.restore("https://gateway.example"), null);
+  assert.equal(storage.entries.size, 0, "foreign-origin token must be discarded");
+
+  custody.adopt("token-a", "http://127.0.0.1:8787", true);
+  const restored = new SessionCustody(storage);
+  assert.equal(restored.restore("http://127.0.0.1:8787"), "token-a");
+  assert.equal(restored.token, "token-a");
+});
+
+test("Switching Gateway origin locks and invalidates in-flight work", () => {
+  const storage = memoryStorage();
+  const custody = new SessionCustody(storage);
+  custody.origin = "http://127.0.0.1:8787";
+  custody.adopt("token-a", custody.origin, true);
+  const ticket = custody.ticket();
+
+  assert.equal(custody.switchOrigin("https://gateway.example"), true);
+  assert.equal(custody.token, null);
+  assert.equal(storage.entries.size, 0);
+  assert.equal(custody.isCurrent(ticket), false);
+  assert.equal(custody.switchOrigin("https://gateway.example"), false);
+});
+
+test("Manual reconnect replaces a live stream instead of killing it", async () => {
+  const connection = new SseConnection();
+  const started = [];
+  const run = (signal) =>
+    new Promise((resolve) => {
+      started.push(signal);
+      signal.addEventListener("abort", resolve, { once: true });
+    });
+
+  assert.equal(connection.start(run), true);
+  assert.equal(connection.start(run), false, "second start is a no-op while live");
+  assert.equal(connection.restart(run), true);
+  assert.equal(started.length, 2, "restart must start a replacement stream");
+  assert.equal(started[0].aborted, true);
+  assert.equal(started[1].aborted, false);
+  connection.stop();
+  assert.equal(started[1].aborted, true);
+  await Promise.resolve();
+  assert.equal(connection.active, false);
+});
+
+test("Scheduled reconnect fires once and stop cancels it", async () => {
+  const connection = new SseConnection();
+  let runs = 0;
+  const run = async () => { runs += 1; };
+  assert.equal(connection.schedule(run, 5), true);
+  assert.equal(connection.schedule(run, 5), false);
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(runs, 1);
+  connection.schedule(run, 5);
+  connection.stop();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(runs, 1);
+});

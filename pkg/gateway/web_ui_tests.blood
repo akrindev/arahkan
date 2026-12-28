@@ -5,6 +5,7 @@ test "Web UI asset allowlist maps bundle paths and MIME types fail-closed" {
     assert web_asset_for_path("/index.html") == .Some(("index.html", "text/html; charset=utf-8"))
     assert web_asset_for_path("/arahkan-host.js") == .Some(("arahkan-host.js", "text/javascript; charset=utf-8"))
     assert web_asset_for_path("/styles.css") == .Some(("styles.css", "text/css; charset=utf-8"))
+    assert web_asset_for_path("/dashboard-session.js") == .Some(("dashboard-session.js", "text/javascript; charset=utf-8"))
     assert web_asset_for_path("/surface.wasm") == .Some(("surface.wasm", "application/wasm"))
     assert web_asset_for_path("/ui.wgsl") == .Some(("ui.wgsl", "text/plain; charset=utf-8"))
     assert web_asset_for_path("/../arahkan.toml").is_none()

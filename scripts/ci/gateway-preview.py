@@ -65,7 +65,7 @@ def package(platform: str, binary: Path, output: Path) -> None:
 
     windows = platform == "windows-x64"
     web_bundle = ROOT / "apps/web/web"
-    web_files = ("index.html", "arahkan-host.js", "styles.css", "surface.wasm", "ui.wgsl")
+    web_files = ("index.html", "arahkan-host.js", "dashboard-session.js", "styles.css", "surface.wasm", "ui.wgsl")
     for name in web_files:
         path = web_bundle / name
         if not path.is_file() or path.stat().st_size == 0:

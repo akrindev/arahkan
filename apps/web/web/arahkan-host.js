@@ -4,6 +4,8 @@
 // and pixels. State JSON stays opaque here so a WASM trap can be recovered
 // by re-instantiating the module from the cached state without dropping SSE.
 
+import { SessionCustody, SseConnection } from "./dashboard-session.js";
+
 export const ABI_VERSION = 1;
 
 const STALE_AFTER_MS = 35_000;
@@ -11,7 +13,6 @@ const BACKOFF_MIN_MS = 1_000;
 const BACKOFF_MAX_MS = 30_000;
 const TRAP_LIMIT = 3;
 const TRAP_WINDOW_MS = 60_000;
-const SESSION_KEY = "arahkan.session";
 const ORIGIN_KEY = "arahkan.gateway_origin";
 const THEME_KEY = "arahkan.theme";
 
@@ -21,13 +22,14 @@ const decoder = new TextDecoder();
 let wasm = null; // { instance, exports }
 let state = null; // opaque DashboardState JSON from the bridge
 let view = null;
-let sessionToken = null; // memory by default; sessionStorage only on opt-in
-let gatewayOrigin = sessionStorage.getItem(ORIGIN_KEY) ?? "";
+// Token custody: memory by default, sessionStorage only on opt-in and
+// always bound to the issuing Gateway origin (dashboard-session.js).
+const session = new SessionCustody(sessionStorage);
+session.origin = sessionStorage.getItem(ORIGIN_KEY) ?? "";
+const eventsConnection = new SseConnection();
 let lastEventId = null;
 let lastFrameAt = 0;
 let backoffMs = BACKOFF_MIN_MS;
-let reconnectTimer = null;
-let sseAbort = null;
 let trapTimes = [];
 let loadingGateway = false;
 
@@ -132,12 +134,13 @@ async function drainCommands() {
 async function executeCommand(command) {
   if (command.kind === "lock") return lock(false);
   if (command.kind === "sign_out") return lock(true);
-  if (!sessionToken) return;
-  const token = sessionToken;
+  if (!session.token) return;
+  const ticket = session.ticket();
   const messages = {
     switch_profile: ["switch the Route Profile", "Route Profile switched."],
     toggle_account: ["change the Upstream Account", "Upstream Account updated."],
     submit_credential: ["save the credential", "Credential saved."],
+    enable_privacy_mode: ["enable Privacy Mode", "Privacy Mode enabled."],
   };
   const [action, success] = messages[command.kind] ?? ["apply the change", "Change saved."];
   try {
@@ -145,15 +148,15 @@ async function executeCommand(command) {
       method: command.method,
       body: command.body || undefined,
     });
-    if (sessionToken !== token) return;
+    if (!session.isCurrent(ticket)) return;
     if (!response.ok) {
       showBanner(`Could not ${action}. The Gateway returned HTTP ${response.status}.`);
       return;
     }
     await refreshState();
-    if (sessionToken === token) showFeedback(success);
+    if (session.isCurrent(ticket)) showFeedback(success);
   } catch {
-    if (sessionToken === token) showBanner("The Gateway connection dropped before confirming the change.");
+    if (session.isCurrent(ticket)) showBanner("The Gateway connection dropped before confirming the change.");
   }
 }
 
@@ -161,66 +164,67 @@ async function executeCommand(command) {
 
 function api(path, options = {}) {
   const headers = { ...(options.headers ?? {}) };
-  if (sessionToken) headers.Authorization = `Bearer ${sessionToken}`;
+  if (session.token) headers.Authorization = `Bearer ${session.token}`;
   if (options.body) headers["Content-Type"] = "application/json";
-  return fetch(`${gatewayOrigin}${path}`, { ...options, headers });
+  return fetch(`${session.origin}${path}`, { ...options, headers });
 }
 
 async function refreshState() {
-  if (!sessionToken) return;
-  const token = sessionToken;
-  const origin = gatewayOrigin;
+  if (!session.token) return;
+  const ticket = session.ticket();
   const now = Date.now();
   const [snapshot, config, profile] = await Promise.all([
     api("/api/v1/snapshot").then((r) => (r.ok ? r.json() : null)).catch(() => null),
     api("/api/v1/config").then((r) => (r.ok ? r.json() : null)).catch(() => null),
     api("/api/v1/profile").then((r) => (r.ok ? r.json() : null)).catch(() => null),
   ]);
-  if (token !== sessionToken || origin !== gatewayOrigin) return;
+  if (!session.isCurrent(ticket)) return;
   // Apply the snapshot before the other envelopes advance the shared sequence.
   if (snapshot) await push({ type: "snapshot", snapshot, now_ms: now });
-  if (token !== sessionToken || origin !== gatewayOrigin) return;
+  if (!session.isCurrent(ticket)) return;
   if (config) await push({ type: "config", config, now_ms: now });
-  if (token !== sessionToken || origin !== gatewayOrigin) return;
+  if (!session.isCurrent(ticket)) return;
   if (profile) await push({ type: "profile", profile_response: profile });
 }
 
 // ---------- SSE over fetch() ----------
 
 function scheduleReconnect() {
-  if (reconnectTimer || !sessionToken) return;
+  if (!session.token) return;
   const jitter = Math.random() * 0.5 + 0.75; // 0.75x..1.25x
   const delay = Math.min(backoffMs * jitter, BACKOFF_MAX_MS);
   backoffMs = Math.min(backoffMs * 2, BACKOFF_MAX_MS);
-  reconnectTimer = setTimeout(() => {
-    reconnectTimer = null;
-    connectEvents();
-  }, delay);
+  eventsConnection.schedule(connectEvents, delay);
 }
 
 function reconnectNow() {
-  if (reconnectTimer) clearTimeout(reconnectTimer);
-  reconnectTimer = null;
+  if (!session.token) return;
   backoffMs = BACKOFF_MIN_MS;
-  sseAbort?.abort();
-  connectEvents();
+  // Restart replaces the live stream; aborting without clearing the
+  // slot first would leave the guard in start() refusing every
+  // replacement and kill SSE until reload.
+  eventsConnection.restart(runEvents);
 }
 
-async function connectEvents() {
-  if (!sessionToken || sseAbort) return;
-  const abort = new AbortController();
-  sseAbort = abort;
+function connectEvents() {
+  if (!session.token) return;
+  eventsConnection.start(runEvents);
+}
+
+
+async function runEvents(signal) {
+  const ticket = session.ticket();
   loadingGateway = !view?.last_sync_ms;
   const connection = loadingGateway ? "connecting" : "reconnecting";
   await push({ type: "connection", state: connection, now_ms: Date.now() });
   try {
-    const headers = { Authorization: `Bearer ${sessionToken}` };
+    const headers = { Authorization: `Bearer ${ticket.token}` };
     if (lastEventId) headers["Last-Event-ID"] = lastEventId;
-    const response = await fetch(`${gatewayOrigin}/api/v1/events`, {
+    const response = await fetch(`${ticket.origin}/api/v1/events`, {
       headers,
-      signal: abort.signal,
+      signal,
     });
-    if (abort.signal.aborted) return;
+    if (signal.aborted || !session.isCurrent(ticket)) return;
     if (response.status === 401) {
       await lock(true);
       showBanner("Session expired. Pair this browser again.");
@@ -231,7 +235,7 @@ async function connectEvents() {
     lastFrameAt = Date.now();
     await push({ type: "connection", state: "connected", now_ms: Date.now() });
     await refreshState();
-    if (abort.signal.aborted) return;
+    if (signal.aborted || !session.isCurrent(ticket)) return;
     loadingGateway = false;
     render();
     const reader = response.body.getReader();
@@ -239,12 +243,12 @@ async function connectEvents() {
     let buffer = "";
     for (;;) {
       const { done, value } = await reader.read();
-      if (abort.signal.aborted) return;
+      if (signal.aborted || !session.isCurrent(ticket)) return;
       if (done) break;
       lastFrameAt = Date.now();
       buffer += streamDecoder.decode(value, { stream: true });
       let split;
-      while (!abort.signal.aborted && (split = buffer.indexOf("\n\n")) >= 0) {
+      while (!signal.aborted && (split = buffer.indexOf("\n\n")) >= 0) {
         const frame = buffer.slice(0, split);
         buffer = buffer.slice(split + 2);
         await handleFrame(frame);
@@ -252,12 +256,10 @@ async function connectEvents() {
     }
     throw new Error("event stream closed");
   } catch (error) {
-    if (abort.signal.aborted) return;
+    if (signal.aborted || !session.isCurrent(ticket)) return;
     loadingGateway = false;
     await push({ type: "connection", state: "reconnecting", now_ms: Date.now() });
-    scheduleReconnect();
-  } finally {
-    if (sseAbort === abort) sseAbort = null;
+    if (session.isCurrent(ticket)) scheduleReconnect();
   }
 }
 
@@ -289,33 +291,33 @@ async function handleFrame(frame) {
 // ---------- Pairing, lock, sign out ----------
 
 async function exchangePairingCode(code) {
-  const origin = gatewayOrigin;
+  const origin = session.origin;
+  const generation = session.generation;
   const response = await fetch(`${origin}/api/v1/auth/exchange`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ code }),
   });
   if (!response.ok) throw new Error(`pairing exchange: HTTP ${response.status}`);
-  const session = await response.json();
-  if (origin !== gatewayOrigin) return;
-  sessionToken = session.access_token;
-  if ($("remember").checked) sessionStorage.setItem(SESSION_KEY, sessionToken);
-  await push({ type: "set_origin", origin: gatewayOrigin });
+  const sessionReply = await response.json();
+  // A lock or origin switch during the exchange invalidates it; the
+  // new token must not resurrect a session the user just closed.
+  if (generation !== session.generation || origin !== session.origin) return;
+  session.adopt(sessionReply.access_token, origin, $("remember").checked);
+  await push({ type: "set_origin", origin: session.origin });
   connectEvents();
 }
 
 async function lock(signOut) {
-  const logout = signOut && sessionToken
+  const logout = signOut && session.token
     ? api("/api/v1/auth/logout", { method: "POST" }).catch(() => null)
     : null;
-  sessionStorage.removeItem(SESSION_KEY);
-  sessionToken = null;
+  // Always clears the remembered token, even when none is held in
+  // memory, and invalidates every in-flight request from this session.
+  session.lock();
   loadingGateway = false;
   lastEventId = null;
-  sseAbort?.abort();
-  sseAbort = null;
-  if (reconnectTimer) clearTimeout(reconnectTimer);
-  reconnectTimer = null;
+  eventsConnection.stop();
   if (view?.connection !== "locked") {
     await push({ type: "lock" });
   }
@@ -352,10 +354,10 @@ const SECTION_DESCRIPTIONS = {
 };
 const GROUPS = {
   overview: [["Upstream quota", ["meter", "alert", "empty"]]],
-  providers: [["Providers", ["provider"]], ["Upstream Accounts", ["account", "credential_form"]]],
-  routes: [["Route Profiles", ["profile"]], ["Routes", ["route", "empty"]]],
-  usage: [["Budget", ["stat", "alert"]], ["Quota Windows", ["meter", "empty"]]],
-  settings: [["Gateway configuration", ["stat", "empty"]]],
+  providers: [["Providers", ["provider"]], ["Upstream Accounts", ["account", "credential_form", "note"]]],
+  routes: [["Route Profiles", ["profile"]], ["Routes", ["route", "empty", "note"]]],
+  usage: [["Budget", ["stat", "alert", "note"]], ["Quota Windows", ["meter", "empty"]]],
+  settings: [["Gateway configuration", ["stat", "empty", "note"]]],
 };
 const STATUS = {
   locked: ["Locked", "lock"],
@@ -473,12 +475,13 @@ function credentialForm(row) {
   input.autocomplete = "new-password";
   input.required = true;
   const label = el("label", null, "New credential for " + row.value);
+  const detail = el("p", "entry-detail", row.detail);
   const button = actionButton("Save", "save");
   button.type = "submit";
-  form.append(label, input, button);
+  form.append(label, detail, input, button);
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (view.read_only) return;
+    if (view.read_only || input.disabled) return;
     const secret = input.value;
     input.value = "";
     if (!secret) return;
@@ -502,7 +505,8 @@ function renderEntry(node, row, index) {
       end.append(el("span", "datum"));
       node.append(description, end);
       if (row.action) {
-        end.append(actionButton("", row.action.split(":")[0], (event) =>
+        const glyph = row.action === "enable_privacy_mode" ? "lock" : row.action.split(":")[0];
+        end.append(actionButton("", glyph, (event) =>
           runAction(event.currentTarget.dataset.action)));
       }
       if (kind === "meter") {
@@ -534,7 +538,9 @@ function renderEntry(node, row, index) {
   if (meter) meter.value = row.percent;
   const button = node.querySelector("button");
   if (button) {
-    const label = kind === "profile" ? "Switch" : row.action.endsWith(":true") ? "Enable" : "Disable";
+    const label = kind === "profile" ? "Switch"
+      : row.action === "enable_privacy_mode" ? "Enable"
+      : row.action.endsWith(":true") ? "Enable" : "Disable";
     if (button.lastChild.textContent !== label) button.lastChild.textContent = label;
     button.setAttribute("aria-label", label + " " + row.label);
     button.dataset.action = row.action;
@@ -663,6 +669,10 @@ async function runAction(action) {
     $("pair-code").focus();
     return;
   }
+  if (action === "enable_privacy_mode") {
+    await push({ type: "enable_privacy_mode" });
+    return;
+  }
   const [kind, a, b] = action.split(":");
   if (kind === "switch_profile") await push({ type: "switch_profile", profile: a });
   else if (kind === "toggle_account") {
@@ -741,9 +751,9 @@ async function boot() {
     actionButton("Lock", "lock", () => runAction("lock")),
     actionButton("Sign out", "sign_out", () => runAction("sign_out")),
   );
-  $("gateway-origin").value = gatewayOrigin;
+  $("gateway-origin").value = session.origin;
   await instantiate();
-  await push({ type: "set_origin", origin: gatewayOrigin });
+  await push({ type: "set_origin", origin: session.origin });
   await selectSection();
 
   if (pairCode) {
@@ -753,9 +763,7 @@ async function boot() {
       showBanner("That pairing code was rejected or expired. Run arahkan pair for a new code.");
     }
   } else {
-    const remembered = sessionStorage.getItem(SESSION_KEY);
-    if (remembered) {
-      sessionToken = remembered;
+    if (session.restore(session.origin)) {
       $("remember").checked = true;
       connectEvents();
     }
@@ -781,11 +789,17 @@ async function boot() {
     event.preventDefault();
     showFeedback("");
     const origin = $("gateway-origin").value.trim().replace(/\/$/, "");
-    if (gatewayOrigin !== origin && sessionToken) await lock(false);
-    gatewayOrigin = origin;
-    if (gatewayOrigin) sessionStorage.setItem(ORIGIN_KEY, gatewayOrigin);
+    // Switching origin locks the previous session first, remembered
+    // token included, so it is never sent to the new Gateway.
+    if (session.switchOrigin(origin)) {
+      eventsConnection.stop();
+      lastEventId = null;
+      loadingGateway = false;
+      if (view?.connection !== "locked") await push({ type: "lock" });
+    }
+    if (session.origin) sessionStorage.setItem(ORIGIN_KEY, session.origin);
     else sessionStorage.removeItem(ORIGIN_KEY);
-    await push({ type: "set_origin", origin: gatewayOrigin });
+    await push({ type: "set_origin", origin: session.origin });
     $("origin-details").open = false;
     $("origin-details").querySelector("summary").focus();
     showFeedback("Gateway origin updated.");
@@ -804,7 +818,7 @@ async function boot() {
   });
   setInterval(async () => {
     const now = Date.now();
-    if (sessionToken && lastFrameAt && now - lastFrameAt > STALE_AFTER_MS) {
+    if (session.token && lastFrameAt && now - lastFrameAt > STALE_AFTER_MS) {
       await push({ type: "tick", now_ms: now });
     }
   }, 5_000);

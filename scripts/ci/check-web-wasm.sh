@@ -9,7 +9,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
 
 cmp apps/web/js/arahkan-host.js apps/web/web/arahkan-host.js
+cmp apps/web/js/dashboard-session.js apps/web/web/dashboard-session.js
 node apps/web/js/theme.test.mjs
+node apps/web/js/dashboard-session.test.mjs
 
 OUT="$(mktemp -d)"
 trap 'rm -rf "$OUT"' EXIT

@@ -173,7 +173,7 @@ def package_web(version: str, bundle_dir: Path, output: Path) -> Path:
     issue #32, and a placeholder archive must never ship as the real bundle.
     """
     check_version(version)
-    required = ["surface.wasm", "index.html"]
+    required = ["surface.wasm", "index.html", "arahkan-host.js", "dashboard-session.js", "styles.css"]
     missing = [name for name in required if not (bundle_dir / name).is_file()]
     if missing:
         raise ValueError(
