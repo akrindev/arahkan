@@ -23,10 +23,21 @@
           <File Id="ExampleConfig" Source="$(var.ExampleConfigPath)" Name="arahkan.toml.example" />
           <File Id="LicenseFile" Source="$(var.LicensePath)" Name="LICENSE" />
         </Component>
+        <Directory Id="WebFolder" Name="web">
+          <Component Id="WebBundleComponent" Guid="7c3d5a91-2e64-4b8f-9a17-5d0e6c4f2b83">
+            <File Id="WebIndex" Source="$(var.WebBundlePath)\index.html" Name="index.html" KeyPath="yes" />
+            <File Id="WebHost" Source="$(var.WebBundlePath)\arahkan-host.js" Name="arahkan-host.js" />
+            <File Id="WebSession" Source="$(var.WebBundlePath)\dashboard-session.js" Name="dashboard-session.js" />
+            <File Id="WebStyles" Source="$(var.WebBundlePath)\styles.css" Name="styles.css" />
+            <File Id="WebSurface" Source="$(var.WebBundlePath)\surface.wasm" Name="surface.wasm" />
+            <File Id="WebWgsl" Source="$(var.WebBundlePath)\ui.wgsl" Name="ui.wgsl" />
+          </Component>
+        </Directory>
       </Directory>
     </StandardDirectory>
     <Feature Id="MainFeature" Title="Arahkan Gateway" Level="1">
       <ComponentRef Id="DaemonComponent" />
+      <ComponentRef Id="WebBundleComponent" />
     </Feature>
   </Package>
 </Wix>

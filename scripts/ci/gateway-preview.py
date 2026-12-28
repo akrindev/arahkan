@@ -129,6 +129,26 @@ def stage_npm(version: str, directory: Path, output: Path) -> None:
     shutil.copyfile(ROOT / "LICENSE", output / "LICENSE")
     shutil.copyfile(ROOT / "README.md", output / "README.md")
 
+    # The Dashboard bundle ships in the npm package beside native/, taken
+    # from the tested preview archive rather than the checkout.
+    with tarfile.open(directory / ARCHIVES["linux-x64"], "r:gz") as bundle:
+        web_members = [
+            member for member in bundle.getmembers()
+            if member.isfile() and member.name.startswith("web/")
+        ]
+        if not web_members:
+            raise ValueError("preview archive carries no Dashboard bundle under web/")
+        for member in web_members:
+            target = output / member.name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            source = bundle.extractfile(member)
+            if source is None:
+                raise ValueError(f"could not extract {member.name} from preview archive")
+            with source, target.open("wb") as out:
+                shutil.copyfileobj(source, out)
+            if target.stat().st_size == 0:
+                raise ValueError(f"empty Dashboard bundle file {member.name}")
+
     for platform, archive in ARCHIVES.items():
         name = "arahkan-daemon.exe" if platform == "windows-x64" else "arahkan-daemon"
         binary = output / "native" / platform / name

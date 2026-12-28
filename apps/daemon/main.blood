@@ -138,15 +138,21 @@ priv fn resolve_config_path(explicit: Option<str>) -> Option<str> needs { std.sy
     .None
 }
 
-// Dashboard bundle root: ARAHKAN_WEB_ROOT wins, then the packaged web/
-// directory, then the in-repo bundle for development. --no-web-ui opts
-// out entirely; a missing bundle leaves GET / as a Control Plane 404.
+// Dashboard bundle root: ARAHKAN_WEB_ROOT wins, then locations relative
+// to the executable (packaged web/ beside the binary, the npm package
+// root, macOS app Resources), then the in-repo bundle for development.
+// --no-web-ui opts out entirely; a missing bundle leaves GET / as a
+// Control Plane 404.
 priv fn resolve_web_root(no_web_ui: bool) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     if no_web_ui { return .None }
     if std.sys.Env.var("ARAHKAN_WEB_ROOT") is .Some(root) {
         if !root.trim_view().is_empty() { return .Some(root) }
     }
-    for candidate in ["web", "apps/web/web"] {
+    let argv0 = match std.os.argv0_bytes() {
+        .Some(bytes) => bytes.to_str() ?? ""
+        .None => ""
+    }
+    for candidate in arahkan.gateway.web_root_candidates(argv0) {
         let exists = (try std.sys.Fs.exists(std.path.join(candidate, "index.html"))).ok() ?? false
         if exists { return .Some(candidate.clone()) }
     }

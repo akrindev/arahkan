@@ -366,6 +366,7 @@ jobs:
             -d "BinaryPath=$((Resolve-Path target/arahkan-daemon.exe).Path)" `
             -d "ExampleConfigPath=$((Resolve-Path docs/examples/arahkan.toml).Path)" `
             -d "LicensePath=$((Resolve-Path LICENSE).Path)" `
+            -d "WebBundlePath=$((Resolve-Path apps/web/web).Path)" `
             -o $msi
           if ($LASTEXITCODE -ne 0) { throw "wix build failed ($LASTEXITCODE)" }
           python scripts/ci/package-release.py sidecar $msi
@@ -396,14 +397,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          if [ -f apps/web/dist/surface.wasm ] && [ -f apps/web/dist/index.html ]; then
-            python3 scripts/ci/package-release.py web "$RELEASE_VERSION" apps/web/dist dist
-          else
-            # The Dashboard bundle arrives with issue #32. A placeholder
-            # archive must never ship as the standalone Web bundle, so the
-            # release proceeds without it and says so loudly.
-            echo "::warning::Standalone Web bundle is absent (issue #32); arahkan-$RELEASE_VERSION-web.tar.gz is not part of this release."
-          fi
+          python3 scripts/ci/package-release.py web "$RELEASE_VERSION" apps/web/web dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: hashFiles('dist/*') != ''
         with:

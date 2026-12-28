@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 
 const { spawn } = require("node:child_process");
-const { constants, copyFileSync } = require("node:fs");
+const { constants, copyFileSync, existsSync } = require("node:fs");
 const { constants: { signals } } = require("node:os");
 const { join } = require("node:path");
 
@@ -31,7 +31,12 @@ function main(args) {
     return;
   }
 
-  const child = spawn(join(__dirname, "native", binary), args, { stdio: "inherit" });
+  const env = { ...process.env };
+  const webRoot = join(__dirname, "web");
+  if (!env.ARAHKAN_WEB_ROOT && existsSync(join(webRoot, "index.html"))) {
+    env.ARAHKAN_WEB_ROOT = webRoot;
+  }
+  const child = spawn(join(__dirname, "native", binary), args, { stdio: "inherit", env });
   // Windows delivers console interrupts directly to the daemon.
   if (process.platform !== "win32") {
     process.on("SIGINT", () => child.kill("SIGINT"));
