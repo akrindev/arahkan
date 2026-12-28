@@ -705,3 +705,81 @@ cost_per_million_micro_usd = 0
     let encoded_again = serialize_config_toml(reparsed)
     assert parse_config(encoded_again)? == parsed
 }
+
+test "headless config carries inbound TLS paths, inference auth, and Control Plane bind" {
+    let cfg = parse_config(r#"
+[gateway]
+host = "0.0.0.0"
+port = 8787
+control_secret_ref = "env:ARAHKAN_ADMIN_TOKEN"
+inference_secret_ref = "file:/run/secrets/arahkan-inference"
+tls_cert_path = "/etc/arahkan/tls.crt"
+tls_key_path = "/etc/arahkan/tls.key"
+
+[control_plane]
+host = "0.0.0.0"
+port = 8788
+
+[[accounts]]
+id = "openai-main"
+provider = "openai"
+secret_ref = "env:OPENAI_API_KEY"
+"#)?
+    assert cfg.inference_secret_ref == .Some("file:/run/secrets/arahkan-inference")
+    assert cfg.tls_cert_path == .Some("/etc/arahkan/tls.crt")
+    assert cfg.tls_key_path == .Some("/etc/arahkan/tls.key")
+    assert cfg.control_plane.host == "0.0.0.0"
+    assert cfg.control_plane.port == 8788
+    assert parse_config(serialize_config_toml(cfg))? == cfg
+    assert headless_config_error(cfg, false) == .None
+    // Defaults stay loopback and ephemeral for local deployments.
+    let local = parse_config("")?
+    assert local.control_plane.host == "127.0.0.1"
+    assert local.control_plane.port == 0
+    assert local.tls_cert_path == .None
+    // Half a TLS pair and blank references never parse.
+    assert (try parse_config("[gateway]\ntls_cert_path = \"/etc/arahkan/tls.crt\"\n")).is_err()
+    assert (try parse_config("[gateway]\ntls_key_path = \"/etc/arahkan/tls.key\"\n")).is_err()
+    assert (try parse_config("[gateway]\ninference_secret_ref = \"  \"\n")).is_err()
+    assert (try parse_config("[control_plane]\nhost = \"example.com\"\n")).is_err()
+    assert (try parse_config("[control_plane]\nport = 70000\n")).is_err()
+}
+
+test "headless startup validation fails closed without explicit auth, secret backend, or TLS" {
+    let base = r#"
+[gateway]
+host = "127.0.0.1"
+port = 8787
+control_secret_ref = "env:ARAHKAN_ADMIN_TOKEN"
+inference_secret_ref = "env:ARAHKAN_INFERENCE_TOKEN"
+
+[[accounts]]
+id = "openai-main"
+provider = "openai"
+secret_ref = "env:OPENAI_API_KEY"
+"#
+    assert headless_config_error(parse_config(base)?, false) == .None
+    // Missing admin or inference auth refuses startup.
+    assert headless_config_error(parse_config(base.replace("control_secret_ref = \"env:ARAHKAN_ADMIN_TOKEN\"\n", ""))?, false).is_some()
+    assert headless_config_error(parse_config(base.replace("inference_secret_ref = \"env:ARAHKAN_INFERENCE_TOKEN\"\n", ""))?, false).is_some()
+    // One shared reference for admin and inference refuses startup.
+    assert headless_config_error(parse_config(base.replace("env:ARAHKAN_INFERENCE_TOKEN", "env:ARAHKAN_ADMIN_TOKEN"))?, false).is_some()
+    // Store references need an explicit headless vault; env/file references do not.
+    let store_refs = base.replace("env:OPENAI_API_KEY", "vault:openai")
+    assert headless_config_error(parse_config(store_refs)?, false).is_some()
+    assert headless_config_error(parse_config(store_refs)?, true) == .None
+    // An enabled account without any secret reference never parses.
+    assert (try parse_config(base.replace("secret_ref = \"env:OPENAI_API_KEY\"\n", ""))).is_err()
+    // Non-loopback binds refuse startup without inbound TLS, on either listener.
+    assert headless_config_error(parse_config(base.replace("host = \"127.0.0.1\"", "host = \"0.0.0.0\""))?, false).is_some()
+    let control_remote = "${base}\n[control_plane]\nhost = \"0.0.0.0\"\nport = 8788\n"
+    assert headless_config_error(parse_config(control_remote)?, false).is_some()
+    let control_tls = base.replace(
+        "inference_secret_ref = \"env:ARAHKAN_INFERENCE_TOKEN\"",
+        "inference_secret_ref = \"env:ARAHKAN_INFERENCE_TOKEN\"\ntls_cert_path = \"/etc/arahkan/tls.crt\"\ntls_key_path = \"/etc/arahkan/tls.key\"",
+    )
+    assert headless_config_error(parse_config("${control_tls}\n[control_plane]\nhost = \"0.0.0.0\"\nport = 8788\n")?, false) == .None
+    // A remote Control Plane needs an explicit port, distinct from inference.
+    assert headless_config_error(parse_config("${control_tls}\n[control_plane]\nhost = \"0.0.0.0\"\n")?, false).is_some()
+    assert headless_config_error(parse_config("${control_tls}\n[control_plane]\nhost = \"0.0.0.0\"\nport = 8787\n")?, false).is_some()
+}

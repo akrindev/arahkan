@@ -194,7 +194,7 @@ priv fn apply_control_settings(
     config.control_plane.allow_private_network = input.allow_private_network ?? config.control_plane.allow_private_network
 }
 
-priv fn allows_control_secret(req: http.Request, loopback_http: bool) -> bool {
+priv fn allows_control_secret(req: http.Request, transport_secure: bool) -> bool {
     let origin = req.header("Origin")
     let raw = req.rx.view_of()
     if (try http.header(raw, req.head, "Origin")) is .Ok(span) {
@@ -207,7 +207,7 @@ priv fn allows_control_secret(req: http.Request, loopback_http: bool) -> bool {
             if (try http.header_in(raw, remaining, "Origin")).is_ok() { return false }
         }
     }
-    arahkan.domain.is_allowed_secret_origin(origin, req.header("Host"), loopback_http)
+    arahkan.domain.is_allowed_secret_origin(origin, req.header("Host"), transport_secure)
 }
 
 // Session writes are limited to the privilege matrix rows a pairing
@@ -279,7 +279,7 @@ priv fn control_edit_response(
     req: http.Request,
     config_path: Option<str>,
     admin: bool,
-    loopback_http: bool,
+    transport_secure: bool,
 ) -> http.Outcome needs { ControlCrypto, QuotaRuntime, SecretStore } {
     let method = req.method()
     if method is .Get || method is .Head {
@@ -367,7 +367,7 @@ priv fn control_edit_response(
                 }
             }
         }
-        if (writes_secret || input.secret_ref.is_some()) && !allows_control_secret(req, loopback_http) {
+        if (writes_secret || input.secret_ref.is_some()) && !allows_control_secret(req, transport_secure) {
             return control_error(403, "insecure_origin", "Secret submissions require a loopback or HTTPS origin")
         }
         if writes_secret {

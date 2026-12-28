@@ -1,0 +1,568 @@
+name: Release
+
+# Stage 0 release pipeline (ADR 0008). Pushes to main run release-please,
+# which maintains the Release PR and, when that PR merges, creates the tag
+# and GitHub Release in this same workflow so artifact jobs can chain off
+# it. Manual dispatch is a dry run by default: publish defaults to false
+# and no job uploads, pushes, or attests anything externally.
+#
+# Trust boundary: every build job runs with contents: read and no publish
+# secrets. The single publish job runs in the protected `release`
+# environment, verifies SHA-256 digests of every artifact before upload,
+# and only then publishes assets, the container image, and attestations.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish artifacts, container image, and attestations
+        type: boolean
+        default: false
+      version:
+        description: Version override for dry runs (defaults to pkg/domain/version.blood)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    name: release-please
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      release_created: ${{ steps.release.outputs.releases_created || steps.release.outputs.release_created }}
+    steps:
+      - uses: googleapis/release-please-action@668c1de704f17c706ec89857d41bc761a4835d9a # v5.0.2
+        id: release
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  prepare:
+    name: Resolve release version and publish gate
+    needs: [release-please]
+    if: always() && !cancelled() && (needs.release-please.result == 'success' || needs.release-please.result == 'skipped')
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      publish: ${{ steps.resolve.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: pkg/domain/version.blood
+
+      - id: resolve
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          INPUT_VERSION: ${{ inputs.version }}
+          RELEASE_CREATED: ${{ needs.release-please.outputs.release_created }}
+        run: |
+          set -euo pipefail
+          version="${INPUT_VERSION:-}"
+          if [ -z "$version" ]; then
+            version=$(sed -nE 's/^pub const VERSION: str = "([^"]+)" \/\/ x-release-please-version$/\1/p' pkg/domain/version.blood)
+          fi
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::Invalid release version '$version'"
+            exit 1
+          fi
+          publish=false
+          if [ "$EVENT" = "workflow_dispatch" ] && [ "$INPUT_PUBLISH" = "true" ]; then
+            publish=true
+          elif [ "$EVENT" = "push" ] && [ "$RELEASE_CREATED" = "true" ]; then
+            publish=true
+          fi
+          {
+            echo "version=$version"
+            echo "publish=$publish"
+          } >> "$GITHUB_OUTPUT"
+          echo "version=$version publish=$publish"
+
+  build-linux-x64:
+    name: Linux x64 and x64-baseline glibc tarballs
+    needs: [prepare]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+        with:
+          save_caches: "false"
+      - name: Build arahkan-tls-ffi static archive
+        run: bash scripts/build-tls-ffi.sh
+      - name: Build and package linux-x64 and linux-x64-baseline
+        run: |
+          set -euo pipefail
+          mkdir -p target dist
+          blood build arahkan.daemon.main -o target/arahkan-daemon
+          [[ "$(target/arahkan-daemon --version)" == "arahkan-daemon $RELEASE_VERSION" ]]
+          python3 scripts/ci/package-release.py binary "$RELEASE_VERSION" linux-x64 target/arahkan-daemon dist
+          BLOOD_CPU=generic blood build arahkan.daemon.main -o target/arahkan-daemon-baseline
+          [[ "$(target/arahkan-daemon-baseline --version)" == "arahkan-daemon $RELEASE_VERSION" ]]
+          python3 scripts/ci/package-release.py binary "$RELEASE_VERSION" linux-x64-baseline target/arahkan-daemon-baseline dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-linux-x64
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  build-linux-arm64:
+    name: Linux arm64 glibc tarball
+    needs: [prepare]
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+        with:
+          save_caches: "false"
+      - name: Build arahkan-tls-ffi static archive
+        run: bash scripts/build-tls-ffi.sh
+      - name: Build and package linux-arm64
+        run: |
+          set -euo pipefail
+          mkdir -p target dist
+          blood build arahkan.daemon.main -o target/arahkan-daemon
+          [[ "$(target/arahkan-daemon --version)" == "arahkan-daemon $RELEASE_VERSION" ]]
+          python3 scripts/ci/package-release.py binary "$RELEASE_VERSION" linux-arm64 target/arahkan-daemon dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-linux-arm64
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  build-linux-musl:
+    name: Static musl tarball (${{ matrix.platform }})
+    needs: [prepare]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64-musl
+            runner: ubuntu-26.04
+            rust_target: x86_64-unknown-linux-musl
+            blood_target: x86_64-linux-musl
+          - platform: linux-arm64-musl
+            runner: ubuntu-26.04-arm
+            rust_target: aarch64-unknown-linux-musl
+            blood_target: aarch64-linux-musl
+    env:
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+      ARAHKAN_TLS_TARGET: ${{ matrix.rust_target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+        with:
+          save_caches: "false"
+      - name: Install musl toolchain and Rust target
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+          rustup target add "$RUST_TARGET"
+      - name: Build arahkan-tls-ffi static archive for musl
+        env:
+          CC: musl-gcc
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: |
+          set -euo pipefail
+          upper=$(printf '%s' "$RUST_TARGET" | tr 'a-z-' 'A-Z_')
+          export "CARGO_TARGET_${upper}_LINKER=musl-gcc"
+          export "CC_${RUST_TARGET//-/_}=musl-gcc"
+          bash scripts/build-tls-ffi.sh
+      - name: Build, verify static linkage, and package
+        env:
+          BLOOD_TARGET: ${{ matrix.blood_target }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          mkdir -p target dist
+          blood build arahkan.daemon.main --target "$BLOOD_TARGET" -o target/arahkan-daemon
+          file target/arahkan-daemon
+          if readelf -l target/arahkan-daemon | grep -q INTERP; then
+            echo "::error::musl binary has a PT_INTERP segment; expected a static binary"
+            exit 1
+          fi
+          if readelf -d target/arahkan-daemon 2>/dev/null | grep -q NEEDED; then
+            echo "::error::musl binary has DT_NEEDED entries; expected a static binary"
+            exit 1
+          fi
+          [[ "$(target/arahkan-daemon --version)" == "arahkan-daemon $RELEASE_VERSION" ]]
+          python3 scripts/ci/package-release.py binary "$RELEASE_VERSION" "$PLATFORM" target/arahkan-daemon dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  build-macos:
+    name: macOS Arahkan.app, dmg, and CLI tarball
+    needs: [prepare]
+    runs-on: macos-26
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+      BLOOD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+        with:
+          save_caches: "false"
+      - name: Build arahkan-tls-ffi static archive
+        run: bash scripts/build-tls-ffi.sh
+      - name: Build daemon and package ad-hoc signed app bundle
+        run: |
+          set -euo pipefail
+          mkdir -p target dist
+          blood build arahkan.daemon.main -o target/arahkan-daemon
+          [[ "$(target/arahkan-daemon --version)" == "arahkan-daemon $RELEASE_VERSION" ]]
+          python3 scripts/ci/package-release.py macos "$RELEASE_VERSION" target/arahkan-daemon dist "$RUNNER_TEMP/macos-package"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-macos-arm64
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  build-windows:
+    name: Windows portable zip and WiX msi
+    needs: [prepare]
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    env:
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+      BLOOD_WIN_DIRECT_LLD: "1"
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Configure Git LF endings before checkout
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Locate MSVC, Windows 11 SDK, and preinstalled LLVM
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path -LiteralPath $vswhere)) {
+            throw "vswhere.exe not found at $vswhere"
+          }
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ([string]::IsNullOrWhiteSpace($vsPath)) {
+            throw "No Visual Studio installation with VC.Tools.x86.x64 found."
+          }
+          $devShellDll = Join-Path $vsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Import-Module $devShellDll
+          $beforePath = $env:PATH -split ';'
+          Enter-VsDevShell -VsInstallPath $vsPath -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          $afterPath = $env:PATH -split ';'
+          $beforeSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          foreach ($p in $beforePath) { if ($p) { [void]$beforeSet.Add($p) } }
+          foreach ($p in $afterPath) {
+            if ($p -and -not $beforeSet.Contains($p)) {
+              $p | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+          }
+          foreach ($v in @("INCLUDE", "LIB", "LIBPATH", "WindowsSdkDir", "WindowsSDKVersion", "VCToolsInstallDir")) {
+            $val = [System.Environment]::GetEnvironmentVariable($v)
+            if (-not [string]::IsNullOrWhiteSpace($val)) {
+              "$v=$val" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            }
+          }
+          $llvmBin = Join-Path $env:ProgramFiles "LLVM\bin"
+          $clangExe = Join-Path $llvmBin "clang.exe"
+          if (-not (Test-Path -LiteralPath $clangExe)) {
+            throw "Missing preinstalled LLVM tool: $clangExe"
+          }
+          "BLOOD_CC=$clangExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - uses: ./.github/actions/setup-blood
+        with:
+          save_caches: "false"
+      - name: Build arahkan-tls-ffi static archive
+        run: pwsh -File scripts/build-tls-ffi.ps1
+      - name: Build daemon and package portable zip
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path "target", "dist" | Out-Null
+          blood build arahkan.daemon.main -o target/arahkan-daemon.exe
+          if ($LASTEXITCODE -ne 0) { throw "blood build failed ($LASTEXITCODE)" }
+          $version = & target/arahkan-daemon.exe --version
+          if ($LASTEXITCODE -ne 0 -or $version -ne "arahkan-daemon $env:RELEASE_VERSION") {
+            throw "Unexpected daemon version: $version"
+          }
+          python scripts/ci/package-release.py binary $env:RELEASE_VERSION windows-x64 target/arahkan-daemon.exe dist
+          if ($LASTEXITCODE -ne 0) { throw "portable zip packaging failed ($LASTEXITCODE)" }
+      - name: Build WiX installer
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet tool install --global wix --version 5.0.2
+          if ($LASTEXITCODE -ne 0) { throw "WiX tool install failed ($LASTEXITCODE)" }
+          $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
+          $msi = "dist/arahkan-$env:RELEASE_VERSION-windows-x64.msi"
+          wix build distribution/windows/arahkan.wxs `
+            -d "BinaryPath=$((Resolve-Path target/arahkan-daemon.exe).Path)" `
+            -d "ExampleConfigPath=$((Resolve-Path docs/examples/arahkan.toml).Path)" `
+            -d "LicensePath=$((Resolve-Path LICENSE).Path)" `
+            -o $msi
+          if ($LASTEXITCODE -ne 0) { throw "wix build failed ($LASTEXITCODE)" }
+          python scripts/ci/package-release.py sidecar $msi
+          if ($LASTEXITCODE -ne 0) { throw "msi checksum failed ($LASTEXITCODE)" }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-windows-x64
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  build-web:
+    name: Standalone Web bundle
+    needs: [prepare]
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Package the Web bundle when the Dashboard exists
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          if [ -f apps/web/dist/surface.wasm ] && [ -f apps/web/dist/index.html ]; then
+            python3 scripts/ci/package-release.py web "$RELEASE_VERSION" apps/web/dist dist
+          else
+            # The Dashboard bundle arrives with issue #32. A placeholder
+            # archive must never ship as the standalone Web bundle, so the
+            # release proceeds without it and says so loudly.
+            echo "::warning::Standalone Web bundle is absent (issue #32); arahkan-$RELEASE_VERSION-web.tar.gz is not part of this release."
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: hashFiles('dist/*') != ''
+        with:
+          name: release-web
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  verify:
+    name: Verify artifact digests
+    needs: [prepare, build-linux-x64, build-linux-arm64, build-linux-musl, build-macos, build-windows, build-web]
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci/package-release.py
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Verify every expected artifact against its SHA-256 sidecar
+        run: |
+          set -euo pipefail
+          expected=(
+            "arahkan-$RELEASE_VERSION-linux-x64.tar.gz"
+            "arahkan-$RELEASE_VERSION-linux-x64-baseline.tar.gz"
+            "arahkan-$RELEASE_VERSION-linux-arm64.tar.gz"
+            "arahkan-$RELEASE_VERSION-linux-x64-musl.tar.gz"
+            "arahkan-$RELEASE_VERSION-linux-arm64-musl.tar.gz"
+            "arahkan-$RELEASE_VERSION-macos-arm64.tar.gz"
+            "arahkan-$RELEASE_VERSION-macos-arm64.dmg"
+            "arahkan-$RELEASE_VERSION-windows-x64.zip"
+            "arahkan-$RELEASE_VERSION-windows-x64.msi"
+          )
+          if [ -f "dist/arahkan-$RELEASE_VERSION-web.tar.gz" ]; then
+            expected+=("arahkan-$RELEASE_VERSION-web.tar.gz")
+          else
+            echo "::warning::Web bundle absent from this release (issue #32)."
+          fi
+          python3 scripts/ci/package-release.py verify dist "${expected[@]}"
+          ls -la dist
+          cat dist/SHA256SUMS.txt
+
+  publish:
+    name: Publish release assets and container image
+    needs: [prepare, verify]
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/ci/package-release.py
+            distribution/container/Dockerfile
+            LICENSE
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Re-verify digests inside the publish boundary
+        run: |
+          set -euo pipefail
+          expected=(
+            "arahkan-$RELEASE_VERSION-linux-x64.tar.gz"
+            "arahkan-$RELEASE_VERSION-linux-x64-baseline.tar.gz"
+            "arahkan-$RELEASE_VERSION-linux-arm64.tar.gz"
+            "arahkan-$RELEASE_VERSION-linux-x64-musl.tar.gz"
+            "arahkan-$RELEASE_VERSION-linux-arm64-musl.tar.gz"
+            "arahkan-$RELEASE_VERSION-macos-arm64.tar.gz"
+            "arahkan-$RELEASE_VERSION-macos-arm64.dmg"
+            "arahkan-$RELEASE_VERSION-windows-x64.zip"
+            "arahkan-$RELEASE_VERSION-windows-x64.msi"
+          )
+          if [ -f "dist/arahkan-$RELEASE_VERSION-web.tar.gz" ]; then
+            expected+=("arahkan-$RELEASE_VERSION-web.tar.gz")
+          fi
+          python3 scripts/ci/package-release.py verify dist "${expected[@]}"
+      - name: Attest release assets
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/arahkan-*.tar.gz
+            dist/arahkan-*.zip
+            dist/arahkan-*.dmg
+            dist/arahkan-*.msi
+            dist/SHA256SUMS.txt
+      - name: Build and push the multi-arch container image
+        id: container
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          context="$RUNNER_TEMP/container-context"
+          mkdir -p "$context/amd64" "$context/arm64"
+          tar -xzf "dist/arahkan-$RELEASE_VERSION-linux-x64-musl.tar.gz" -C "$context/amd64" arahkan-daemon
+          tar -xzf "dist/arahkan-$RELEASE_VERSION-linux-arm64-musl.tar.gz" -C "$context/arm64" arahkan-daemon
+          cp distribution/container/Dockerfile "$context/Dockerfile"
+          cp LICENSE "$context/LICENSE"
+          cp /etc/ssl/certs/ca-certificates.crt "$context/ca-certificates.crt"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx create --use --name arahkan-release >/dev/null
+          tags=(--tag "ghcr.io/akrindev/arahkan:$RELEASE_VERSION")
+          case "$RELEASE_VERSION" in
+            *-*) ;;
+            *) tags+=(--tag "ghcr.io/akrindev/arahkan:latest") ;;
+          esac
+          docker buildx build \
+            --platform linux/amd64,linux/arm64 \
+            "${tags[@]}" \
+            --metadata-file "$RUNNER_TEMP/buildx-metadata.json" \
+            --push "$context"
+          digest=$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/buildx-metadata.json")
+          if ! printf '%s' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+            echo "::error::Invalid container digest '$digest'"
+            exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Attest the container image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/akrindev/arahkan
+          subject-digest: ${{ steps.container.outputs.digest }}
+          push-to-registry: true
+      - name: Publish verified assets to the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="v$RELEASE_VERSION"
+          assets=(
+            dist/arahkan-*.tar.gz
+            dist/arahkan-*.zip
+            dist/arahkan-*.dmg
+            dist/arahkan-*.msi
+            dist/SHA256SUMS.txt
+          )
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber "${assets[@]}"
+          else
+            prerelease=()
+            case "$RELEASE_VERSION" in
+              *-*) prerelease=(--prerelease --latest=false) ;;
+            esac
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "Arahkan $tag" \
+              --notes "Stage 0 release $tag. Container image: ghcr.io/akrindev/arahkan:$RELEASE_VERSION. Verify downloads against SHA256SUMS.txt." \
+              "${prerelease[@]}" \
+              "${assets[@]}"
+          fi

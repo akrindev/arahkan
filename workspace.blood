@@ -9,6 +9,7 @@ Workspace {
         "pkg/gateway"
         "pkg/tls-ffi"
         "pkg/platform-security-desktop"
+        "pkg/platform-android"
         "apps/daemon"
     ]
     grants: [

@@ -8,6 +8,8 @@ pub const CONTROL_MAX_BODY_BYTES: u64 = 256 * 1024
 
 @derive(Eq, Show)
 pub struct ControlPlaneConfig {
+    pub host: str = "127.0.0.1"
+    pub port: u16 = 0
     pub cors_allow_origins: Vec<str> = []
     pub allow_private_network: bool = false
 }
@@ -437,16 +439,23 @@ pub fn is_allowed_control_origin(origin: str) -> bool {
     url.origin() == origin
 }
 
+// transport_secure means the request arrived over loopback HTTP or over
+// inbound HTTPS (headless TLS termination); the internal Control Plane
+// listener itself stays loopback-only either way. Secret submissions over
+// any other transport fail closed.
 pub fn is_allowed_secret_origin(
     origin: Option<str>,
     host: Option<str>,
-    loopback_http: bool,
+    transport_secure: bool,
 ) -> bool {
-    if !loopback_http || !is_loopback_authority(host ?? "") {
+    if !transport_secure {
         return false
     }
     if origin is .Some(raw_origin) {
-        return is_allowed_control_origin(raw_origin)
+        if is_https_origin(raw_origin) {
+            return true
+        }
+        return is_loopback_origin(raw_origin) && is_loopback_authority(host ?? "")
     }
     true
 }
