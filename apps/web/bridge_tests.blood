@@ -1,0 +1,36 @@
+namespace arahkan.web
+
+test "Web bridge reports its ABI version" {
+    assert ABI_VERSION == 1
+}
+
+test "Web bridge push renders a view and drain returns queued commands once" {
+    let pushed = handle_push(r#"{"state":null,"width":1440,"event":{"type":"connection","state":"connected","now_ms":1000}}"#)
+    assert pushed.contains("\"view\"")
+    assert pushed.contains("\"section\":\"overview\"")
+    assert pushed.contains("\"breakpoint\":\"wide\"")
+    let state_json = extract_state(pushed)
+    let switched = handle_push(
+        "{\"state\":$state_json,\"width\":390,\"event\":{\"type\":\"switch_profile\",\"profile\":\"free-first\"}}",
+    )
+    assert switched.contains("\"breakpoint\":\"compact\"")
+    let drained = handle_drain("{\"state\":${extract_state(switched)}}")
+    assert drained.contains("\"kind\":\"switch_profile\"")
+    assert drained.contains("/api/v1/profile")
+    let drained_again = handle_drain("{\"state\":${extract_state(drained)}}")
+    assert drained_again.contains("\"commands\":[]")
+}
+
+test "Web bridge rejects malformed input without trapping" {
+    assert handle_push("not json").contains("\"error\"")
+    assert handle_push(r#"{"state":null,"event":{"type":"nope"}}"#).contains("\"error\"")
+    assert handle_drain("{}").contains("\"error\"")
+    assert handle_push("").contains("\"error\"")
+}
+
+priv fn extract_state(envelope: str) -> str {
+    let cursor = std.json.Cursor.new(std.bytes.of_str(envelope))
+    let state = cursor.field("state") catch { std.json.Bad { .. } => return "null" }
+    let decoded = state.decode<arahkan.ui_shared.DashboardState>() catch { std.json.Bad { .. } => return "null" }
+    std.json.encode(decoded)
+}

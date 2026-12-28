@@ -64,10 +64,20 @@ def package(platform: str, binary: Path, output: Path) -> None:
         raise ValueError(f"expected a built Gateway at {binary}")
 
     windows = platform == "windows-x64"
+    web_bundle = ROOT / "apps/web/web"
+    web_files = ("index.html", "arahkan-host.js", "styles.css", "surface.wasm", "ui.wgsl")
+    for name in web_files:
+        path = web_bundle / name
+        if not path.is_file() or path.stat().st_size == 0:
+            raise ValueError(
+                f"expected the prebuilt Dashboard bundle at {path}; "
+                "build surface.wasm (scripts/ci/check-web-wasm.sh) before packaging"
+            )
     files = (
         ("arahkan-daemon.exe" if windows else "arahkan-daemon", binary, 0o755),
         ("arahkan.toml.example", ROOT / "docs/examples/arahkan.toml", 0o644),
         ("LICENSE", ROOT / "LICENSE", 0o644),
+        *((f"web/{name}", web_bundle / name, 0o644) for name in web_files),
     )
     output.mkdir(parents=True, exist_ok=True)
     archive = output / ARCHIVES[platform]

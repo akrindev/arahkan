@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Arahkan Dashboard</title>
+<link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">Arahkan</div>
+  <div id="connection" class="connection" role="status">Locked</div>
+</header>
+<div id="banner" class="banner" role="alert" hidden></div>
+<main id="app" class="layout">
+  <nav id="nav" aria-label="Dashboard sections"></nav>
+  <section class="content" aria-labelledby="section-title">
+    <h1 id="section-title">Overview</h1>
+    <div id="rows"></div>
+  </section>
+  <aside class="panel" aria-labelledby="panel-title">
+    <h2 id="panel-title">Gateway &amp; Connection</h2>
+    <div id="gateway-panel"></div>
+    <form id="pair-form">
+      <label for="pair-code">Pairing code</label>
+      <input id="pair-code" name="pair-code" autocomplete="one-time-code" inputmode="text">
+      <label class="check"><input type="checkbox" id="remember"> Keep session in this tab (sessionStorage)</label>
+      <button type="submit">Pair this browser</button>
+    </form>
+    <form id="origin-form">
+      <label for="gateway-origin">Gateway origin (standalone hosting)</label>
+      <input id="gateway-origin" name="gateway-origin" placeholder="http://127.0.0.1:8787">
+      <button type="submit">Use origin</button>
+    </form>
+    <button id="retry" type="button">Reconnect now</button>
+  </aside>
+</main>
+<noscript>The Arahkan Dashboard needs JavaScript and WebAssembly.</noscript>
+<script type="module" src="./arahkan-host.js"></script>
+</body>
+</html>

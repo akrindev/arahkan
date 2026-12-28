@@ -1,0 +1,157 @@
+namespace arahkan.web
+
+// Zero-import Web WASM bridge. The ESM host owns the opaque DashboardState
+// JSON between calls, so a WASM trap loses nothing: the host re-instantiates
+// surface.wasm and replays from its cached state and snapshot. Exports take
+// (input_ptr, input_len, out_ptr, out_cap) through [u8] slices and return
+// the byte length of the JSON reply; a return value larger than out_cap
+// means "retry with a buffer of this size" and nothing was written.
+
+pub const ABI_VERSION: u32 = 1
+
+priv const MAX_INPUT_BYTES: u64 = 1024 * 1024
+
+@derive(Eq, Show, std.Json)
+priv struct BridgeEvent {
+    pub type: str
+    pub id: str = ""
+    pub state: str = ""
+    pub now_ms: u64 = 0
+    pub seq: u64 = 0
+    pub kind: str = ""
+    pub profile: str = ""
+    pub enabled: bool = false
+    pub secret: str = ""
+    pub origin: str = ""
+    pub snapshot: Option<arahkan.quota.SnapshotV1> = .None
+    pub config: Option<arahkan.domain.MaskedConfigResponse> = .None
+    pub profile_response: Option<arahkan.domain.ProfileResponse> = .None
+}
+
+@derive(Eq, Show, std.Json)
+priv struct PushEnvelope {
+    pub state: Option<arahkan.ui_shared.DashboardState> = .None
+    pub width: u32 = 1200
+    pub event: BridgeEvent
+}
+
+@derive(Eq, Show, std.Json)
+priv struct DrainEnvelope {
+    pub state: arahkan.ui_shared.DashboardState
+}
+
+@derive(Eq, Show, std.Json)
+priv struct PushReply {
+    pub state: arahkan.ui_shared.DashboardState
+    pub view: arahkan.ui_shared.DashboardView
+}
+
+@derive(Eq, Show, std.Json)
+priv struct DrainReply {
+    pub state: arahkan.ui_shared.DashboardState
+    pub commands: Vec<arahkan.ui_shared.GatewayCommand>
+}
+
+priv fn error_reply(message: str) -> str {
+    "{\"error\":\"$message\"}"
+}
+
+priv fn connection_from_id(id: str) -> Option<arahkan.ui_shared.ConnectionState> {
+    match id {
+        "locked" => .Some(.Locked)
+        "connecting" => .Some(.Connecting)
+        "connected" => .Some(.Connected)
+        "reconnecting" => .Some(.Reconnecting)
+        "disconnected_stale" => .Some(.DisconnectedStale)
+        _ => .None
+    }
+}
+
+pub fn handle_push(input: str) -> str {
+    if input.is_empty() || input.len() > MAX_INPUT_BYTES {
+        return error_reply("invalid_input")
+    }
+    let envelope = std.json.decode<PushEnvelope>(input) catch {
+        std.json.Bad { .. } => return error_reply("invalid_input")
+    }
+    let state = envelope.state ?? arahkan.ui_shared.DashboardState.new()
+    let event = envelope.event
+    let msg: Option<arahkan.ui_shared.DashboardMsg> = match event.type {
+        "render" => .None
+        "select_section" => arahkan.ui_shared.section_from_id(event.id).map {
+            move section => arahkan.ui_shared.DashboardMsg.SelectSection(section)
+        }
+        "connection" => connection_from_id(event.state).map {
+            move connection => arahkan.ui_shared.DashboardMsg.ConnectionChanged(connection, event.now_ms)
+        }
+        "snapshot" => event.snapshot.map {
+            move snapshot => arahkan.ui_shared.DashboardMsg.SnapshotReceived(move snapshot, event.now_ms)
+        }
+        "config" => event.config.map {
+            move config => arahkan.ui_shared.DashboardMsg.ConfigReceived(move config, event.now_ms)
+        }
+        "profile" => event.profile_response.map {
+            move profile => arahkan.ui_shared.DashboardMsg.ProfileReceived(move profile)
+        }
+        "gateway_event" => .Some(arahkan.ui_shared.DashboardMsg.GatewayEvent(event.seq, event.kind, event.now_ms))
+        "tick" => .Some(arahkan.ui_shared.DashboardMsg.Tick(event.now_ms))
+        "switch_profile" => .Some(arahkan.ui_shared.DashboardMsg.SwitchProfile(event.profile.clone()))
+        "toggle_account" => .Some(arahkan.ui_shared.DashboardMsg.ToggleAccount(event.id.clone(), event.enabled))
+        "submit_credential" => .Some(arahkan.ui_shared.DashboardMsg.SubmitCredential(event.id.clone(), event.secret.clone()))
+        "set_origin" => .Some(arahkan.ui_shared.DashboardMsg.SetGatewayOrigin(event.origin.clone()))
+        "lock" => .Some(arahkan.ui_shared.DashboardMsg.Lock)
+        "sign_out" => .Some(arahkan.ui_shared.DashboardMsg.SignOut)
+        _ => return error_reply("unknown_event")
+    }
+    if event.type != "render" && msg.is_none() {
+        return error_reply("invalid_event")
+    }
+    let message = move msg
+    if message is .Some(inner) {
+        arahkan.ui_shared.update(mut state, move inner)
+    }
+    std.json.encode(PushReply {
+        state: state.clone(),
+        view: arahkan.ui_shared.render(state, envelope.width),
+    })
+}
+
+pub fn handle_drain(input: str) -> str {
+    if input.is_empty() || input.len() > MAX_INPUT_BYTES {
+        return error_reply("invalid_input")
+    }
+    let envelope = std.json.decode<DrainEnvelope>(input) catch {
+        std.json.Bad { .. } => return error_reply("invalid_input")
+    }
+    let state = envelope.state
+    let commands = arahkan.ui_shared.drain_commands(mut state)
+    std.json.encode(DrainReply { state, commands })
+}
+
+priv fn write_reply(reply: str, mut out: [u8]) -> u32 {
+    let bytes = std.bytes.of_str(reply)
+    if bytes.len() > out.len() {
+        return bytes.len().to_u32()
+    }
+    for i in 0..bytes.len() {
+        out[i] = bytes[i]
+    }
+    bytes.len().to_u32()
+}
+
+@export("abi_version")
+pub fn abi_version() -> u32 {
+    ABI_VERSION
+}
+
+@export("push_gateway_event")
+pub fn push_gateway_event(input: [u8], mut out: [u8]) -> u32 {
+    let text = std.text.from_utf8_slice(input) ?? ""
+    write_reply(handle_push(text), mut out)
+}
+
+@export("drain_gateway_commands")
+pub fn drain_gateway_commands(input: [u8], mut out: [u8]) -> u32 {
+    let text = std.text.from_utf8_slice(input) ?? ""
+    write_reply(handle_drain(text), mut out)
+}

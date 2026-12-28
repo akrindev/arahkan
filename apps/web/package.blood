@@ -1,0 +1,11 @@
+Package {
+    name: "arahkan.web"
+    version: "0.1.0"
+    caps: []
+    ffi: Ffi { symbols: ["abi_version", "push_gateway_event", "drain_gateway_commands"] }
+    deps: [
+        Dep { name: "arahkan.domain", caps: [] }
+        Dep { name: "arahkan.quota", caps: [] }
+        Dep { name: "arahkan.ui_shared", caps: [] }
+    ]
+}

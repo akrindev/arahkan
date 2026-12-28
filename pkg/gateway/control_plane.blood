@@ -172,15 +172,16 @@ priv fn exchange_pairing_code(
     }
 }
 
-// The origin parameter is reserved for the Dashboard pairing page
-// (issue #32); no pairing URL is issued until that page exists.
+// The origin parameter is reserved for Dashboard pairing URLs; the CLI
+// composes them from runtime discovery today.
 pub layer ControlPlane.Live(
     config: arahkan.domain.GatewayConfig,
     admin_token: str,
     _origin: str,
     config_path: Option<str>,
     loopback_http: bool,
-): ControlPlane needs { ControlCrypto, SecretStore, QuotaRuntime, OAuthLogin, std.sys.Clock, http.SseHub } {
+    web_root: Option<str>,
+): ControlPlane needs { ControlCrypto, SecretStore, QuotaRuntime, OAuthLogin, std.sys.Clock, std.sys.Fs, http.SseHub } {
     let state: std.sync.Mutex<ControlSessions> = std.sync.Mutex.new(ControlSessions {})
     defer clear_control_sessions(move state)
 
@@ -207,6 +208,18 @@ pub layer ControlPlane.Live(
     }
 
     fn handle(meta: http.RequestMeta, req: http.Request) -> http.Outcome {
+        if req.method() is .Get {
+            let path = std.text.from_utf8_slice(req.path()) ?? ""
+            if web_asset_for_path(path).is_some() {
+                if control_query_rejected(req) {
+                    return control_error(400, "query_credentials", "Credentials belong in an Authorization header or JSON body")
+                }
+                return serve_web_asset(web_root, path) ?? control_error(
+                    404, "web_ui_unavailable",
+                    "The Dashboard bundle is not available on this Gateway",
+                )
+            }
+        }
         let view = QuotaRuntime.control_view(config)
         let policy = view.config.control_plane
         let cors = http.CorsConfig {

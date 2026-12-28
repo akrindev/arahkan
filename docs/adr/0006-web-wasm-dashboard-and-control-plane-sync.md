@@ -25,3 +25,18 @@ This note records an explicit deviation from the decision above; it does not rep
 
 - **Two listeners instead of one**: inference binds the configured `host:port`, while the **Control Plane** binds a separate fail-closed loopback listener on `127.0.0.1` with an ephemeral port, published together with the admin token in the owner-only `runtime.json` discovery file. The `/api/v1/*` routes exist only on the Control Plane listener, never on the inference listener, and non-loopback Control Plane binds are refused until headless TLS support lands (issue #36).
 - **Dashboard deferred**: the same-origin **Dashboard** bundle on `GET /` is not served yet. It arrives with issue #32, served same-origin on the Control Plane port; until then `arahkan ui` refuses explicitly and pairing works through the CLI and the API.
+
+## Implementation note (2026-12-28, issue #32)
+
+The Dashboard bundle is now served same-origin on `GET /` from the Control
+Plane port (allowlisted static files, `--no-web-ui` opt-out), and
+`arahkan ui` prints the pairing URL. One deviation from the decision text
+remains: `apps/web` does not compile through `pkg/ui/web`
+(`ui.web.Surface<Msg>`). Instead `pkg/ui-shared` is a zero-capability
+reducer plus view tree, `surface.wasm` exposes only
+`drain_gateway_commands` / `push_gateway_event` / `abi_version` with zero
+host imports, and the ESM host renders the view tree to accessible DOM
+(forms, focus, text) with WebGPU/Canvas 2D quota meters. This keeps the
+zero-import and host-owns-networking properties the decision requires,
+while credential forms stay native password inputs; adopting
+`pkg/ui/web` later only replaces the host renderer.

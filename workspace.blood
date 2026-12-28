@@ -9,7 +9,9 @@ Workspace {
         "pkg/gateway"
         "pkg/tls-ffi"
         "pkg/platform-security-desktop"
+        "pkg/ui-shared"
         "apps/daemon"
+        "apps/web"
     ]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }

@@ -43,7 +43,7 @@ test "Control Plane exchanges a pairing code once and revokes the session on log
     let cfg = arahkan.domain.GatewayConfig.default()
     provide {
         std.sys.Clock.Test, std.sys.MemFs, http.SseHub.None, SecretStore.Memory(), UpstreamTransport.Memory(), QuotaRuntime.Off, OAuthLogin.Off, OAuthRuntime.Off,
-        ControlCrypto.Memory("control"), ControlPlane.Live(cfg, "admin-token", "http://127.0.0.1:8787", .None, true),
+        ControlCrypto.Memory("control"), ControlPlane.Live(cfg, "admin-token", "http://127.0.0.1:8787", .None, true, .None),
         ControlExchange,
     } {
         let pair_path = "/api/v1/auth/pair"
@@ -80,7 +80,7 @@ test "Control Plane reports stale writes and publishes the committed sequence wi
         OAuthRuntime.Off, OAuthLogin.Off, arahkan.ledger.QuotaStore.Memory(),
         WidgetSnapshotSink.Memory(), http.SseHub.None,
         QuotaRuntime.Live(cfg, move quota_rt, arahkan.quota.compiled_in_limit_feed()),
-        ControlCrypto.Memory("test"), ControlPlane.Live(cfg, "admin", "http://127.0.0.1:8787", .Some("arahkan.toml"), true),
+        ControlCrypto.Memory("test"), ControlPlane.Live(cfg, "admin", "http://127.0.0.1:8787", .Some("arahkan.toml"), true, .None),
         GatewayExchangeWithRuntime(cfg, move rt, false),
     } {
         let current_response = http.call_exchange(http.TestReq.get("/api/v1/config").bearer("admin"))
@@ -152,7 +152,7 @@ test "Control Plane refuses config edits without a config file and declares prof
         OAuthRuntime.Off, OAuthLogin.Off, arahkan.ledger.QuotaStore.Memory(),
         WidgetSnapshotSink.Memory(), http.SseHub.None,
         QuotaRuntime.Live(cfg, move quota_rt, arahkan.quota.compiled_in_limit_feed()),
-        ControlCrypto.Memory("test"), ControlPlane.Live(cfg, "admin", "http://127.0.0.1:8787", .None, true),
+        ControlCrypto.Memory("test"), ControlPlane.Live(cfg, "admin", "http://127.0.0.1:8787", .None, true, .None),
         GatewayExchangeWithRuntime(cfg, move rt, false),
     } {
         let refused = http.call_exchange(http.TestReq.put("/api/v1/config").bearer("admin")
@@ -213,7 +213,7 @@ vision_images = true
         OAuthRuntime.Off, OAuthLogin.Off, arahkan.ledger.QuotaStore.Memory(),
         WidgetSnapshotSink.Memory(), http.SseHub.None,
         QuotaRuntime.Live(cfg, move quota_rt, arahkan.quota.compiled_in_limit_feed()),
-        ControlCrypto.Memory("test"), ControlPlane.Live(cfg, "admin", "http://127.0.0.1:8787", .Some("arahkan.toml"), true),
+        ControlCrypto.Memory("test"), ControlPlane.Live(cfg, "admin", "http://127.0.0.1:8787", .Some("arahkan.toml"), true, .None),
         GatewayExchangeWithRuntime(cfg, move rt, false),
     } {
         let saved = http.call_exchange(http.TestReq.put("/api/v1/routes").bearer("admin")
@@ -242,7 +242,7 @@ test "pairing sessions read and toggle but every destructive or credential write
         OAuthRuntime.Off, OAuthLogin.Off, arahkan.ledger.QuotaStore.Memory(),
         WidgetSnapshotSink.Memory(), http.SseHub.None,
         QuotaRuntime.Live(cfg, move quota_rt, arahkan.quota.compiled_in_limit_feed()),
-        ControlCrypto.Memory("test"), ControlPlane.Live(cfg, "admin", "http://127.0.0.1:8787", .Some("arahkan.toml"), true),
+        ControlCrypto.Memory("test"), ControlPlane.Live(cfg, "admin", "http://127.0.0.1:8787", .Some("arahkan.toml"), true, .None),
         GatewayExchangeWithRuntime(cfg, move rt, false),
     } {
         let pair = http.call_exchange(http.TestReq.post("/api/v1/auth/pair").bearer("admin"))
@@ -343,7 +343,7 @@ secret_ref = "vault:shared"
         OAuthRuntime.Off, OAuthLogin.Off, arahkan.ledger.QuotaStore.Memory(),
         WidgetSnapshotSink.Memory(), http.SseHub.None,
         QuotaRuntime.Live(cfg, move quota_rt, arahkan.quota.compiled_in_limit_feed()),
-        ControlCrypto.Memory("test"), ControlPlane.Live(cfg, "admin", "http://127.0.0.1:8787", .Some("arahkan.toml"), true),
+        ControlCrypto.Memory("test"), ControlPlane.Live(cfg, "admin", "http://127.0.0.1:8787", .Some("arahkan.toml"), true, .None),
         GatewayExchangeWithRuntime(cfg, move rt, false),
     } {
         for secret_ref in ["vault:alice", "vault:bob", "env:CAROL_KEY", "vault:shared"] {
@@ -408,7 +408,7 @@ test "Control Plane endpoint and method matrix matches the registered contract" 
         OAuthRuntime.Off, OAuthLogin.Off, arahkan.ledger.QuotaStore.Memory(),
         WidgetSnapshotSink.Memory(), http.SseHub.None,
         QuotaRuntime.Live(cfg, move quota_rt, arahkan.quota.compiled_in_limit_feed()),
-        ControlCrypto.Memory("matrix"), ControlPlane.Live(cfg, "admin", "http://127.0.0.1:8787", .Some("arahkan.toml"), true),
+        ControlCrypto.Memory("matrix"), ControlPlane.Live(cfg, "admin", "http://127.0.0.1:8787", .Some("arahkan.toml"), true, .None),
         GatewayExchangeWithRuntime(cfg, move rt, false),
     } {
         // Every registered read endpoint answers for admin.
@@ -435,7 +435,7 @@ test "Control Plane endpoint and method matrix matches the registered contract" 
         assert http.call_exchange(http.TestReq.post("/api/v1/auth/logout").bearer(session.access_token)).status == 204
         assert http.call_exchange(http.TestReq.get("/api/v1/health").bearer(session.access_token)).status == 401
         // Wrong methods on known paths are 405, unknown paths 404, and
-        // no Dashboard page is served at the root until issue #32.
+        // with no web root configured the Dashboard root stays 404.
         for request in [
             http.TestReq.delete("/api/v1/health").bearer("admin"),
             http.TestReq.get("/api/v1/auth/pair").bearer("admin"),
@@ -460,7 +460,7 @@ test "pairing codes and sessions expire at their stated lifetimes" {
     let cfg = arahkan.domain.GatewayConfig.default()
     provide {
         std.sys.Clock.Test, std.sys.MemFs, http.SseHub.None, SecretStore.Memory(), UpstreamTransport.Memory(), QuotaRuntime.Off, OAuthLogin.Off, OAuthRuntime.Off,
-        ControlCrypto.Memory("expiry"), ControlPlane.Live(cfg, "admin-token", "http://127.0.0.1:8787", .None, true),
+        ControlCrypto.Memory("expiry"), ControlPlane.Live(cfg, "admin-token", "http://127.0.0.1:8787", .None, true, .None),
         ControlExchange,
     } {
         std.sys.Clock.Test.set_step(std.time.nanos(0))
@@ -495,7 +495,7 @@ test "malformed oversized and invalid UTF-8 Control Plane bodies fail without tr
         OAuthRuntime.Off, OAuthLogin.Off, arahkan.ledger.QuotaStore.Memory(),
         WidgetSnapshotSink.Memory(), http.SseHub.None,
         QuotaRuntime.Live(cfg, move quota_rt, arahkan.quota.compiled_in_limit_feed()),
-        ControlCrypto.Memory("bodies"), ControlPlane.Live(cfg, "admin", "http://127.0.0.1:8787", .Some("arahkan.toml"), true),
+        ControlCrypto.Memory("bodies"), ControlPlane.Live(cfg, "admin", "http://127.0.0.1:8787", .Some("arahkan.toml"), true, .None),
         GatewayExchangeWithRuntime(cfg, move rt, false),
     } {
         // Malformed JSON on write and exchange endpoints.
@@ -535,7 +535,7 @@ test "admin CRUD succeeds across resources and secret writes never leak into any
         OAuthRuntime.Off, OAuthLogin.Off, arahkan.ledger.QuotaStore.Memory(),
         WidgetSnapshotSink.Memory(), http.SseHub.None,
         QuotaRuntime.Live(cfg, move quota_rt, arahkan.quota.compiled_in_limit_feed()),
-        ControlCrypto.Memory("crud"), ControlPlane.Live(cfg, "admin", "http://127.0.0.1:8787", .Some("arahkan.toml"), true),
+        ControlCrypto.Memory("crud"), ControlPlane.Live(cfg, "admin", "http://127.0.0.1:8787", .Some("arahkan.toml"), true, .None),
         GatewayExchangeWithRuntime(cfg, move rt, false),
     } {
         // Create a Provider, then an Upstream Account with a write-only
@@ -629,7 +629,7 @@ model = "gpt-4.1"
         OAuthRuntime.Off, OAuthLogin.Off, arahkan.ledger.QuotaStore.Memory(),
         WidgetSnapshotSink.Memory(), http.SseHub.None,
         QuotaRuntime.Live(cfg, move quota_rt, arahkan.quota.compiled_in_limit_feed()),
-        ControlCrypto.Memory("cors"), ControlPlane.Live(cfg, "admin", "http://127.0.0.1:8787", .Some("arahkan.toml"), true),
+        ControlCrypto.Memory("cors"), ControlPlane.Live(cfg, "admin", "http://127.0.0.1:8787", .Some("arahkan.toml"), true, .None),
         GatewayExchangeWithRuntime(cfg, move rt, false),
     } {
         // Allowlisted origin preflights cleanly.

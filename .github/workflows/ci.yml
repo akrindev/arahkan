@@ -274,6 +274,9 @@ jobs:
           blood test --engine vm --skip-tag native
           blood test --engine native
 
+      - name: Verify zero-import Web WASM bridge and ABI parity
+        run: bash scripts/ci/check-web-wasm.sh
+
       - name: Stamp Gateway preview version
         id: preview
         if: env.ARAHKAN_PREVIEW_BUILD == 'true'
@@ -383,6 +386,9 @@ jobs:
 
       - name: Build daemon and run loopback /health smoke test
         run: bash scripts/ci/smoke-daemon.sh target/arahkan-daemon 8787
+
+      - name: Build Dashboard surface.wasm bundle
+        run: bash scripts/ci/check-web-wasm.sh
 
       - name: Package Gateway preview
         if: env.ARAHKAN_PREVIEW_BUILD == 'true'
@@ -618,6 +624,12 @@ jobs:
             $runtimeLock = Join-Path $env:RUNNER_TEMP ".$(Split-Path -Leaf $runtimePath).lock"
             Remove-Item -LiteralPath $runtimePath, $runtimeLock -Force -ErrorAction SilentlyContinue
           }
+
+      - name: Build Dashboard surface.wasm bundle
+        shell: pwsh
+        run: |
+          blood build arahkan.web --target wasm32-unknown-unknown --emit cdylib -o apps/web/web/surface.wasm
+          if ($LASTEXITCODE -ne 0) { throw "surface.wasm build failed ($LASTEXITCODE)" }
 
       - name: Package Gateway preview
         if: env.ARAHKAN_PREVIEW_BUILD == 'true'

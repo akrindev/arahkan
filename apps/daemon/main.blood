@@ -56,6 +56,21 @@ priv fn resolve_config_path(explicit: Option<str>) -> Option<str> needs { std.sy
     .None
 }
 
+// Dashboard bundle root: ARAHKAN_WEB_ROOT wins, then the packaged web/
+// directory, then the in-repo bundle for development. --no-web-ui opts
+// out entirely; a missing bundle leaves GET / as a Control Plane 404.
+priv fn resolve_web_root(no_web_ui: bool) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if no_web_ui { return .None }
+    if std.sys.Env.var("ARAHKAN_WEB_ROOT") is .Some(root) {
+        if !root.trim_view().is_empty() { return .Some(root) }
+    }
+    for candidate in ["web", "apps/web/web"] {
+        let exists = (try std.sys.Fs.exists(std.path.join(candidate, "index.html"))).ok() ?? false
+        if exists { return .Some(candidate.clone()) }
+    }
+    .None
+}
+
 priv const MAINTENANCE_TICK_NS: u64 = 250_000_000
 priv const PRUNE_INTERVAL_MS: u64 = 3_600_000
 
@@ -235,6 +250,7 @@ priv fn serve_daemon_inner(
     config: arahkan.domain.GatewayConfig,
     feed: arahkan.quota.LimitFeedV1,
     config_path: Option<str>,
+    web_root: Option<str>,
 ) -> u8 needs {
     arahkan.gateway.UpstreamTransport,
     arahkan.gateway.SecretStore,
@@ -311,7 +327,7 @@ priv fn serve_daemon_inner(
             arahkan.gateway.OAuthRuntime.Live(config),
             arahkan.gateway.QuotaRuntime.Live(config, move rt_q, feed),
             arahkan.gateway.OAuthLogin.Live(config, callback_port),
-            arahkan.gateway.ControlPlane.Live(config, admin_token, "http://127.0.0.1:$control_port", config_path, true),
+            arahkan.gateway.ControlPlane.Live(config, admin_token, "http://127.0.0.1:$control_port", config_path, true, web_root.clone()),
             arahkan.gateway.ControlExchange,
         } {
             let stop_ch: std.sync.Channel<()> = std.sync.Channel.new(1)
@@ -385,6 +401,7 @@ priv fn run_with_widget_sink(
     config: arahkan.domain.GatewayConfig,
     feed: arahkan.quota.LimitFeedV1,
     config_path: Option<str>,
+    web_root: Option<str>,
 ) -> u8 needs {
     arahkan.gateway.UpstreamTransport,
     arahkan.gateway.SecretStore,
@@ -407,7 +424,7 @@ priv fn run_with_widget_sink(
         .Some(wp) if !wp.is_empty() => {
             try {
                 provide { arahkan.gateway.WidgetSnapshotSink.File(wp) } {
-                    return serve_daemon_inner(config, feed, config_path)
+                    return serve_daemon_inner(config, feed, config_path, web_root)
                 }
             } catch {
                 err => {
@@ -418,7 +435,7 @@ priv fn run_with_widget_sink(
         }
         _ => {
             provide { arahkan.gateway.WidgetSnapshotSink.Noop } {
-                serve_daemon_inner(config, feed, config_path)
+                serve_daemon_inner(config, feed, config_path, web_root)
             }
         }
     }
@@ -428,6 +445,7 @@ priv fn run_daemon_in_current_sqlite(
     config: arahkan.domain.GatewayConfig,
     feed: arahkan.quota.LimitFeedV1,
     config_path: Option<str>,
+    web_root: Option<str>,
 ) -> u8 needs {
     sql.Db,
     sql.sqlite.Sqlite,
@@ -458,7 +476,7 @@ priv fn run_daemon_in_current_sqlite(
         scope {
             let writer = fork { try arahkan.ledger.run_sqlite_writer(rx.share()) }
             provide { arahkan.ledger.QuotaStore.Sqlite(move body_sink) } {
-                exit_code = run_with_widget_sink(config, feed, config_path)
+                exit_code = run_with_widget_sink(config, feed, config_path, web_root.clone())
             }
             shut_res = try arahkan.ledger.shutdown_writer_sink(shutdown_sink)
             std.sync.Sink.release(move shutdown_sink)
@@ -479,6 +497,7 @@ priv fn run_daemon_server(
     config: arahkan.domain.GatewayConfig,
     feed: arahkan.quota.LimitFeedV1,
     config_path: Option<str>,
+    web_root: Option<str>,
 ) -> u8 needs {
     arahkan.gateway.UpstreamTransport,
     arahkan.gateway.SecretStore,
@@ -502,12 +521,12 @@ priv fn run_daemon_server(
             match config.ledger_path {
                 .Some(lp) if !lp.is_empty() => {
                     provide { sql.sqlite.Open(lp, .{}) } {
-                        exit_code = run_daemon_in_current_sqlite(config, feed, config_path)?
+                        exit_code = run_daemon_in_current_sqlite(config, feed, config_path, web_root)?
                     }
                 }
                 _ => {
                     provide { sql.sqlite.Memory } {
-                        exit_code = run_daemon_in_current_sqlite(config, feed, config_path)?
+                        exit_code = run_daemon_in_current_sqlite(config, feed, config_path, web_root)?
                     }
                 }
             }
@@ -636,7 +655,7 @@ pub fn main() -> u8 {
                     return 1u8
                 }
             }
-            run_daemon_server(config, feed, config_path)
+            run_daemon_server(config, feed, config_path, resolve_web_root(command_args.contains("--no-web-ui")))
         }
     }
 }
