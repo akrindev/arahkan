@@ -26,9 +26,9 @@ below holds; there is no degraded mode.
 - A non-loopback `control_plane.host` also requires an explicit
   `control_plane.port` different from `gateway.port`.
 
-`--no-web-ui` selects API-only deployment. The Dashboard itself arrives
-with issue #32; the flag is accepted today so server units and container
-commands stay stable when the Dashboard lands.
+`--no-web-ui` selects API-only deployment. Without it, the Dashboard
+bundle shipped beside the binary is served same-origin on `GET /` of
+the Control Plane listener, including behind inbound TLS.
 
 ## Inbound TLS
 
