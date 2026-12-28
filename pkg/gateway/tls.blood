@@ -153,6 +153,11 @@ pub fn TlsSession.take_fd_and_close(move session: TlsSession) -> u64 needs { std
 
 pub shareable service TlsTransport {
     fn connect(move fd: std.os.Fd, server_name: str, config: TlsConfig) -> TlsSession fails { TlsError }
+    // Server mode for inbound HTTPS (headless deployments): completes the
+    // TLS handshake as the server using the given PEM certificate chain and
+    // private key. Invalid material or a failed handshake closes the socket
+    // and fails; plaintext is never served as a fallback.
+    fn accept(move fd: std.os.Fd, cert_pem: [u8], key_pem: [u8], deadline_ns: Option<u64>) -> TlsSession fails { TlsError }
     fn read(mut session: TlsSession, mut out: std.bytes.Bytes, max_bytes: u64) -> u64 fails { TlsError }
     fn write_all(mut session: TlsSession, data: [u8]) fails { TlsError }
     fn alpn(session: TlsSession) -> TlsAlpn
@@ -161,6 +166,11 @@ pub shareable service TlsTransport {
 
 pub layer TlsTransport.Disabled: TlsTransport needs { std.sys.Net } {
     fn connect(move fd: std.os.Fd, _server_name: str, _config: TlsConfig) -> TlsSession fails { TlsError } {
+        std.sys.Net.close_quiet(move fd)
+        fail .NotConfigured
+    }
+
+    fn accept(move fd: std.os.Fd, _cert_pem: [u8], _key_pem: [u8], _deadline_ns: Option<u64>) -> TlsSession fails { TlsError } {
         std.sys.Net.close_quiet(move fd)
         fail .NotConfigured
     }
@@ -212,7 +222,7 @@ priv fn contains_exact(items: [str], target: str) -> bool {
 
 // Deterministic in-memory TLS test double over std.sys.Net / std.sim.SimNet sockets.
 // Models SNI validation, CA bundle policy checks, ALPN negotiation, and byte streaming.
-pub layer TlsTransport.Memory(policy: MemoryTlsPolicy): TlsTransport needs { std.sys.Net } {
+pub layer TlsTransport.Memory(policy: MemoryTlsPolicy): TlsTransport needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     fn connect(move fd: std.os.Fd, server_name: str, config: TlsConfig) -> TlsSession fails { TlsError } {
         errdefer std.sys.Net.close_quiet(move fd)
         let host = server_name.trim_view()
@@ -247,13 +257,22 @@ pub layer TlsTransport.Memory(policy: MemoryTlsPolicy): TlsTransport needs { std
         TlsSession.from_opaque(0, move fd, alpn)
     }
 
+    fn accept(move fd: std.os.Fd, cert_pem: [u8], key_pem: [u8], _deadline_ns: Option<u64>) -> TlsSession fails { TlsError } {
+        if cert_pem.is_empty() || key_pem.is_empty() {
+            std.sys.Net.close_quiet(move fd)
+            fail .NotConfigured
+        }
+        TlsSession.from_opaque(0, move fd, .Http1_1)
+    }
+
     fn read(mut session: TlsSession, mut out: std.bytes.Bytes, max_bytes: u64) -> u64 fails { TlsError } {
         if session.is_closed() {
             fail .Closed
         }
         try {
-            std.sys.Net.recv_upto(session.fd, mut out, max_bytes)?
+            TlsSession.recv_upto(session, mut out, max_bytes)?
         } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => fail .TimedOut
             std.sys.IoError { .. } => fail .ReadFailed
         }
     }
@@ -266,8 +285,9 @@ pub layer TlsTransport.Memory(policy: MemoryTlsPolicy): TlsTransport needs { std
             return
         }
         try {
-            std.sys.Net.send(session.fd, data)?
+            TlsSession.send(session, data)?
         } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => fail .TimedOut
             std.sys.IoError { .. } => fail .WriteFailed
         }
     }

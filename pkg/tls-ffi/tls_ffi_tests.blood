@@ -584,3 +584,72 @@ test "aws-lc-rs AES-256-GCM seal/open round-trips and rejects tamper and AAD mis
         assert (try aead_open(key, nonce, std.bytes.of_str("WRONG-AAD"), ct)) == .Err(.AuthFailed)
     }
 }
+
+@tag("native")
+test "TlsTransport server mode accepts inbound TLS and exchanges plaintext" {
+    provide {
+        TlsFfi, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Net.Live,
+        std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("arahkan-tls-accept-")?
+        defer { tmp.close() ?? () }
+        let ca_path = std.path.join(tmp.path(), "ca.pem")
+        std.sys.Fs.write(ca_path, std.bytes.of_str(TEST_CA_PEM))?
+        let tls_cfg = arahkan.gateway.TlsConfig { custom_ca_bundle: .Some(ca_path), allow_h2: false }
+        let (client_fd, server_fd) = open_loopback_pair()?
+        let raw_server = std.os.into_raw(move server_fd)
+        scope {
+            let server_task = fork {
+                provide { TlsTransport.Rustls(arahkan.gateway.TlsConfig { allow_h2: false }) } {
+                    let accepted = try arahkan.gateway.TlsTransport.accept(
+                        std.os.from_raw(raw_server),
+                        std.bytes.of_str(TEST_SERVER_CERT_PEM),
+                        std.bytes.of_str(TEST_SERVER_KEY_PEM),
+                        .None,
+                    )
+                    match move accepted {
+                        .Ok(session) => {
+                            let buf = std.bytes.Bytes.new()
+                            let read_ok = (try arahkan.gateway.TlsTransport.read(mut session, mut buf, 4096)).is_ok()
+                            let write_ok = read_ok
+                                && (try arahkan.gateway.TlsTransport.write_all(mut session, std.bytes.of_str("pong"))).is_ok()
+                            arahkan.gateway.TlsTransport.close(move session)
+                            write_ok && (buf.to_str() ?? "") == "ping"
+                        }
+                        .Err(_) => false
+                    }
+                }
+            }
+            let client_ok = provide { TlsTransport.Rustls(tls_cfg.clone()) } {
+                match (try arahkan.gateway.TlsTransport.connect(move client_fd, "localhost", tls_cfg)) {
+                    .Ok(session) => {
+                        let write_ok = (try arahkan.gateway.TlsTransport.write_all(mut session, std.bytes.of_str("ping"))).is_ok()
+                        let buf = std.bytes.Bytes.new()
+                        let read_res = try arahkan.gateway.TlsTransport.read(mut session, mut buf, 4096)
+                        arahkan.gateway.TlsTransport.close(move session)
+                        write_ok && read_res == .Ok(4) && (buf.to_str() ?? "") == "pong"
+                    }
+                    .Err(_) => false
+                }
+            }
+            assert std.tasks.Task.join_ok(move server_task)
+            assert client_ok
+        }
+        assert validate_server_pem(std.bytes.of_str(TEST_SERVER_CERT_PEM), std.bytes.of_str(TEST_SERVER_KEY_PEM))
+        assert !validate_server_pem(std.bytes.of_str("not a certificate"), std.bytes.of_str(TEST_SERVER_KEY_PEM))
+        // Invalid PEM material fails closed instead of serving plaintext.
+        let (bad_client, bad_server) = open_loopback_pair()?
+        provide { TlsTransport.Rustls(arahkan.gateway.TlsConfig { allow_h2: false }) } {
+            match (try arahkan.gateway.TlsTransport.accept(
+                move bad_server, std.bytes.of_str("not a certificate"), std.bytes.of_str("not a key"), .None,
+            )) {
+                .Ok(session) => {
+                    arahkan.gateway.TlsTransport.close(move session)
+                    assert false
+                }
+                .Err(_) => ()
+            }
+        }
+        std.sys.Net.close_quiet(move bad_client)
+    }
+}

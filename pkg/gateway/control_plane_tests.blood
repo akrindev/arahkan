@@ -39,6 +39,25 @@ test "inference exchange serves inference routes and omits Control Plane routes"
 }
 
 @tag("native")
+test "inference routes require the configured inference token while health stays open" {
+    let cfg = arahkan.domain.GatewayConfig { inference_secret_ref: .Some("env:ARAHKAN_INFERENCE_TOKEN") }
+    let rt = RouterRuntime.from_config(cfg)
+    provide {
+        std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(),
+        QuotaRuntime.Off, OAuthLogin.Off, OAuthRuntime.Off, ControlPlane.Off,
+        GatewayExchangeWithRuntime(cfg, move rt, true),
+    } {
+        SecretStore.put("env:ARAHKAN_INFERENCE_TOKEN", arahkan.domain.SecretBytes.from_str("inference-token"))?
+        assert http.call_exchange(http.TestReq.get("/health")).status == 200
+        assert http.call_exchange(http.TestReq.get("/v1/models")).status == 401
+        assert http.call_exchange(http.TestReq.get("/v1/models").bearer("wrong-token")).status == 401
+        assert http.call_exchange(http.TestReq.get("/v1/models").bearer("inference-token")).status == 200
+        assert http.call_exchange(http.TestReq.get("/v1/models").header("x-api-key", "inference-token")).status == 200
+        assert http.call_exchange(http.TestReq.post("/v1/chat/completions").body_json("{}")).status == 401
+    }
+}
+
+@tag("native")
 test "Control Plane exchanges a pairing code once and revokes the session on logout" {
     let cfg = arahkan.domain.GatewayConfig.default()
     provide {

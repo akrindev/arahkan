@@ -174,6 +174,9 @@ pub struct GatewayConfig {
     pub default_profile: RouteProfile = .Balanced
     pub custom_ca_bundle: Option<str> = .None
     pub control_secret_ref: Option<str> = .None
+    pub inference_secret_ref: Option<str> = .None
+    pub tls_cert_path: Option<str> = .None
+    pub tls_key_path: Option<str> = .None
     pub privacy_mode: bool = false
     pub runtime_path: Option<str> = .None
     pub control_plane: ControlPlaneConfig = ControlPlaneConfig {}
@@ -318,6 +321,80 @@ pub fn parse_bind_ipv4(host: str) -> u32 fails { ConfigError } {
         bits = (bits << 8) | octet.to_u32()
     }
     bits
+}
+
+pub fn is_loopback_bind_host(host: str) -> bool {
+    match try parse_bind_ipv4(host) {
+        .Ok(bits) => (bits >> 24) == 127u32
+        .Err(_) => false
+    }
+}
+
+priv fn headless_ref_error(secret_ref: str, vault_configured: bool, label: str) -> Option<str> {
+    let kind = secret_backend_kind(secret_ref)
+    if kind == "none" {
+        return .Some("$label requires an explicit secret reference in headless mode")
+    }
+    if kind == "store" && !vault_configured {
+        return .Some(
+            "$label uses a credential-store reference, so headless mode requires ARAHKAN_VAULT_PATH with ARAHKAN_VAULT_KEY or ARAHKAN_VAULT_KEY_FILE; env: and file: references need no vault",
+        )
+    }
+    .None
+}
+
+/// Fail-closed headless startup validation. Returns the first refusal reason,
+/// or .None when the Gateway may start headless. Explicit admin and inference
+/// authentication, an explicit headless secret backend (env:/file: references
+/// or a configured AEAD vault), and inbound TLS for every non-loopback
+/// listener are all mandatory; nothing falls back to an unauthenticated or
+/// plaintext remote bind.
+pub fn headless_config_error(config: GatewayConfig, vault_configured: bool) -> Option<str> {
+    let .Some(control_ref) = config.control_secret_ref else {
+        return .Some("headless mode requires gateway.control_secret_ref for admin authentication")
+    }
+    let .Some(inference_ref) = config.inference_secret_ref else {
+        return .Some("headless mode requires gateway.inference_secret_ref for inference authentication")
+    }
+    if control_ref.trim_view() == inference_ref.trim_view() {
+        return .Some("gateway.control_secret_ref and gateway.inference_secret_ref must differ")
+    }
+    if headless_ref_error(control_ref, vault_configured, "gateway.control_secret_ref") is .Some(msg) {
+        return .Some(msg)
+    }
+    if headless_ref_error(inference_ref, vault_configured, "gateway.inference_secret_ref") is .Some(msg) {
+        return .Some(msg)
+    }
+    for account in config.accounts {
+        if !account.enabled { continue }
+        if headless_ref_error(account.secret_ref, vault_configured, "accounts.${account.id}.secret_ref") is .Some(msg) {
+            return .Some(msg)
+        }
+        if account.oauth is .Some(oauth) && oauth.client_secret_ref is .Some(client_ref) {
+            if headless_ref_error(client_ref, vault_configured, "accounts.${account.id}.oauth.client_secret_ref") is .Some(msg) {
+                return .Some(msg)
+            }
+        }
+    }
+    let has_tls = config.tls_cert_path.is_some() && config.tls_key_path.is_some()
+    if config.tls_cert_path.is_some() != config.tls_key_path.is_some() {
+        return .Some("gateway.tls_cert_path and gateway.tls_key_path must be configured together")
+    }
+    if !is_loopback_bind_host(config.host) && !has_tls {
+        return .Some("headless mode refuses a non-loopback gateway.host without gateway.tls_cert_path and gateway.tls_key_path")
+    }
+    if !is_loopback_bind_host(config.control_plane.host) {
+        if !has_tls {
+            return .Some("headless mode refuses a non-loopback control_plane.host without gateway.tls_cert_path and gateway.tls_key_path")
+        }
+        if config.control_plane.port == 0 {
+            return .Some("a non-loopback control_plane.host requires an explicit control_plane.port")
+        }
+    }
+    if config.control_plane.port != 0 && config.control_plane.port == config.port {
+        return .Some("control_plane.port must differ from gateway.port")
+    }
+    .None
 }
 
 priv fn reject_unknown_keys(table: toml.Value, allowed: [str], path: str) fails { ConfigError } {
@@ -1096,6 +1173,9 @@ pub fn parse_config(text: str) -> GatewayConfig fails { ConfigError } {
     let default_profile: RouteProfile = .Balanced
     let custom_ca_bundle: Option<str> = .None
     let control_secret_ref: Option<str> = .None
+    let inference_secret_ref: Option<str> = .None
+    let tls_cert_path: Option<str> = .None
+    let tls_key_path: Option<str> = .None
     let privacy_mode = false
     let runtime_path: Option<str> = .None
     let control_plane = ControlPlaneConfig {}
@@ -1113,6 +1193,9 @@ pub fn parse_config(text: str) -> GatewayConfig fails { ConfigError } {
                 "default_profile",
                 "custom_ca_bundle",
                 "control_secret_ref",
+                "inference_secret_ref",
+                "tls_cert_path",
+                "tls_key_path",
                 "privacy_mode",
                 "runtime_path",
                 "ledger_path",
@@ -1145,6 +1228,18 @@ pub fn parse_config(text: str) -> GatewayConfig fails { ConfigError } {
         }
         if gw_val.get("control_secret_ref").is_some() {
             control_secret_ref = .Some(require_str(gw_val, "control_secret_ref", "gateway.control_secret_ref")?.trim())
+        }
+        if gw_val.get("inference_secret_ref").is_some() {
+            inference_secret_ref = .Some(require_str(gw_val, "inference_secret_ref", "gateway.inference_secret_ref")?.trim())
+        }
+        if gw_val.get("tls_cert_path").is_some() {
+            tls_cert_path = .Some(require_str(gw_val, "tls_cert_path", "gateway.tls_cert_path")?.trim())
+        }
+        if gw_val.get("tls_key_path").is_some() {
+            tls_key_path = .Some(require_str(gw_val, "tls_key_path", "gateway.tls_key_path")?.trim())
+        }
+        if tls_cert_path.is_some() != tls_key_path.is_some() {
+            fail config_error("gateway.tls_cert_path", "tls_cert_path and tls_key_path must be configured together")
         }
         privacy_mode = optional_bool(gw_val, "privacy_mode", false, "gateway.privacy_mode")?
         if gw_val.get("runtime_path").is_some() {
@@ -1180,7 +1275,23 @@ pub fn parse_config(text: str) -> GatewayConfig fails { ConfigError } {
         }
     }
     if doc.get("control_plane") is .Some(cp_val) {
-        reject_unknown_keys(cp_val, ["cors_allow_origins", "allow_private_network"], "control_plane")?
+        reject_unknown_keys(cp_val, ["host", "port", "cors_allow_origins", "allow_private_network"], "control_plane")?
+        let cp_host = optional_str(cp_val, "host", "127.0.0.1", "control_plane.host")?
+        let _ = parse_bind_ipv4(cp_host) catch {
+            err => fail config_error("control_plane.host", err.message)
+        }
+        let cp_port: u16 = 0
+        if cp_val.get("port") is .Some(cp_port_val) {
+            match cp_port_val {
+                .Int { v } => {
+                    if v < 0 || v > 65535 {
+                        fail config_error("control_plane.port", "port must be between 0 and 65535")
+                    }
+                    cp_port = v.to_u16()
+                }
+                _ => fail config_error("control_plane.port", "expected integer port between 0 and 65535")
+            }
+        }
         let origins = string_list(cp_val, "cors_allow_origins", "control_plane.cors_allow_origins")? ?? []
         for origin in origins {
             if !is_allowed_control_origin(origin) {
@@ -1189,6 +1300,8 @@ pub fn parse_config(text: str) -> GatewayConfig fails { ConfigError } {
         }
         let allow_pna = optional_bool(cp_val, "allow_private_network", false, "control_plane.allow_private_network")?
         control_plane = ControlPlaneConfig {
+            host: cp_host.trim(),
+            port: cp_port,
             cors_allow_origins: move origins,
             allow_private_network: allow_pna,
         }
@@ -1207,6 +1320,9 @@ pub fn parse_config(text: str) -> GatewayConfig fails { ConfigError } {
         default_profile,
         custom_ca_bundle,
         control_secret_ref,
+        inference_secret_ref,
+        tls_cert_path,
+        tls_key_path,
         privacy_mode,
         runtime_path,
         control_plane,
@@ -1289,6 +1405,21 @@ pub fn serialize_config_toml(config: GatewayConfig) -> str {
         push_toml_str(mut out, v)
         out.push("\n")
     }
+    if config.inference_secret_ref is .Some(v) {
+        out.push("inference_secret_ref = ")
+        push_toml_str(mut out, v)
+        out.push("\n")
+    }
+    if config.tls_cert_path is .Some(v) {
+        out.push("tls_cert_path = ")
+        push_toml_str(mut out, v)
+        out.push("\n")
+    }
+    if config.tls_key_path is .Some(v) {
+        out.push("tls_key_path = ")
+        push_toml_str(mut out, v)
+        out.push("\n")
+    }
     if config.runtime_path is .Some(v) {
         out.push("runtime_path = ")
         push_toml_str(mut out, v)
@@ -1314,8 +1445,11 @@ pub fn serialize_config_toml(config: GatewayConfig) -> str {
         push_toml_str(mut out, v)
         out.push("\n")
     }
-    if !config.control_plane.cors_allow_origins.is_empty() || config.control_plane.allow_private_network {
-        out.push("\n[control_plane]\ncors_allow_origins = ")
+    if config.control_plane.host != "127.0.0.1" || config.control_plane.port != 0
+        || !config.control_plane.cors_allow_origins.is_empty() || config.control_plane.allow_private_network {
+        out.push("\n[control_plane]\nhost = ")
+        push_toml_str(mut out, config.control_plane.host)
+        out.push("\nport = ${config.control_plane.port}\ncors_allow_origins = ")
         push_toml_str_array(mut out, config.control_plane.cors_allow_origins)
         out.push("\nallow_private_network = ${config.control_plane.allow_private_network}\n")
     }

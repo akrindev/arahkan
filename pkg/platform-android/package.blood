@@ -1,0 +1,10 @@
+Package {
+    name: "arahkan.platform_android"
+    version: "0.1.0"
+    caps: []
+    // @export C ABI surface for the cdylib seam; no imported symbols.
+    ffi: Ffi { symbols: ["arahkan_android_min_api", "arahkan_android_page_alignment", "arahkan_android_supports_page_size"] }
+    deps: [
+        Dep { name: "arahkan.domain", caps: [] }
+    ]
+}

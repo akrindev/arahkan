@@ -223,6 +223,9 @@ jobs:
       - name: Run guardrail and voice script self-tests
         run: bash scripts/ci/test-guardrails.sh
 
+      - name: Run release packaging and ELF alignment self-tests
+        run: python3 scripts/ci/test-release-packaging.py
+
   linux:
     name: Linux check, lint, test, and smoke (ubuntu-26.04)
     needs: [scope]
@@ -692,9 +695,47 @@ jobs:
           compression-level: 0
           retention-days: 7
 
+  android:
+    name: Android arm64-v8a library seam and 16 KiB alignment
+    needs: [scope]
+    if: always() && needs.scope.result == 'success' && needs.scope.outputs.code == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup pinned Blood
+        uses: ./.github/actions/setup-blood
+        with:
+          save_caches: "false"
+
+      - name: Cross-compile the isolated Android library seam
+        run: |
+          set -euo pipefail
+          if [ -z "${ANDROID_NDK_HOME:-}" ]; then
+            for root in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" /usr/local/lib/android/sdk; do
+              [ -n "$root" ] && [ -d "$root/ndk" ] || continue
+              candidate=$(find "$root/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+              if [ -n "$candidate" ]; then
+                export ANDROID_NDK_HOME="$candidate"
+                break
+              fi
+            done
+          fi
+          if [ -z "${ANDROID_NDK_HOME:-}" ] || [ ! -d "$ANDROID_NDK_HOME" ]; then
+            echo "::error::Android NDK (API 28+) not found; set ANDROID_NDK_HOME or ANDROID_HOME"
+            exit 1
+          fi
+          echo "ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
+          mkdir -p target
+          blood build arahkan.platform_android --target aarch64-linux-android --emit cdylib -o target/libarahkan.so
+          python3 scripts/ci/check-elf-alignment.py target/libarahkan.so
+
   ci-merge-gate:
     name: ci-merge-gate
-    needs: [scope, voice-check, guardrails, linux, macos, windows, npm-package]
+    needs: [scope, voice-check, guardrails, linux, macos, windows, npm-package, android]
     if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     runs-on: ubuntu-slim
     timeout-minutes: 5
@@ -712,6 +753,7 @@ jobs:
           MACOS_RESULT: ${{ needs.macos.result }}
           WINDOWS_RESULT: ${{ needs.windows.result }}
           NPM_RESULT: ${{ needs.npm-package.result }}
+          ANDROID_RESULT: ${{ needs.android.result }}
         run: |
           set -eu
           echo "event=$EVENT scope=$SCOPE_RESULT code=$CODE_SCOPE macos_scope=$MACOS_SCOPE windows_scope=$WINDOWS_SCOPE voice=$VOICE_RESULT guardrails=$GUARDRAILS_RESULT linux=$LINUX_RESULT macos=$MACOS_RESULT windows=$WINDOWS_RESULT"
@@ -755,9 +797,11 @@ jobs:
           if [ "$CODE_SCOPE" = "true" ]; then
             require_success "guardrails" "$GUARDRAILS_RESULT"
             require_success "linux" "$LINUX_RESULT"
+            require_success "android" "$ANDROID_RESULT"
           else
             require_skipped_or_success "guardrails" "$GUARDRAILS_RESULT"
             require_skipped_or_success "linux" "$LINUX_RESULT"
+            require_skipped_or_success "android" "$ANDROID_RESULT"
           fi
 
           if [ "$MACOS_SCOPE" = "true" ]; then

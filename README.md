@@ -154,3 +154,13 @@ Cross-origin browser access is opt-in through
 `control_plane.cors_allow_origins` (HTTPS or loopback origins only) in
 `arahkan.toml`. Private Network Access preflight is answered only when
 `control_plane.allow_private_network = true`.
+
+## Headless deployment
+
+`arahkan-daemon --headless --no-web-ui --config arahkan.toml` runs the
+Gateway as a server with fail-closed startup: distinct admin and
+inference tokens, an explicit env/file/vault secret backend, and inbound
+TLS (`gateway.tls_cert_path` / `gateway.tls_key_path`) for any
+non-loopback bind. Plain HTTP on a non-loopback address is always
+refused. See [Headless deployment](docs/headless.md) and
+`docs/examples/arahkan-headless.toml`.

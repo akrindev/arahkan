@@ -171,7 +171,11 @@ test "Control Plane secret origin guard allows loopback and HTTPS and blocks pla
     assert !is_allowed_secret_origin(.Some("http://arahkan.example.com"), host, true)
     assert !is_allowed_secret_origin(.Some("http://dashboardé.test"), host, true)
     assert !is_allowed_secret_origin(.Some("https://arahkan.example.com"), host, false)
-    assert !is_allowed_secret_origin(.None, .Some("arahkan.example.com"), true)
+    // Headless HTTPS: a secure transport with a remote Host accepts HTTPS
+    // origins and bearer-authenticated non-browser clients, never plain HTTP.
+    assert is_allowed_secret_origin(.Some("https://arahkan.example.com"), .Some("arahkan.example.com"), true)
+    assert !is_allowed_secret_origin(.Some("http://arahkan.example.com"), .Some("arahkan.example.com"), true)
+    assert is_allowed_secret_origin(.None, .Some("arahkan.example.com"), true)
     assert !is_allowed_secret_origin(.None, host, false)
     assert is_allowed_secret_origin(.None, host, true)
     assert !is_allowed_secret_origin(.None, .None, false)

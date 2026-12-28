@@ -81,6 +81,41 @@ priv fn take_flight(
     found
 }
 
+priv fn inference_token_matches(token: str, expected: [u8]) -> bool {
+    if expected.is_empty() || expected.len() != token.len() { return false }
+    let diff: u8 = 0
+    for i in 0..expected.len() {
+        diff = diff | (token.byte(i) ^ expected[i])
+    }
+    diff == 0
+}
+
+// Inference authentication is opt-in locally and mandatory headless (startup
+// validation requires inference_secret_ref there). When configured, every
+// inference route except /health requires the token as a bearer credential
+// or x-api-key header; a missing or unreadable secret fails closed.
+priv fn inference_authorized(config: arahkan.domain.GatewayConfig, req: http.Request, path: str) -> bool needs { SecretStore } {
+    if path == "/health" { return true }
+    let .Some(reference) = config.inference_secret_ref else { return true }
+    let token = req.bearer() ?? req.header("x-api-key") ?? ""
+    defer zeroize_oauth_text(move token)
+    if token.is_empty() { return false }
+    let secret = match try SecretStore.get(reference) {
+        .Ok(found) => move found
+        .Err(_) => return false
+    }
+    defer arahkan.domain.SecretBytes.zeroize(move secret)
+    inference_token_matches(token, secret.as_bytes())
+}
+
+priv fn inference_unauthorized() -> http.Response {
+    http.Response.with_header(
+        http.Response.error_json(401, "unauthorized", "A valid inference bearer token is required"),
+        "WWW-Authenticate",
+        "Bearer",
+    )
+}
+
 pub layer GatewayApp(config: arahkan.domain.GatewayConfig): http.App needs { UpstreamTransport, SecretStore, std.sys.Clock, QuotaRuntime, OAuthRuntime } {
     let runtime: RouterRuntime = RouterRuntime.from_config(config)
     defer RouterRuntime.release(move runtime)
@@ -99,6 +134,9 @@ pub layer GatewayApp(config: arahkan.domain.GatewayConfig): http.App needs { Ups
             return answer.into_json_error()
         }
         let path = std.text.from_utf8_slice(req.path()) ?? ""
+        if !inference_authorized(config, req, path) {
+            return inference_unauthorized()
+        }
         let now_ms = wall_ms()
         dispatch_request_with_runtime(config, .Some(RouterRuntime.share(runtime)), now_ms, req.method(), path, req.body_bytes()).response
     }
@@ -220,6 +258,9 @@ pub layer GatewayExchangeWithRuntime(
         } else {
             config.clone()
         }
+        if !inference_authorized(live_config, req, path) {
+            return .Reply(inference_unauthorized())
+        }
         match begin_request_with_runtime(live_config, .Some(RouterRuntime.share(runtime)), now_ms, req.method(), path, req.body_bytes()) {
             .Buffered(result) => .Reply(result.response)
             .Streaming(active) => {
@@ -319,6 +360,9 @@ pub layer GatewayExchange(config: arahkan.domain.GatewayConfig): http.Exchange n
         }
         let now_ms = wall_ms()
         let live_config = if ControlPlane.enabled() { QuotaRuntime.control_view(config).config } else { config.clone() }
+        if !inference_authorized(live_config, req, path) {
+            return .Reply(inference_unauthorized())
+        }
         match begin_request_with_runtime(live_config, .Some(RouterRuntime.share(runtime)), now_ms, req.method(), path, req.body_bytes()) {
             .Buffered(result) => .Reply(result.response)
             .Streaming(active) => {
