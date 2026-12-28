@@ -11,7 +11,9 @@ pub const ABI_VERSION: u32 = 1
 
 priv const MAX_INPUT_BYTES: u64 = 1024 * 1024
 
-@derive(Eq, Show, std.Json)
+// Show is omitted on every bridge envelope: BridgeEvent carries the
+// write-only credential and replies carry command bodies.
+@derive(Eq, std.Json)
 priv struct BridgeEvent {
     pub type: str
     pub id: str = ""
@@ -28,19 +30,19 @@ priv struct BridgeEvent {
     pub profile_response: Option<arahkan.domain.ProfileResponse> = .None
 }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, std.Json)
 priv struct PushEnvelope {
     pub state: Option<arahkan.ui_shared.DashboardState> = .None
     pub width: u32 = 1200
     pub event: BridgeEvent
 }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, std.Json)
 priv struct DrainEnvelope {
     pub state: arahkan.ui_shared.DashboardState
 }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, std.Json)
 priv struct PushReply {
     pub state: arahkan.ui_shared.DashboardState
     pub view: arahkan.ui_shared.DashboardView
@@ -48,7 +50,7 @@ priv struct PushReply {
     pub command: Option<arahkan.ui_shared.GatewayCommand> = .None
 }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, std.Json)
 priv struct DrainReply {
     pub state: arahkan.ui_shared.DashboardState
     pub commands: Vec<arahkan.ui_shared.GatewayCommand>
@@ -99,6 +101,7 @@ pub fn handle_push(input: str) -> str {
         "tick" => .Some(arahkan.ui_shared.DashboardMsg.Tick(event.now_ms))
         "switch_profile" => .Some(arahkan.ui_shared.DashboardMsg.SwitchProfile(event.profile.clone()))
         "toggle_account" => .Some(arahkan.ui_shared.DashboardMsg.ToggleAccount(event.id.clone(), event.enabled))
+        "enable_privacy_mode" => .Some(arahkan.ui_shared.DashboardMsg.EnablePrivacyMode)
         "set_origin" => .Some(arahkan.ui_shared.DashboardMsg.SetGatewayOrigin(event.origin.clone()))
         "lock" => .Some(arahkan.ui_shared.DashboardMsg.Lock)
         "sign_out" => .Some(arahkan.ui_shared.DashboardMsg.SignOut)

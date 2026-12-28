@@ -71,8 +71,10 @@ pub fn ConnectionState.id(state: ConnectionState) -> str {
     }
 }
 
-// One host-executed mutation with its JSON request body.
-@derive(Eq, Show, std.Json)
+// One host-executed mutation with its JSON request body. Show is omitted
+// on purpose: a credential command body carries a write-only secret, and
+// formatting must never be able to leak it.
+@derive(Eq, std.Json)
 pub struct GatewayCommand {
     pub kind: str
     pub method: str = ""
@@ -80,11 +82,13 @@ pub struct GatewayCommand {
     pub body: str = ""
 }
 
-@derive(Eq, Show, std.Json)
+// Show is omitted: pending commands may carry request bodies.
+@derive(Eq, std.Json)
 pub struct DashboardState {
     pub section: DashboardSection = .Overview
     pub connection: ConnectionState = .Locked
     pub seq: u64 = 0
+    pub profile_seq: u64 = 0
     pub last_sync_ms: u64 = 0
     pub gateway_origin: str = ""
     pub active_profile: str = ""
@@ -112,6 +116,7 @@ pub enum DashboardMsg {
     Tick(u64)
     SwitchProfile(str)
     ToggleAccount(str, bool)
+    EnablePrivacyMode
     SetGatewayOrigin(str)
     Lock
     SignOut
@@ -125,11 +130,19 @@ pub fn update(mut state: DashboardState, move msg: DashboardMsg) {
             if connection == .Connected { state.last_sync_ms = now_ms }
         }
         .SnapshotReceived(snapshot, now_ms) => {
+            // Quota freshness is judged against the last snapshot only.
+            // Config, profile, and generic event envelopes share the server
+            // sequence and can legitimately run ahead of a quota delta that
+            // was published before them; comparing against the global seq
+            // would discard live quota. An equal-seq snapshot is a refresh
+            // of the same server state and replaces the previous one.
             if state.snapshot is .Some(current) {
-                if snapshot.seq < state.seq || snapshot.seq <= current.seq { return }
+                if snapshot.seq < current.seq { return }
             }
             state.seq = std.num.max(state.seq, snapshot.seq)
-            state.active_profile = snapshot.active_profile.clone()
+            if snapshot.seq >= state.profile_seq {
+                state.active_profile = snapshot.active_profile.clone()
+            }
             state.snapshot = .Some(move snapshot)
             state.last_sync_ms = now_ms
             if state.connection == .DisconnectedStale || state.connection == .Reconnecting {
@@ -137,13 +150,24 @@ pub fn update(mut state: DashboardState, move msg: DashboardMsg) {
             }
         }
         .ConfigReceived(config, now_ms) => {
+            if state.config is .Some(current) {
+                if config.seq < current.seq { return }
+            }
             state.seq = std.num.max(state.seq, config.seq)
             state.config = .Some(move config)
             state.last_sync_ms = now_ms
         }
         .ProfileReceived(profile) => {
+            if profile.seq < state.profile_seq { return }
+            state.profile_seq = profile.seq
             state.seq = std.num.max(state.seq, profile.seq)
-            state.active_profile = profile.active_profile.clone()
+            let snapshot_seq = match state.snapshot {
+                .Some(snapshot) => snapshot.seq
+                .None => 0
+            }
+            if profile.seq >= snapshot_seq {
+                state.active_profile = profile.active_profile.clone()
+            }
             state.available_profiles = profile.available_profiles.clone()
         }
         .GatewayEvent(seq, _kind, now_ms) => {
@@ -176,6 +200,20 @@ pub fn update(mut state: DashboardState, move msg: DashboardMsg) {
                 body: std.json.encode(arahkan.domain.AccountToggleRequest { enabled }),
             })
         }
+        .EnablePrivacyMode => {
+            // The one settings write a pairing session may perform; the
+            // Gateway rejects every other config field from a session.
+            if state.read_only() { return }
+            if state.config is .Some(config) {
+                if config.gateway.privacy_mode { return }
+            }
+            state.pending.push(GatewayCommand {
+                kind: "enable_privacy_mode", method: "PUT", path: "/api/v1/config",
+                body: std.json.encode(arahkan.domain.ConfigPatchRequest {
+                    privacy_mode: .Some(true),
+                }),
+            })
+        }
         .SetGatewayOrigin(origin) => state.gateway_origin = origin
         .Lock => {
             clear_session(mut state)
@@ -193,6 +231,7 @@ pub fn update(mut state: DashboardState, move msg: DashboardMsg) {
 priv fn clear_session(mut state: DashboardState) {
     state.connection = .Locked
     state.seq = 0
+    state.profile_seq = 0
     state.last_sync_ms = 0
     state.active_profile.clear()
     state.available_profiles.clear()
@@ -401,6 +440,14 @@ priv fn overview_rows(state: DashboardState) -> Vec<ViewRow> {
     rows
 }
 
+// Structural edits are admin-only on the Control Plane; a pairing session
+// reads them and performs only profile switches, account toggles, and
+// enabling Privacy Mode. The Dashboard states that instead of offering
+// forms the Gateway would reject with 403.
+priv fn admin_note(detail: str) -> ViewRow {
+    ViewRow { kind: "note", label: "Editing requires admin access", detail: detail.clone() }
+}
+
 priv fn provider_rows(state: DashboardState) -> Vec<ViewRow> {
     let rows: Vec<ViewRow> = []
     if state.config is .Some(config) {
@@ -418,19 +465,20 @@ priv fn provider_rows(state: DashboardState) -> Vec<ViewRow> {
                 value: if account.enabled { "Enabled" } else { "Disabled" },
                 detail: "${account.provider_id} · ${account.tier} · credential ${if account.secret_configured { account.secret_masked.clone() } else { "not set" }}",
                 action: "toggle_account:${account.id}:${if account.enabled { "false" } else { "true" }}",
-                enabled: !state.read_only(),
+                enabled: !state.read_only() && !config.gateway.privacy_mode,
             })
             rows.push(ViewRow {
                 kind: "credential_form", label: "Replace credential",
                 value: account.id.clone(),
-                detail: "Write-only. The current value is never shown.",
+                detail: "Credential changes require an admin bearer token. A pairing session cannot submit credentials, so this form stays disabled; replace the credential through an admin client on the Gateway host.",
                 action: "submit_credential:${account.id}",
-                enabled: !state.read_only(),
+                enabled: false,
             })
         }
         if config.providers.is_empty() && config.accounts.is_empty() {
             rows.push(row("empty", "No Providers configured", "Providers and Upstream Accounts appear here."))
         }
+        rows.push(admin_note("Provider and Upstream Account editing requires an admin bearer token; this pairing session can toggle accounts only."))
     } else {
         rows.push(row("empty", "Configuration not loaded", "Connect to a Gateway to load Providers."))
     }
@@ -468,6 +516,7 @@ priv fn route_rows(state: DashboardState) -> Vec<ViewRow> {
     if rows.len() == profiles.len() {
         rows.push(row("empty", "No routes to display", "Routes configured on this Gateway appear here."))
     }
+    rows.push(admin_note("Route editing requires an admin bearer token; this pairing session can switch the Route Profile only."))
     rows
 }
 
@@ -480,6 +529,7 @@ priv fn usage_rows(state: DashboardState) -> Vec<ViewRow> {
             detail: "Soft warning at ${config.budgets.soft_warning_pct}%",
             tabular: true,
         })
+        rows.push(admin_note("Budget editing requires an admin bearer token; this pairing session is read-only for budgets."))
     }
     if state.snapshot is .Some(snapshot) {
         for window in snapshot.windows {
@@ -514,7 +564,17 @@ priv fn settings_rows(state: DashboardState) -> Vec<ViewRow> {
         let gateway = config.gateway
         rows.push(row("stat", "Gateway bind", "${gateway.host}:${gateway.port}"))
         rows.push(row("stat", "Default Route Profile", gateway.default_profile))
-        rows.push(row("stat", "Privacy Mode", if gateway.privacy_mode { "On" } else { "Off" }))
+        rows.push(ViewRow {
+            kind: "stat", label: "Privacy Mode",
+            value: if gateway.privacy_mode { "On" } else { "Off" },
+            detail: if gateway.privacy_mode {
+                "Turning Privacy Mode off requires an admin bearer token."
+            } else {
+                "Enabling Privacy Mode hides identifiers on every surface."
+            },
+            action: if gateway.privacy_mode { "" } else { "enable_privacy_mode" },
+            enabled: !state.read_only() && !gateway.privacy_mode,
+        })
         rows.push(ViewRow {
             kind: "stat", label: "Raw retention", value: "${gateway.raw_retention_days} days",
             tabular: true,
@@ -529,6 +589,7 @@ priv fn settings_rows(state: DashboardState) -> Vec<ViewRow> {
             "stat", "Private Network Access",
             if gateway.allow_private_network { "Enabled" } else { "Disabled" },
         ))
+        rows.push(admin_note("Gateway settings editing requires an admin bearer token, except enabling Privacy Mode, which this pairing session may do."))
     } else {
         rows.push(row("empty", "Settings not loaded", "Connect to a Gateway to load settings."))
     }

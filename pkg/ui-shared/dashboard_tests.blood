@@ -168,3 +168,82 @@ test "Dashboard lock and sign out clear state and queue host commands" {
     assert commands.len() == 1 && commands[0].kind == "sign_out"
     assert commands[0].path == "/api/v1/auth/logout"
 }
+
+test "Dashboard quota delta survives config and profile sequences ahead of it" {
+    let state = connected_state()
+    let newer_config = sample_config()
+    newer_config.seq = 12
+    update(mut state, .ConfigReceived(newer_config, 2000))
+    update(mut state, .ProfileReceived(arahkan.domain.ProfileResponse {
+        seq: 13, active_profile: "balanced", available_profiles: ["balanced"],
+    }))
+    let delta = sample_snapshot(11)
+    delta.accounts[0].remaining_bps = 2500
+    update(mut state, .SnapshotReceived(move delta, 3000))
+    assert state.seq == 13
+    let .Some(snapshot) = state.snapshot else {
+        assert false
+        return
+    }
+    assert snapshot.seq == 11
+    assert snapshot.accounts[0].remaining_bps == 2500
+}
+
+test "Dashboard discards stale config and profile envelopes" {
+    let state = connected_state()
+    let stale_config = sample_config()
+    stale_config.seq = 6
+    stale_config.providers[0].id = "stale-provider"
+    update(mut state, .ConfigReceived(move stale_config, 2000))
+    let .Some(config) = state.config else {
+        assert false
+        return
+    }
+    assert config.seq == 7
+    assert config.providers[0].id == "acme"
+    update(mut state, .ProfileReceived(arahkan.domain.ProfileResponse {
+        seq: 9, active_profile: "free-first", available_profiles: ["free-first"],
+    }))
+    update(mut state, .ProfileReceived(arahkan.domain.ProfileResponse {
+        seq: 8, active_profile: "balanced", available_profiles: ["balanced"],
+    }))
+    assert state.active_profile == "free-first"
+    assert state.seq == 9
+}
+
+test "Dashboard credential form is disabled for pairing sessions with an explanation" {
+    let state = connected_state()
+    update(mut state, .SelectSection(.Providers))
+    let view = render(state, 1200)
+    let found = false
+    for row in view.rows {
+        if row.kind == "credential_form" {
+            found = true
+            assert !row.enabled
+            assert row.detail.contains("admin")
+        }
+    }
+    assert found
+}
+
+test "Dashboard enables Privacy Mode through the session-allowed config patch" {
+    let state = connected_state()
+    update(mut state, .EnablePrivacyMode)
+    let commands = drain_commands(mut state)
+    assert commands.len() == 1
+    assert commands[0].kind == "enable_privacy_mode"
+    assert commands[0].method == "PUT"
+    assert commands[0].path == "/api/v1/config"
+    let patch = std.json.decode<arahkan.domain.ConfigPatchRequest>(commands[0].body) catch {
+        std.json.Bad { .. } => {
+            assert false
+            return
+        }
+    }
+    assert patch.privacy_mode == .Some(true)
+    assert patch.expected_seq.is_none()
+    assert patch.default_profile.is_none()
+    assert patch.raw_retention_days.is_none()
+    assert patch.cors_allow_origins.is_none()
+    assert patch.allow_private_network.is_none()
+}
