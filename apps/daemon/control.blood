@@ -1,0 +1,77 @@
+namespace arahkan.daemon
+
+priv fn publish_control_discovery(bound_port: u16, path: str, token: str) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, arahkan.gateway.RuntimeFileAcl,
+} fails { arahkan.gateway.RuntimeFileError } {
+    let discovery = arahkan.domain.RuntimeDiscoveryV1 {
+        host: "127.0.0.1",
+        port: bound_port,
+        control_url: "http://127.0.0.1:$bound_port",
+        admin_token: token.clone(),
+        pid: std.sys.Process.pid().to_u64(),
+        started_at_ms: arahkan.gateway.wall_ms(),
+    }
+    defer arahkan.gateway.zeroize_oauth_text(move discovery.admin_token)
+    arahkan.gateway.write_runtime_discovery(path, discovery)?
+}
+
+/// The Dashboard (issue #32) does not exist yet, so `arahkan ui` must not
+/// print or open a URL that nothing serves. The command refuses explicitly
+/// until the Dashboard lands; pairing through the CLI and the Control
+/// Plane API keeps working in the meantime.
+priv fn ui_unavailable_message() -> str {
+    "arahkan-daemon: the Dashboard is not available yet (issue #32), so there is no page to open; pairing still works through the CLI (arahkan pair) and the Control Plane API"
+}
+
+priv fn run_pair_command(
+    args: Vec<str>, config: arahkan.domain.GatewayConfig,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, arahkan.gateway.UpstreamTransport, arahkan.gateway.RuntimeFileAcl } {
+    if args[0] == "ui" {
+        std.sys.Stdio.eprintln(ui_unavailable_message())
+        return 1u8
+    }
+    let ttl: u64 = arahkan.domain.DEFAULT_PAIR_TTL_SEC
+    let path = config.runtime_path.clone()
+    let idx: u64 = 1
+    while idx < args.len() {
+        let arg = args[idx]
+        if arg == "--runtime-path" && idx + 1 < args.len() {
+            path = .Some(args[idx + 1].clone())
+            idx += 2
+        } else if arg == "--ttl" && idx + 1 < args.len() {
+            let .Some(parsed) = arahkan.domain.parse_ttl_duration_sec(args[idx + 1]) else {
+                std.sys.Stdio.eprintln("arahkan-daemon: --ttl must be between 1s and 1h")
+                return 1u8
+            }
+            ttl = parsed
+            idx += 2
+        } else {
+            std.sys.Stdio.eprintln("arahkan-daemon: expected pair [--ttl 5m], optionally with --runtime-path PATH")
+            return 1u8
+        }
+    }
+    let selected_path = if path.is_some() { path.clone() } else { arahkan.gateway.default_runtime_path() }
+    let .Some(runtime_path) = selected_path else {
+        std.sys.Stdio.eprintln("arahkan-daemon: no runtime discovery path is available")
+        return 1u8
+    }
+    let .Ok(discovery) = try arahkan.gateway.load_runtime_discovery(runtime_path) else {
+        std.sys.Stdio.eprintln("arahkan-daemon: could not read secure runtime discovery")
+        return 1u8
+    }
+    let response = try arahkan.gateway.request_pairing_code_loopback(discovery, ttl)
+    arahkan.gateway.zeroize_oauth_text(move discovery.admin_token)
+    let .Ok(pair) = move response else {
+        std.sys.Stdio.eprintln("arahkan-daemon: Gateway did not issue a pairing code")
+        return 1u8
+    }
+    let line = std.json.encode(pair)
+    defer {
+        arahkan.gateway.zeroize_oauth_text(move line)
+        arahkan.gateway.zeroize_oauth_text(move pair.code)
+    }
+    if (try std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))).is_err() {
+        return 1u8
+    }
+    0u8
+}

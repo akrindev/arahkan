@@ -1,0 +1,23 @@
+namespace arahkan.platform_security_desktop
+
+@target(os: "linux", os: "macos")
+@tag("native")
+test "config persistence follows a config symlink instead of replacing it" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("arahkan-config-link-")?
+        defer { dir.close() ?? () }
+        let target = std.path.join(dir.path(), "real.toml")
+        std.sys.Fs.write(target, std.bytes.of_str("old\n"))?
+        let link = std.path.join(dir.path(), "arahkan.toml")
+        std.os.symlink(target, link)?
+        arahkan.gateway.persist_config_toml(link, "linked\n")?
+        assert std.sys.Fs.lstat(link)?.kind is .Symlink
+        assert std.sys.Fs.read_text(target)? == "linked\n"
+        assert (std.sys.Fs.lstat(target)?.mode & 0o777u16) == 0o600u16
+        let relative_link = std.path.join(dir.path(), "relative.toml")
+        std.os.symlink("real.toml", relative_link)?
+        arahkan.gateway.persist_config_toml(relative_link, "relative\n")?
+        assert std.sys.Fs.read_text(target)? == "relative\n"
+        assert std.sys.Fs.list(dir.path())?.len() == 3
+    }
+}

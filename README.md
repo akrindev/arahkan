@@ -90,3 +90,67 @@ Invoke-RestMethod http://127.0.0.1:8787/v1/chat/completions -Method Post -Conten
 ## Configure routing
 
 Edit `arahkan.toml` to add Upstream Accounts, change the models behind a Route, or select a routing strategy. Use Tier Pools to select Targets by billing tier, account tags, and model capabilities. Free Tier Pools require explicit opt-in before falling through to a paid tier. [Tier Pool configuration](docs/tier-pools.md) · [API keys and OAuth](docs/oauth.md)
+
+## Control Plane API
+
+The Gateway serves inference on the configured `host:port` listener
+and an authenticated Control Plane on a separate loopback listener
+bound to `127.0.0.1` on an ephemeral port, published in the owner-only
+`runtime.json` discovery file. The `/api/v1/*` routes exist only on
+that Control Plane listener, not on the inference listener. The
+Dashboard page is not available yet (issue
+#32): `arahkan ui` refuses explicitly instead of opening a page nothing
+serves, and pairing works through the CLI (`arahkan pair [--ttl 5m]`)
+and the API below. Gateway Target selection is likewise not wired into
+the daemon yet; the target store is a hardened persistence seam only,
+so no endpoint switches the active Gateway Target.
+
+Authentication uses `Authorization: Bearer <token>`; credentials in the
+query string are rejected. Two principals exist:
+
+- **Admin**: the token published in the owner-only `runtime.json`
+  discovery file, or the legacy `gateway.control_secret_ref` secret
+  when configured. Admin may perform every operation, including
+  issuing pairing codes, OAuth login, secret writes, and destructive
+  configuration changes. Rotating `control_secret_ref` replaces the
+  accepted legacy secret immediately.
+- **Session**: a one-hour token obtained by exchanging a one-time
+  pairing code (default lifetime five minutes, at most one hour) at
+  `POST /api/v1/auth/exchange`. Sessions may read state, switch the
+  Route Profile, toggle an Upstream Account, and enable Privacy Mode.
+  Everything else requires admin. `POST /api/v1/auth/logout` revokes
+  the session and closes its event streams.
+
+| Endpoint | Methods | Notes |
+| --- | --- | --- |
+| `/api/v1/health` | GET | Version, sequence, active profile |
+| `/api/v1/snapshot` | GET | Quota and usage state |
+| `/api/v1/events` | GET | Server-Sent Events stream |
+| `/api/v1/auth/pair` | POST | Admin only; issues a one-time pairing code |
+| `/api/v1/auth/exchange` | POST | Exchanges a pairing code for a session |
+| `/api/v1/auth/logout` | POST | Revokes the caller's session |
+| `/api/v1/oauth` | POST | Admin only; OAuth login management |
+| `/api/v1/profile` | GET, PUT, POST | Route Profile; switches are runtime-only |
+| `/api/v1/providers` | GET, PUT, POST | Provider configuration |
+| `/api/v1/providers/{id}` | DELETE | Refused while accounts reference it |
+| `/api/v1/accounts` | GET, PUT, POST | Upstream Accounts; secrets are write-only |
+| `/api/v1/accounts/{id}` | PATCH, DELETE | PATCH toggles `enabled` |
+| `/api/v1/routes` | GET, PUT, POST | Route configuration |
+| `/api/v1/routes/{name}` | DELETE | |
+| `/api/v1/budgets` | GET, PUT | Budget configuration |
+| `/api/v1/config` | GET, PUT | Gateway settings, CORS, Privacy Mode |
+
+Configuration writes accept an optional `expected_seq`; a stale value
+fails with `409` and the latest sequence. Request bodies are capped at
+256 KiB, and malformed bodies fail with `400` without disturbing the
+Gateway. Configuration edits persist to the `--config` file; a Gateway
+started without one refuses edits with `503 config_not_persistent`
+instead of applying them only in memory. Secret values submitted
+through the API are stored in the credential store and never returned
+by any view, snapshot, event, or persisted config file; submission
+requires a loopback or HTTPS origin.
+
+Cross-origin browser access is opt-in through
+`control_plane.cors_allow_origins` (HTTPS or loopback origins only) in
+`arahkan.toml`. Private Network Access preflight is answered only when
+`control_plane.allow_private_network = true`.

@@ -452,3 +452,163 @@ test "Compiled Limit Feed includes gpt-6-luna baseline metadata and pricing" {
         cached_input_usd_per_million: "0.01",
     })
 }
+
+test "SnapshotV1 privacy redaction masks labels and monetary figures while keeping percentages" {
+    let snap = SnapshotV1 {
+        seq: 7,
+        generated_at_ms: 1000,
+        active_profile: "balanced",
+        accounts: [
+            AccountQuotaSummary {
+                account_id: "acct-1",
+                provider_id: "openai",
+                label: "Corp Card Billing",
+                remaining_bps: 4200,
+                confidence: .Exact,
+            },
+        ],
+        windows: [
+            Window {
+                scope: .Account,
+                account_id: "acct-1",
+                provider_id: "openai",
+                metric: .CostUsd,
+                kind: .BillingCycle,
+                limit_units: 10_000,
+                used_units: 5_800,
+                remaining_units: 4_200,
+                remaining_bps: 4200,
+                confidence: .Exact,
+                is_bottleneck: true,
+            },
+            Window {
+                scope: .Model,
+                account_id: "acct-1",
+                provider_id: "openai",
+                target_model: "gpt-6-luna",
+                metric: .Requests,
+                kind: .Fixed,
+                period_sec: 60,
+                limit_units: 500,
+                used_units: 100,
+                remaining_units: 400,
+                remaining_bps: 8000,
+                confidence: .Exact,
+            },
+        ],
+        budget_warnings: [
+            BudgetWarning {
+                scope: "account",
+                account_id: "acct-1",
+                used_pct: 85,
+                hard_capped: false,
+                spent_usd: "85.00",
+                limit_usd: "100.00",
+            },
+        ],
+        needs_reauth: [
+            AccountReauthNotice { account_id: "acct-1", label: "Corp Card Billing" },
+        ],
+    }
+    let redacted = snap.redact_for_privacy()
+    assert redacted.privacy_redacted
+    assert redacted.accounts[0].label == "Upstream Account"
+    assert redacted.accounts[0].remaining_bps == 4200
+    assert redacted.needs_reauth[0].label == "Upstream Account"
+    assert redacted.budget_warnings[0].spent_usd == ""
+    assert redacted.budget_warnings[0].limit_usd == ""
+    assert redacted.budget_warnings[0].used_pct == 0
+    assert redacted.accounts[0].account_id == "redacted"
+    assert redacted.accounts[0].provider_id == "redacted"
+    assert redacted.windows[0].account_id == "redacted"
+    assert redacted.windows[1].target_model == "redacted"
+    assert redacted.budget_warnings[0].account_id == "redacted"
+    assert redacted.needs_reauth[0].account_id == "redacted"
+    assert !std.json.encode(redacted).contains("acct-1")
+    assert !std.json.encode(redacted).contains("gpt-6-luna")
+    assert redacted.windows[0].limit_units == 0
+    assert redacted.windows[0].used_units == 0
+    assert redacted.windows[0].remaining_units == 0
+    assert redacted.windows[0].remaining_bps == 4200
+    assert redacted.windows[1].remaining_units == 400
+}
+
+test "SnapshotV1.redact_for_privacy masks identifiers, labels, money, and budget percentages" {
+    let raw = SnapshotV1 {
+        seq: 7,
+        generated_at_ms: 1000,
+        active_profile: "balanced",
+        accounts: [
+            AccountQuotaSummary {
+                account_id: "acct-1",
+                provider_id: "openai",
+                label: "Work Billing",
+                remaining_bps: 4200,
+                confidence: .Exact,
+            },
+        ],
+        windows: [
+            Window {
+                scope: .Account,
+                account_id: "acct-1",
+                provider_id: "openai",
+                metric: .CostUsd,
+                kind: .BillingCycle,
+                limit_units: 5000,
+                used_units: 2900,
+                remaining_units: 2100,
+                remaining_bps: 4200,
+                confidence: .Exact,
+                is_bottleneck: true,
+            },
+            Window {
+                scope: .Model,
+                account_id: "acct-1",
+                provider_id: "openai",
+                target_model: "gpt-6-luna",
+                metric: .Requests,
+                kind: .Fixed,
+                period_sec: 60,
+                limit_units: 500,
+                used_units: 10,
+                remaining_units: 490,
+                remaining_bps: 9800,
+                confidence: .Exact,
+            },
+        ],
+        budget_warnings: [
+            BudgetWarning {
+                scope: "account",
+                account_id: "acct-1",
+                used_pct: 85,
+                hard_capped: false,
+                spent_usd: "42.50",
+                limit_usd: "50.00",
+            },
+        ],
+        needs_reauth: [
+            AccountReauthNotice { account_id: "acct-1", label: "Work Billing" },
+        ],
+    }
+    let redacted = SnapshotV1.redact_for_privacy(raw)
+    assert redacted.privacy_redacted
+    assert redacted.accounts[0].label == "Upstream Account"
+    assert redacted.accounts[0].remaining_bps == 4200
+    assert redacted.needs_reauth[0].label == "Upstream Account"
+    assert redacted.budget_warnings[0].spent_usd == ""
+    assert redacted.budget_warnings[0].limit_usd == ""
+    assert redacted.budget_warnings[0].used_pct == 0
+    assert redacted.accounts[0].account_id == "redacted"
+    assert redacted.accounts[0].provider_id == "redacted"
+    assert redacted.windows[0].account_id == "redacted"
+    assert redacted.windows[1].target_model == "redacted"
+    assert redacted.budget_warnings[0].account_id == "redacted"
+    assert redacted.needs_reauth[0].account_id == "redacted"
+    assert !std.json.encode(redacted).contains("acct-1")
+    assert !std.json.encode(redacted).contains("gpt-6-luna")
+    assert redacted.windows[0].limit_units == 0
+    assert redacted.windows[0].used_units == 0
+    assert redacted.windows[0].remaining_units == 0
+    assert redacted.windows[0].remaining_bps == 4200
+    assert redacted.windows[1].remaining_units == 490
+}

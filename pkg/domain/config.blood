@@ -175,6 +175,8 @@ pub struct GatewayConfig {
     pub custom_ca_bundle: Option<str> = .None
     pub control_secret_ref: Option<str> = .None
     pub privacy_mode: bool = false
+    pub runtime_path: Option<str> = .None
+    pub control_plane: ControlPlaneConfig = ControlPlaneConfig {}
     pub ledger_path: Option<str> = .None
     pub widget_snapshot_path: Option<str> = .None
     pub raw_retention_days: u32 = DEFAULT_RAW_RETENTION_DAYS
@@ -407,10 +409,11 @@ priv fn parse_dialect(raw: str, path: str) -> Dialect fails { ConfigError } {
 priv fn parse_auth_kind(raw: str, path: str) -> AuthKind fails { ConfigError } {
     match raw {
         "bearer" => .Bearer
+        "basic" => .Basic
         "x_api_key" => .XApiKey
         "x_goog_api_key" => .XGoogApiKey
         "none" => .None
-        _ => fail config_error(path, "unsupported auth_kind '$raw' (expected bearer, x_api_key, x_goog_api_key, or none)")
+        _ => fail config_error(path, "unsupported auth_kind '$raw' (expected bearer, basic, x_api_key, x_goog_api_key, or none)")
     }
 }
 
@@ -1087,13 +1090,15 @@ pub fn parse_config(text: str) -> GatewayConfig fails { ConfigError } {
             fail ConfigError { path: "arahkan.toml", message: msg, line, col }
         }
     }
-    reject_unknown_keys(doc, ["gateway", "providers", "accounts", "routes", "budgets", "limit_overrides", "tier_pools", "route_profiles"], "")?
+    reject_unknown_keys(doc, ["gateway", "control_plane", "providers", "accounts", "routes", "budgets", "limit_overrides", "tier_pools", "route_profiles"], "")?
     let host = DEFAULT_BIND_HOST.clone()
     let port: u16 = DEFAULT_BIND_PORT
     let default_profile: RouteProfile = .Balanced
     let custom_ca_bundle: Option<str> = .None
     let control_secret_ref: Option<str> = .None
     let privacy_mode = false
+    let runtime_path: Option<str> = .None
+    let control_plane = ControlPlaneConfig {}
     let ledger_path: Option<str> = .None
     let widget_snapshot_path: Option<str> = .None
     let raw_retention_days: u32 = DEFAULT_RAW_RETENTION_DAYS
@@ -1109,6 +1114,7 @@ pub fn parse_config(text: str) -> GatewayConfig fails { ConfigError } {
                 "custom_ca_bundle",
                 "control_secret_ref",
                 "privacy_mode",
+                "runtime_path",
                 "ledger_path",
                 "widget_snapshot_path",
                 "raw_retention_days",
@@ -1141,6 +1147,10 @@ pub fn parse_config(text: str) -> GatewayConfig fails { ConfigError } {
             control_secret_ref = .Some(require_str(gw_val, "control_secret_ref", "gateway.control_secret_ref")?.trim())
         }
         privacy_mode = optional_bool(gw_val, "privacy_mode", false, "gateway.privacy_mode")?
+        if gw_val.get("runtime_path").is_some() {
+            let rp = require_str(gw_val, "runtime_path", "gateway.runtime_path")?
+            runtime_path = .Some(rp.trim())
+        }
         if gw_val.get("ledger_path") is .Some(_) {
             let lp = require_str(gw_val, "ledger_path", "gateway.ledger_path")?
             ledger_path = .Some(lp.trim())
@@ -1169,6 +1179,20 @@ pub fn parse_config(text: str) -> GatewayConfig fails { ConfigError } {
             limit_feed_cache_path = .Some(cp.trim())
         }
     }
+    if doc.get("control_plane") is .Some(cp_val) {
+        reject_unknown_keys(cp_val, ["cors_allow_origins", "allow_private_network"], "control_plane")?
+        let origins = string_list(cp_val, "cors_allow_origins", "control_plane.cors_allow_origins")? ?? []
+        for origin in origins {
+            if !is_allowed_control_origin(origin) {
+                fail config_error("control_plane.cors_allow_origins", "expected an HTTPS or loopback HTTP origin")
+            }
+        }
+        let allow_pna = optional_bool(cp_val, "allow_private_network", false, "control_plane.allow_private_network")?
+        control_plane = ControlPlaneConfig {
+            cors_allow_origins: move origins,
+            allow_private_network: allow_pna,
+        }
+    }
     let budgets = parse_budgets(doc)?
     let limit_overrides = parse_limit_overrides(doc)?
     let providers = parse_providers(doc)?
@@ -1184,6 +1208,8 @@ pub fn parse_config(text: str) -> GatewayConfig fails { ConfigError } {
         custom_ca_bundle,
         control_secret_ref,
         privacy_mode,
+        runtime_path,
+        control_plane,
         ledger_path,
         widget_snapshot_path,
         raw_retention_days,
@@ -1197,4 +1223,251 @@ pub fn parse_config(text: str) -> GatewayConfig fails { ConfigError } {
         route_profiles,
         routes,
     }
+}
+
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
+}
+
+priv fn push_toml_str(mut out: str, raw: str) {
+    out.push("\"")
+    let start: u64 = 0
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == '\\' || b == '"' || b == '\n' || b == '\r' || b == '\t' || b < 32u8 || b == 127u8 {
+            if i > start {
+                out.push(raw[start..i])
+            }
+            if b == '\\' {
+                out.push("\\\\")
+            } else if b == '"' {
+                out.push("\\\"")
+            } else if b == '\n' {
+                out.push("\\n")
+            } else if b == '\r' {
+                out.push("\\r")
+            } else if b == '\t' {
+                out.push("\\t")
+            } else {
+                let esc: Vec<u8> = ['\\', 'u', '0', '0', hex_nibble(b >> 4), hex_nibble(b & 0x0fu8)]
+                out.push(std.text.from_utf8(esc) ?? "")
+            }
+            start = i + 1
+        }
+    }
+    if start < raw.len() {
+        out.push(raw[start..raw.len()])
+    }
+    out.push("\"")
+}
+
+priv fn push_toml_str_array(mut out: str, items: [str]) {
+    out.push("[")
+    for i in 0..items.len() {
+        if i > 0 { out.push(", ") }
+        push_toml_str(mut out, items[i])
+    }
+    out.push("]")
+}
+
+pub fn serialize_config_toml(config: GatewayConfig) -> str {
+    let out = "[gateway]\n"
+    out.push("host = ")
+    push_toml_str(mut out, config.host)
+    out.push("\nport = ${config.port}\n")
+    out.push("default_profile = ")
+    push_toml_str(mut out, profile_wire_name(config.default_profile))
+    out.push("\nprivacy_mode = ${config.privacy_mode}\n")
+    out.push("raw_retention_days = ${config.raw_retention_days}\n")
+    if config.custom_ca_bundle is .Some(v) {
+        out.push("custom_ca_bundle = ")
+        push_toml_str(mut out, v)
+        out.push("\n")
+    }
+    if config.control_secret_ref is .Some(v) {
+        out.push("control_secret_ref = ")
+        push_toml_str(mut out, v)
+        out.push("\n")
+    }
+    if config.runtime_path is .Some(v) {
+        out.push("runtime_path = ")
+        push_toml_str(mut out, v)
+        out.push("\n")
+    }
+    if config.ledger_path is .Some(v) {
+        out.push("ledger_path = ")
+        push_toml_str(mut out, v)
+        out.push("\n")
+    }
+    if config.widget_snapshot_path is .Some(v) {
+        out.push("widget_snapshot_path = ")
+        push_toml_str(mut out, v)
+        out.push("\n")
+    }
+    if config.limit_feed_url is .Some(v) {
+        out.push("limit_feed_url = ")
+        push_toml_str(mut out, v)
+        out.push("\n")
+    }
+    if config.limit_feed_cache_path is .Some(v) {
+        out.push("limit_feed_cache_path = ")
+        push_toml_str(mut out, v)
+        out.push("\n")
+    }
+    if !config.control_plane.cors_allow_origins.is_empty() || config.control_plane.allow_private_network {
+        out.push("\n[control_plane]\ncors_allow_origins = ")
+        push_toml_str_array(mut out, config.control_plane.cors_allow_origins)
+        out.push("\nallow_private_network = ${config.control_plane.allow_private_network}\n")
+    }
+    if config.budgets.global_monthly_usd.is_some() || config.budgets.soft_warning_pct != DEFAULT_BUDGET_SOFT_WARNING_PCT {
+        out.push("\n[budgets]\n")
+        if config.budgets.global_monthly_usd is .Some(v) {
+            out.push("global_monthly_usd = ")
+            push_toml_str(mut out, v)
+            out.push("\n")
+        }
+        out.push("soft_warning_pct = ${config.budgets.soft_warning_pct}\n")
+    }
+    for ov in config.limit_overrides {
+        out.push("\n[[limit_overrides]]\nprovider_id = ")
+        push_toml_str(mut out, ov.provider_id)
+        out.push("\nmodel_id = ")
+        push_toml_str(mut out, ov.model_id)
+        out.push("\n")
+        if ov.input_usd_per_million is .Some(v) { out.push("input_usd_per_million = "); push_toml_str(mut out, v); out.push("\n") }
+        if ov.output_usd_per_million is .Some(v) { out.push("output_usd_per_million = "); push_toml_str(mut out, v); out.push("\n") }
+        if ov.cached_input_usd_per_million is .Some(v) { out.push("cached_input_usd_per_million = "); push_toml_str(mut out, v); out.push("\n") }
+        if ov.rpm_limit is .Some(v) { out.push("rpm_limit = $v\n") }
+        if ov.tpm_limit is .Some(v) { out.push("tpm_limit = $v\n") }
+        if ov.rolling_window_sec is .Some(v) { out.push("rolling_window_sec = $v\n") }
+        if ov.rolling_token_limit is .Some(v) { out.push("rolling_token_limit = $v\n") }
+    }
+    for p in config.providers {
+        out.push("\n[[providers]]\nid = ")
+        push_toml_str(mut out, p.id)
+        out.push("\ndialect = ")
+        push_toml_str(mut out, dialect_wire_name(p.dialect))
+        out.push("\nbase_url = ")
+        push_toml_str(mut out, p.base_url)
+        out.push("\nauth_kind = ")
+        push_toml_str(mut out, auth_kind_wire_name(p.auth_kind))
+        out.push("\ndefault_tier = ")
+        push_toml_str(mut out, billing_tier_wire_name(p.default_tier))
+        out.push("\n")
+        if p.usage_path is .Some(v) { out.push("usage_path = "); push_toml_str(mut out, v); out.push("\n") }
+        if !p.models.is_empty() { out.push("models = "); push_toml_str_array(mut out, p.models); out.push("\n") }
+        if p.quota_headers is .Some(qh) { out.push("quota_headers = "); push_toml_str(mut out, quota_header_wire_name(qh)); out.push("\n") }
+        if !p.extra_headers.is_empty() {
+            out.push("[providers.extra_headers]\n")
+            for h in p.extra_headers {
+                push_toml_str(mut out, h.name)
+                out.push(" = ")
+                push_toml_str(mut out, h.value)
+                out.push("\n")
+            }
+        }
+        for model in p.model_metadata {
+            out.push("[[providers.model_metadata]]\nid = ")
+            push_toml_str(mut out, model.id)
+            out.push("\ntools = ${model.capabilities.tools}\nvision = ${model.capabilities.vision_images}\n")
+            out.push("structured_output = ${model.capabilities.structured_json_schema}\nreasoning = ${model.capabilities.reasoning}\n")
+            out.push("streaming = ${model.capabilities.streaming}\nsystem_prompt = ${model.capabilities.system_prompt}\n")
+            if model.max_context_tokens > 0 {
+                out.push("max_context_tokens = ${model.max_context_tokens}\n")
+            }
+            if model.cost_per_million_micro_usd != std.u64.MAX {
+                out.push("cost_per_million_micro_usd = ${model.cost_per_million_micro_usd}\n")
+            }
+        }
+        if p.oauth is .Some(o) {
+            out.push("[providers.oauth]\ntoken_url = ")
+            push_toml_str(mut out, o.token_url)
+            out.push("\n")
+            if o.authorize_url is .Some(v) { out.push("authorize_url = "); push_toml_str(mut out, v); out.push("\n") }
+            if o.device_url is .Some(v) { out.push("device_url = "); push_toml_str(mut out, v); out.push("\n") }
+            if !o.client_id.is_empty() { out.push("client_id = "); push_toml_str(mut out, o.client_id); out.push("\n") }
+            if !o.scopes.is_empty() { out.push("scopes = "); push_toml_str_array(mut out, o.scopes); out.push("\n") }
+        }
+    }
+    for a in config.accounts {
+        out.push("\n[[accounts]]\nid = ")
+        push_toml_str(mut out, a.id)
+        out.push("\nprovider = ")
+        push_toml_str(mut out, a.provider_id)
+        out.push("\n")
+        if !a.secret_ref.is_empty() { out.push("secret_ref = "); push_toml_str(mut out, a.secret_ref); out.push("\n") }
+        if !a.label.is_empty() { out.push("label = "); push_toml_str(mut out, a.label); out.push("\n") }
+        out.push("enabled = ${a.enabled}\npoll_usage = ${a.poll_usage}\ntier = ")
+        push_toml_str(mut out, billing_tier_wire_name(a.tier))
+        out.push("\n")
+        if !a.tags.is_empty() { out.push("tags = "); push_toml_str_array(mut out, a.tags); out.push("\n") }
+        if a.monthly_budget_usd is .Some(v) { out.push("monthly_budget_usd = "); push_toml_str(mut out, v); out.push("\n") }
+        out.push("budget_soft_warning_pct = ${a.budget_soft_warning_pct}\nbudget_hard_cap = ${a.budget_hard_cap}\n")
+        if a.oauth is .Some(oa) {
+            out.push("[accounts.oauth]\n")
+            if oa.client_id is .Some(v) { out.push("client_id = "); push_toml_str(mut out, v); out.push("\n") }
+            if oa.client_secret_ref is .Some(v) { out.push("client_secret_ref = "); push_toml_str(mut out, v); out.push("\n") }
+            let auth_mode = match oa.client_secret_auth {
+                .Basic => "client_secret_basic"
+                .Post => "client_secret_post"
+            }
+            out.push("client_secret_auth = \"$auth_mode\"\n")
+            if oa.scopes is .Some(sc) { out.push("scopes = "); push_toml_str_array(mut out, sc); out.push("\n") }
+        }
+    }
+    for pool in config.tier_pools {
+        out.push("\n[[tier_pools]]\nname = ")
+        push_toml_str(mut out, pool.name)
+        out.push("\ntier = ")
+        push_toml_str(mut out, billing_tier_wire_name(pool.tier))
+        out.push("\n")
+        if !pool.tags.is_empty() { out.push("tags = "); push_toml_str_array(mut out, pool.tags); out.push("\n") }
+        if pool.capabilities.tools { out.push("tools = true\n") }
+        if pool.capabilities.vision_images { out.push("vision = true\n") }
+        if pool.capabilities.structured_json_schema { out.push("structured_output = true\n") }
+        if pool.capabilities.reasoning { out.push("reasoning = true\n") }
+        if pool.capabilities.streaming { out.push("streaming = true\n") }
+        if pool.capabilities.system_prompt { out.push("system_prompt = true\n") }
+        if pool.max_context_tokens > 0 { out.push("max_context_tokens = ${pool.max_context_tokens}\n") }
+    }
+    for rp in config.route_profiles {
+        out.push("\n[[route_profiles]]\nname = ")
+        push_toml_str(mut out, profile_wire_name(rp.profile))
+        out.push("\ntier_pools = ")
+        push_toml_str_array(mut out, rp.tier_policy.pools)
+        out.push("\nallow_paid_spillover = ${rp.tier_policy.allow_paid_spillover}\n")
+    }
+    for r in config.routes {
+        out.push("\n[[routes]]\nname = ")
+        push_toml_str(mut out, r.name)
+        out.push("\nstrategy = ")
+        push_toml_str(mut out, strategy_wire_name(r.strategy))
+        out.push("\nstrict_capabilities = ${r.strict_capabilities}\n")
+        out.push("connect_timeout_ms = ${r.connect_timeout_ms}\nidle_timeout_ms = ${r.idle_timeout_ms}\n")
+        if !r.tier_policy.pools.is_empty() {
+            out.push("tier_pools = ")
+            push_toml_str_array(mut out, r.tier_policy.pools)
+            out.push("\n")
+        }
+        if !r.tier_policy.pools.is_empty() || r.tier_policy.allow_paid_spillover {
+            out.push("allow_paid_spillover = ${r.tier_policy.allow_paid_spillover}\n")
+        }
+        for t in r.targets {
+            out.push("\n[[routes.targets]]\naccount = ")
+            push_toml_str(mut out, t.account_id)
+            out.push("\nmodel = ")
+            push_toml_str(mut out, t.model_id)
+            out.push("\n")
+            if t.priority != std.u32.MAX { out.push("priority = ${t.priority}\n") }
+            if t.weight != 1 { out.push("weight = ${t.weight}\n") }
+            if t.is_free_tier { out.push("is_free_tier = true\n") }
+            if t.cost_per_million_micro_usd > 0 { out.push("cost_per_million_micro_usd = ${t.cost_per_million_micro_usd}\n") }
+            if t.capabilities != CapabilityMask.all() {
+                out.push("[routes.targets.capabilities]\ntools = ${t.capabilities.tools}\n")
+                out.push("vision_images = ${t.capabilities.vision_images}\nstructured_json_schema = ${t.capabilities.structured_json_schema}\n")
+                out.push("reasoning = ${t.capabilities.reasoning}\nstreaming = ${t.capabilities.streaming}\nsystem_prompt = ${t.capabilities.system_prompt}\n")
+            }
+        }
+    }
+    out
 }

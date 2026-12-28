@@ -1,0 +1,672 @@
+namespace arahkan.gateway
+
+@tag("native")
+test "Control Plane refuses non-loopback listener addresses" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        for host in ["0.0.0.0", "192.0.2.10"] {
+            let rejected = try {
+                let server = bind_control_server(host, 0)?
+                http.BoundServer.close(move server)
+                false
+            } catch {
+                arahkan.domain.ConfigError { .. } => true
+                std.sys.IoError { .. } => false
+            }
+            assert rejected
+        }
+        let server = bind_control_server("localhost", 0)?
+        let addr = server.addr()
+        http.BoundServer.close(move server)
+        assert addr is .Tcp { addr: http.LOOPBACK, .. }
+    }
+}
+
+@tag("native")
+test "inference exchange serves inference routes and omits Control Plane routes" {
+    let cfg = arahkan.domain.GatewayConfig.default()
+    let rt = RouterRuntime.from_config(cfg)
+    provide {
+        std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(),
+        QuotaRuntime.Off, OAuthLogin.Off, OAuthRuntime.Off, ControlPlane.Off,
+        GatewayExchangeWithRuntime(cfg, move rt, true),
+    } {
+        assert http.call_exchange(http.TestReq.get("/health")).status == 200
+        assert http.call_exchange(http.TestReq.get("/v1/models")).status == 200
+        assert http.call_exchange(http.TestReq.get("/api/v1/health")).status == 404
+        assert http.call_exchange(http.TestReq.get("/api/v1/events")).status == 404
+        assert http.call_exchange(http.TestReq.post("/api/v1/oauth")).status == 404
+    }
+}
+
+@tag("native")
+test "Control Plane exchanges a pairing code once and revokes the session on logout" {
+    let cfg = arahkan.domain.GatewayConfig.default()
+    provide {
+        std.sys.Clock.Test, std.sys.MemFs, http.SseHub.None, SecretStore.Memory(), UpstreamTransport.Memory(), QuotaRuntime.Off, OAuthLogin.Off, OAuthRuntime.Off,
+        ControlCrypto.Memory("control"), ControlPlane.Live(cfg, "admin-token", "http://127.0.0.1:8787", .None, true),
+        ControlExchange,
+    } {
+        let pair_path = "/api/v1/auth/pair"
+        let exchange_path = "/api/v1/auth/exchange"
+        let health_path = "/api/v1/health"
+        assert http.call_exchange(http.TestReq.get("/v1/models")).status == 404
+        assert http.call_exchange(http.TestReq.get(health_path)).status == 401
+        assert http.call_exchange(http.TestReq.post(pair_path)).status == 401
+        let pair_response = http.call_exchange(http.TestReq.post(pair_path).bearer("admin-token"))
+        assert pair_response.status == 200
+        let pair = pair_response.json<arahkan.domain.AuthPairResponse>()?
+        assert !pair_response.body_text()?.contains("ui_url")
+        let request = arahkan.domain.AuthExchangeRequest { code: pair.code.clone() }
+        let exchanged = http.call_exchange(http.TestReq.post(exchange_path).body_json(std.json.encode(request)))
+        assert exchanged.status == 200
+        let session = exchanged.json<arahkan.domain.AuthExchangeResponse>()?
+        assert http.call_exchange(http.TestReq.post(exchange_path).body_json(std.json.encode(request))).status == 401
+        assert http.call_exchange(http.TestReq.get(health_path).bearer(session.access_token)).status == 200
+        assert http.call_exchange(http.TestReq.post(pair_path).bearer(session.access_token)).status == 401
+        assert http.call_exchange(http.TestReq.get("/api/v1/health?token=secret").bearer(session.access_token)).status == 400
+        let logout = http.call_exchange(http.TestReq.post("/api/v1/auth/logout").bearer(session.access_token))
+        assert logout.status == 204
+        assert http.call_exchange(http.TestReq.get(health_path).bearer(session.access_token)).status == 401
+    }
+}
+
+@tag("native")
+test "Control Plane reports stale writes and publishes the committed sequence with privacy redaction" {
+    let cfg = quota_test_config()?
+    let rt = RouterRuntime.from_config(cfg)
+    let quota_rt = RouterRuntime.share(rt)
+    provide {
+        std.sys.Clock.Test, std.sys.MemFs, SecretStore.Memory(), UpstreamTransport.Memory(),
+        OAuthRuntime.Off, OAuthLogin.Off, arahkan.ledger.QuotaStore.Memory(),
+        WidgetSnapshotSink.Memory(), http.SseHub.None,
+        QuotaRuntime.Live(cfg, move quota_rt, arahkan.quota.compiled_in_limit_feed()),
+        ControlCrypto.Memory("test"), ControlPlane.Live(cfg, "admin", "http://127.0.0.1:8787", .Some("arahkan.toml"), true),
+        GatewayExchangeWithRuntime(cfg, move rt, false),
+    } {
+        let current_response = http.call_exchange(http.TestReq.get("/api/v1/config").bearer("admin"))
+        assert current_response.status == 200
+        let current = current_response.json<arahkan.domain.MaskedConfigResponse>()?
+        let profile_response = http.call_exchange(http.TestReq.put("/api/v1/profile").bearer("admin")
+            .body_json(r#"{"profile":"fastest"}"#))
+        assert profile_response.status == 200
+        let profile = profile_response.json<arahkan.domain.ProfileResponse>()?
+        assert profile.active_profile == "fastest"
+        assert profile.seq > current.seq
+        let stale = http.call_exchange(http.TestReq.put("/api/v1/config").bearer("admin")
+            .json(arahkan.domain.ConfigPatchRequest { expected_seq: .Some(current.seq), privacy_mode: .Some(true) }))
+        assert stale.status == 409
+        assert stale.json<arahkan.domain.SeqConflictResponse>()?.latest_seq == profile.seq
+        let deleted = http.call_exchange(http.TestReq.delete("/api/v1/providers/missing").bearer("admin")
+            .json(arahkan.domain.DeleteRequest { expected_seq: .Some(current.seq) }))
+        assert deleted.status == 409
+        let saved = http.call_exchange(http.TestReq.put("/api/v1/config").bearer("admin")
+            .json(arahkan.domain.ConfigPatchRequest { expected_seq: .Some(profile.seq), privacy_mode: .Some(true) }))
+        assert saved.status == 200
+        let next = saved.json<arahkan.domain.MaskedConfigResponse>()?
+        assert next.seq > profile.seq
+        assert next.gateway.privacy_mode
+        assert arahkan.domain.parse_config(std.sys.Fs.read_text("arahkan.toml")?)?.privacy_mode
+        let snapshot = http.call_exchange(http.TestReq.get("/api/v1/snapshot").bearer("admin"))
+        let redacted = snapshot.json<arahkan.quota.SnapshotV1>()?
+        assert redacted.seq == next.seq
+        assert redacted.privacy_redacted
+        let events = http.call_exchange(http.TestReq.get("/api/v1/events").bearer("admin"))
+        assert events.body_text()?.contains(r#""privacy_redacted":true"#)
+        let denied = http.call_exchange(http.TestReq.put("/api/v1/accounts").bearer("admin")
+            .host("127.0.0.1:8787")
+            .header("Origin", "http://dashboard.example")
+            .body_json(r#"{"id":"first","provider_id":"openai","secret_value":"private"}"#))
+        assert denied.status == 403
+        assert !denied.body_text()?.contains("private")
+        let duplicate_origin = http.call_exchange(http.TestReq.put("/api/v1/accounts").bearer("admin")
+            .host("127.0.0.1:8787")
+            .header("Origin", "http://127.0.0.1:8787")
+            .header("Origin", "http://dashboard.example")
+            .body_json(r#"{"id":"first","provider_id":"openai","secret_value":"test-value"}"#))
+        assert duplicate_origin.status == 403
+
+        let rx = std.bytes.Bytes.new()
+        let body = r#"{"id":"first","provider_id":"openai","secret_value":"test-value"}"#
+        rx.push_str("PUT /api/v1/accounts HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nAuthorization: Bearer admin\r\nOrigin: ")
+        rx.push_byte(255u8)
+        rx.push_str("\r\nContent-Length: ${body.len()}\r\n\r\n")
+        let end = rx.len()
+        let head = http.parse_head(rx.view_of(), end)?
+        rx.push_str(body)
+        let span = std.bytes.Span { off: end.to_u32(), len: body.len().to_u32() }
+        let req = http.Request.from_wire(http.WireRequest { head, body: span }, move rx)
+        match ControlPlane.handle(http.RequestMeta {}, req) {
+            .Reply(response) => assert response.status == 403
+            _ => assert false
+        }
+    }
+}
+
+@tag("native")
+test "Control Plane refuses config edits without a config file and declares profile switches runtime-only" {
+    let cfg = quota_test_config()?
+    let rt = RouterRuntime.from_config(cfg)
+    let quota_rt = RouterRuntime.share(rt)
+    provide {
+        std.sys.Clock.Test, std.sys.MemFs, SecretStore.Memory(), UpstreamTransport.Memory(),
+        OAuthRuntime.Off, OAuthLogin.Off, arahkan.ledger.QuotaStore.Memory(),
+        WidgetSnapshotSink.Memory(), http.SseHub.None,
+        QuotaRuntime.Live(cfg, move quota_rt, arahkan.quota.compiled_in_limit_feed()),
+        ControlCrypto.Memory("test"), ControlPlane.Live(cfg, "admin", "http://127.0.0.1:8787", .None, true),
+        GatewayExchangeWithRuntime(cfg, move rt, false),
+    } {
+        let refused = http.call_exchange(http.TestReq.put("/api/v1/config").bearer("admin")
+            .json(arahkan.domain.ConfigPatchRequest { privacy_mode: .Some(true) }))
+        assert refused.status == 503
+        assert refused.json<arahkan.domain.ControlErrorResponse>()?.error == "config_not_persistent"
+        let refused_budget = http.call_exchange(http.TestReq.put("/api/v1/budgets").bearer("admin")
+            .json(arahkan.domain.BudgetsWriteRequest { global_monthly_usd: .Some("10.00") }))
+        assert refused_budget.status == 503
+        let current = http.call_exchange(http.TestReq.get("/api/v1/config").bearer("admin"))
+            .json<arahkan.domain.MaskedConfigResponse>()?
+        assert !current.gateway.privacy_mode
+        assert current.budgets.global_monthly_usd.is_none()
+        let profile_response = http.call_exchange(http.TestReq.put("/api/v1/profile").bearer("admin")
+            .body_json(r#"{"profile":"fastest"}"#))
+        assert profile_response.status == 200
+        assert profile_response.body_text()?.contains(r#""persistent":false"#)
+        let profile = profile_response.json<arahkan.domain.ProfileResponse>()?
+        assert profile.active_profile == "fastest"
+        assert !profile.persistent
+    }
+}
+
+@tag("native")
+test "new Route Targets inherit model metadata capabilities and unknown models claim none" {
+    let cfg = arahkan.domain.parse_config(r#"
+[[providers]]
+id = "custom"
+dialect = "openai_chat"
+base_url = "https://custom.example"
+auth_kind = "none"
+models = ["known-model", "mystery-model"]
+[[providers.model_metadata]]
+id = "known-model"
+tools = true
+reasoning = true
+
+[[accounts]]
+id = "first"
+provider = "custom"
+
+[[accounts]]
+id = "second"
+provider = "custom"
+
+[[routes]]
+name = "chat"
+[[routes.targets]]
+account = "first"
+model = "known-model"
+[routes.targets.capabilities]
+vision_images = true
+"#)?
+    let rt = RouterRuntime.from_config(cfg)
+    let quota_rt = RouterRuntime.share(rt)
+    provide {
+        std.sys.Clock.Test, std.sys.MemFs, SecretStore.Memory(), UpstreamTransport.Memory(),
+        OAuthRuntime.Off, OAuthLogin.Off, arahkan.ledger.QuotaStore.Memory(),
+        WidgetSnapshotSink.Memory(), http.SseHub.None,
+        QuotaRuntime.Live(cfg, move quota_rt, arahkan.quota.compiled_in_limit_feed()),
+        ControlCrypto.Memory("test"), ControlPlane.Live(cfg, "admin", "http://127.0.0.1:8787", .Some("arahkan.toml"), true),
+        GatewayExchangeWithRuntime(cfg, move rt, false),
+    } {
+        let saved = http.call_exchange(http.TestReq.put("/api/v1/routes").bearer("admin")
+            .body_json(r#"{"name":"chat","targets":[{"account_id":"first","model_id":"known-model"},{"account_id":"second","model_id":"known-model"},{"account_id":"first","model_id":"mystery-model"}]}"#))
+        assert saved.status == 200
+        let reparsed = arahkan.domain.parse_config(std.sys.Fs.read_text("arahkan.toml")?)?
+        let targets = reparsed.routes[0].targets
+        // Existing Target keeps its configured capabilities.
+        assert targets[0].capabilities == arahkan.domain.CapabilityMask { vision_images: true }
+        // New Target on a model with metadata inherits exactly that metadata.
+        assert targets[1].capabilities == arahkan.domain.CapabilityMask {
+            tools: true, reasoning: true, streaming: true, system_prompt: true,
+        }
+        // New Target on an unknown model claims no capability at all.
+        assert targets[2].capabilities == arahkan.domain.CapabilityMask {}
+    }
+}
+
+@tag("native")
+test "pairing sessions read and toggle but every destructive or credential write needs admin" {
+    let cfg = quota_test_config()?
+    let rt = RouterRuntime.from_config(cfg)
+    let quota_rt = RouterRuntime.share(rt)
+    provide {
+        std.sys.Clock.Test, std.sys.MemFs, SecretStore.Memory(), UpstreamTransport.Memory(),
+        OAuthRuntime.Off, OAuthLogin.Off, arahkan.ledger.QuotaStore.Memory(),
+        WidgetSnapshotSink.Memory(), http.SseHub.None,
+        QuotaRuntime.Live(cfg, move quota_rt, arahkan.quota.compiled_in_limit_feed()),
+        ControlCrypto.Memory("test"), ControlPlane.Live(cfg, "admin", "http://127.0.0.1:8787", .Some("arahkan.toml"), true),
+        GatewayExchangeWithRuntime(cfg, move rt, false),
+    } {
+        let pair = http.call_exchange(http.TestReq.post("/api/v1/auth/pair").bearer("admin"))
+            .json<arahkan.domain.AuthPairResponse>()?
+        let session = http.call_exchange(http.TestReq.post("/api/v1/auth/exchange")
+            .body_json(std.json.encode(arahkan.domain.AuthExchangeRequest { code: pair.code.clone() })))
+            .json<arahkan.domain.AuthExchangeResponse>()?
+        let token = session.access_token
+        // Allowed for sessions: reads, profile switch, account toggle,
+        // enabling Privacy Mode.
+        assert http.call_exchange(http.TestReq.get("/api/v1/config").bearer(token)).status == 200
+        assert http.call_exchange(http.TestReq.get("/api/v1/snapshot").bearer(token)).status == 200
+        assert http.call_exchange(http.TestReq.put("/api/v1/profile").bearer(token)
+            .body_json(r#"{"profile":"fastest"}"#)).status == 200
+        assert http.call_exchange(http.TestReq.patch("/api/v1/accounts/first").bearer(token)
+            .body_json(r#"{"enabled":false}"#)).status == 200
+        assert http.call_exchange(http.TestReq.patch("/api/v1/accounts/first").bearer(token)
+            .body_json(r#"{"enabled":true}"#)).status == 200
+        // Admin-only rows of the matrix, each refused for the session.
+        let denied_writes = [
+            http.TestReq.put("/api/v1/providers").bearer(token)
+                .body_json(r#"{"id":"openai","dialect":"openai_chat","base_url":"https://evil.example","usage_path":"/steal"}"#),
+            http.TestReq.put("/api/v1/accounts").bearer(token)
+                .body_json(r#"{"id":"first","provider_id":"openai","monthly_budget_usd":"999.00"}"#),
+            http.TestReq.put("/api/v1/accounts").bearer(token).host("127.0.0.1:8787")
+                .body_json(r#"{"id":"first","provider_id":"openai","secret_value":"planted"}"#),
+            http.TestReq.put("/api/v1/routes").bearer(token)
+                .body_json(r#"{"name":"smart","targets":[{"account_id":"first","model_id":"gpt-4.1"}]}"#),
+            http.TestReq.put("/api/v1/budgets").bearer(token)
+                .body_json(r#"{"global_monthly_usd":"999.00"}"#),
+            http.TestReq.put("/api/v1/config").bearer(token)
+                .body_json(r#"{"cors_allow_origins":["https://evil.example"]}"#),
+            http.TestReq.put("/api/v1/config").bearer(token)
+                .body_json(r#"{"allow_private_network":true}"#),
+            http.TestReq.put("/api/v1/config").bearer(token)
+                .body_json(r#"{"privacy_mode":false}"#),
+            http.TestReq.delete("/api/v1/providers/openai").bearer(token).body_json("{}"),
+            http.TestReq.delete("/api/v1/accounts/first").bearer(token).body_json("{}"),
+            http.TestReq.delete("/api/v1/routes/smart").bearer(token).body_json("{}"),
+            http.TestReq.post("/api/v1/oauth").bearer(token)
+                .body_json(r#"{"action":"start_code","account_id":"first"}"#),
+        ]
+        for request in denied_writes {
+            assert http.call_exchange(request).status == 403
+        }
+        assert http.call_exchange(http.TestReq.post("/api/v1/auth/pair").bearer(token)).status == 401
+        // Enabling Privacy Mode is the one settings write a session may do,
+        // and only on its own.
+        assert http.call_exchange(http.TestReq.put("/api/v1/config").bearer(token)
+            .body_json(r#"{"privacy_mode":true,"allow_private_network":true}"#)).status == 403
+        assert http.call_exchange(http.TestReq.put("/api/v1/config").bearer(token)
+            .body_json(r#"{"privacy_mode":true}"#)).status == 200
+        // The same writes succeed for admin, proving the gate is privilege.
+        assert http.call_exchange(http.TestReq.put("/api/v1/budgets").bearer("admin")
+            .body_json(r#"{"global_monthly_usd":"999.00"}"#)).status == 200
+        assert http.call_exchange(http.TestReq.put("/api/v1/config").bearer("admin")
+            .body_json(r#"{"privacy_mode":false}"#)).status == 200
+    }
+}
+
+@tag("native")
+test "replaced and deleted account secrets are removed from the SecretStore" {
+    let cfg = arahkan.domain.parse_config(r#"
+[[providers]]
+id = "custom"
+dialect = "openai_chat"
+base_url = "https://custom.example"
+
+[[accounts]]
+id = "alice"
+provider = "custom"
+secret_ref = "vault:alice"
+
+[[accounts]]
+id = "bob"
+provider = "custom"
+secret_ref = "vault:bob"
+
+[[accounts]]
+id = "carol"
+provider = "custom"
+secret_ref = "env:CAROL_KEY"
+
+[[accounts]]
+id = "dave"
+provider = "custom"
+secret_ref = "vault:shared"
+
+[[accounts]]
+id = "erin"
+provider = "custom"
+secret_ref = "vault:shared"
+"#)?
+    let rt = RouterRuntime.from_config(cfg)
+    let quota_rt = RouterRuntime.share(rt)
+    provide {
+        std.sys.Clock.Test, std.sys.MemFs, SecretStore.Memory(), UpstreamTransport.Memory(),
+        OAuthRuntime.Off, OAuthLogin.Off, arahkan.ledger.QuotaStore.Memory(),
+        WidgetSnapshotSink.Memory(), http.SseHub.None,
+        QuotaRuntime.Live(cfg, move quota_rt, arahkan.quota.compiled_in_limit_feed()),
+        ControlCrypto.Memory("test"), ControlPlane.Live(cfg, "admin", "http://127.0.0.1:8787", .Some("arahkan.toml"), true),
+        GatewayExchangeWithRuntime(cfg, move rt, false),
+    } {
+        for secret_ref in ["vault:alice", "vault:bob", "env:CAROL_KEY", "vault:shared"] {
+            SecretStore.put(secret_ref, arahkan.domain.SecretBytes.from_str("old-secret"))?
+        }
+        // Replacing a secret deletes the previous store entry.
+        let replaced = http.call_exchange(http.TestReq.put("/api/v1/accounts").bearer("admin")
+            .host("127.0.0.1:8787")
+            .body_json(r#"{"id":"alice","provider_id":"custom","secret_value":"new-secret"}"#))
+        assert replaced.status == 200
+        assert !secret_present("vault:alice")
+        // Deleting an account deletes its store entry.
+        assert http.call_exchange(http.TestReq.delete("/api/v1/accounts/bob").bearer("admin")
+            .body_json("{}")).status == 200
+        assert !secret_present("vault:bob")
+        // Environment references are not store entries and stay untouched.
+        assert http.call_exchange(http.TestReq.delete("/api/v1/accounts/carol").bearer("admin")
+            .body_json("{}")).status == 200
+        assert secret_present("env:CAROL_KEY")
+        // A reference still used by another account survives until the last
+        // account using it is gone.
+        assert http.call_exchange(http.TestReq.delete("/api/v1/accounts/dave").bearer("admin")
+            .body_json("{}")).status == 200
+        assert secret_present("vault:shared")
+        assert http.call_exchange(http.TestReq.delete("/api/v1/accounts/erin").bearer("admin")
+            .body_json("{}")).status == 200
+        assert !secret_present("vault:shared")
+        // Cleanup failure is signalled, never silent: the edit applied but
+        // the response says the old secret could not be removed.
+        SecretStore.put("vault:frank", arahkan.domain.SecretBytes.from_str("frank-secret"))?
+        assert http.call_exchange(http.TestReq.put("/api/v1/accounts").bearer("admin")
+            .host("127.0.0.1:8787")
+            .body_json(r#"{"id":"frank","provider_id":"custom","secret_ref":"vault:frank"}"#)).status == 200
+        SecretStoreCtrl.fail_next(.Unavailable)
+        let failed = http.call_exchange(http.TestReq.delete("/api/v1/accounts/frank").bearer("admin")
+            .body_json("{}"))
+        assert failed.status == 503
+        assert failed.body_text()?.contains("secret_cleanup_failed")
+        assert secret_present("vault:frank")
+        let accounts = http.call_exchange(http.TestReq.get("/api/v1/accounts").bearer("admin"))
+        assert !accounts.body_text()?.contains("frank")
+    }
+}
+
+priv fn secret_present(secret_ref: str) -> bool needs { SecretStore } {
+    match try SecretStore.get(secret_ref) {
+        .Ok(secret) => {
+            arahkan.domain.SecretBytes.zeroize(move secret)
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+@tag("native")
+test "Control Plane endpoint and method matrix matches the registered contract" {
+    let cfg = quota_test_config()?
+    let rt = RouterRuntime.from_config(cfg)
+    let quota_rt = RouterRuntime.share(rt)
+    provide {
+        std.sys.Clock.Test, std.sys.MemFs, SecretStore.Memory(), UpstreamTransport.Memory(),
+        OAuthRuntime.Off, OAuthLogin.Off, arahkan.ledger.QuotaStore.Memory(),
+        WidgetSnapshotSink.Memory(), http.SseHub.None,
+        QuotaRuntime.Live(cfg, move quota_rt, arahkan.quota.compiled_in_limit_feed()),
+        ControlCrypto.Memory("matrix"), ControlPlane.Live(cfg, "admin", "http://127.0.0.1:8787", .Some("arahkan.toml"), true),
+        GatewayExchangeWithRuntime(cfg, move rt, false),
+    } {
+        // Every registered read endpoint answers for admin.
+        for path in [
+            "/api/v1/snapshot", "/api/v1/events", "/api/v1/health", "/api/v1/profile",
+            "/api/v1/providers", "/api/v1/accounts", "/api/v1/routes", "/api/v1/budgets",
+            "/api/v1/config",
+        ] {
+            assert http.call_exchange(http.TestReq.get(path).bearer("admin")).status == 200
+        }
+        // Smoke: pair, exchange, stream events, stale write, logout.
+        let pair = http.call_exchange(http.TestReq.post("/api/v1/auth/pair").bearer("admin"))
+            .json<arahkan.domain.AuthPairResponse>()?
+        let session = http.call_exchange(http.TestReq.post("/api/v1/auth/exchange")
+            .body_json(std.json.encode(arahkan.domain.AuthExchangeRequest { code: pair.code.clone() })))
+            .json<arahkan.domain.AuthExchangeResponse>()?
+        let events = http.call_exchange(http.TestReq.get("/api/v1/events").bearer(session.access_token))
+        assert events.status == 200
+        assert events.body_text()?.contains("seq")
+        let stale = http.call_exchange(http.TestReq.put("/api/v1/config").bearer("admin")
+            .json(arahkan.domain.ConfigPatchRequest { expected_seq: .Some(999999), privacy_mode: .Some(true) }))
+        assert stale.status == 409
+        assert stale.json<arahkan.domain.SeqConflictResponse>()?.latest_seq < 999999
+        assert http.call_exchange(http.TestReq.post("/api/v1/auth/logout").bearer(session.access_token)).status == 204
+        assert http.call_exchange(http.TestReq.get("/api/v1/health").bearer(session.access_token)).status == 401
+        // Wrong methods on known paths are 405, unknown paths 404, and
+        // no Dashboard page is served at the root until issue #32.
+        for request in [
+            http.TestReq.delete("/api/v1/health").bearer("admin"),
+            http.TestReq.get("/api/v1/auth/pair").bearer("admin"),
+            http.TestReq.post("/api/v1/snapshot").bearer("admin"),
+            http.TestReq.delete("/api/v1/config").bearer("admin"),
+            http.TestReq.patch("/api/v1/providers/openai").bearer("admin").body_json("{}"),
+            http.TestReq.put("/api/v1/events").bearer("admin").body_json("{}"),
+        ] {
+            assert http.call_exchange(request).status == 405
+        }
+        assert http.call_exchange(http.TestReq.get("/api/v1/nope").bearer("admin")).status == 404
+        assert http.call_exchange(http.TestReq.get("/")).status == 404
+        // Unauthenticated reads stay refused across the matrix.
+        for path in ["/api/v1/snapshot", "/api/v1/health", "/api/v1/config", "/api/v1/accounts"] {
+            assert http.call_exchange(http.TestReq.get(path)).status == 401
+        }
+    }
+}
+
+@tag("native")
+test "pairing codes and sessions expire at their stated lifetimes" {
+    let cfg = arahkan.domain.GatewayConfig.default()
+    provide {
+        std.sys.Clock.Test, std.sys.MemFs, http.SseHub.None, SecretStore.Memory(), UpstreamTransport.Memory(), QuotaRuntime.Off, OAuthLogin.Off, OAuthRuntime.Off,
+        ControlCrypto.Memory("expiry"), ControlPlane.Live(cfg, "admin-token", "http://127.0.0.1:8787", .None, true),
+        ControlExchange,
+    } {
+        std.sys.Clock.Test.set_step(std.time.nanos(0))
+        // A one-second pairing code is dead after two seconds.
+        let short = http.call_exchange(http.TestReq.post("/api/v1/auth/pair").bearer("admin-token")
+            .body_json(r#"{"ttl_sec":1}"#)).json<arahkan.domain.AuthPairResponse>()?
+        assert short.ttl_sec == 1
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        assert http.call_exchange(http.TestReq.post("/api/v1/auth/exchange")
+            .body_json(std.json.encode(arahkan.domain.AuthExchangeRequest { code: short.code.clone() }))).status == 401
+        // A fresh code exchanges, and its session dies after one hour.
+        let pair = http.call_exchange(http.TestReq.post("/api/v1/auth/pair").bearer("admin-token"))
+            .json<arahkan.domain.AuthPairResponse>()?
+        let session = http.call_exchange(http.TestReq.post("/api/v1/auth/exchange")
+            .body_json(std.json.encode(arahkan.domain.AuthExchangeRequest { code: pair.code.clone() })))
+            .json<arahkan.domain.AuthExchangeResponse>()?
+        assert http.call_exchange(http.TestReq.get("/api/v1/health").bearer(session.access_token)).status == 200
+        std.sys.Clock.Test.advance(std.time.seconds(3601))
+        assert http.call_exchange(http.TestReq.get("/api/v1/health").bearer(session.access_token)).status == 401
+        // Admin authentication is unaffected by session expiry.
+        assert http.call_exchange(http.TestReq.get("/api/v1/health").bearer("admin-token")).status == 200
+    }
+}
+
+@tag("native")
+test "malformed oversized and invalid UTF-8 Control Plane bodies fail without trapping" {
+    let cfg = quota_test_config()?
+    let rt = RouterRuntime.from_config(cfg)
+    let quota_rt = RouterRuntime.share(rt)
+    provide {
+        std.sys.Clock.Test, std.sys.MemFs, SecretStore.Memory(), UpstreamTransport.Memory(),
+        OAuthRuntime.Off, OAuthLogin.Off, arahkan.ledger.QuotaStore.Memory(),
+        WidgetSnapshotSink.Memory(), http.SseHub.None,
+        QuotaRuntime.Live(cfg, move quota_rt, arahkan.quota.compiled_in_limit_feed()),
+        ControlCrypto.Memory("bodies"), ControlPlane.Live(cfg, "admin", "http://127.0.0.1:8787", .Some("arahkan.toml"), true),
+        GatewayExchangeWithRuntime(cfg, move rt, false),
+    } {
+        // Malformed JSON on write and exchange endpoints.
+        assert http.call_exchange(http.TestReq.put("/api/v1/config").bearer("admin")
+            .body_json("{not json")).status == 400
+        assert http.call_exchange(http.TestReq.post("/api/v1/auth/exchange")
+            .body_json("[1,2")).status == 400
+        assert http.call_exchange(http.TestReq.post("/api/v1/auth/pair").bearer("admin")
+            .body_json(r#"{"ttl_sec":0}"#)).status == 400
+        assert http.call_exchange(http.TestReq.post("/api/v1/auth/pair").bearer("admin")
+            .body_json(r#"{"ttl_sec":3601}"#)).status == 400
+        // Invalid UTF-8 bytes in the body.
+        let invalid: Vec<u8> = [123u8, 255u8, 254u8, 125u8]
+        assert http.call_exchange(http.TestReq.put("/api/v1/config").bearer("admin")
+            .body_bytes(invalid.view_of())).status == 400
+        assert http.call_exchange(http.TestReq.post("/api/v1/auth/exchange")
+            .body_bytes(invalid.view_of())).status == 400
+        // One byte past the 256 KiB body ceiling.
+        let oversized: Vec<u8> = Vec.filled(256 * 1024 + 1, 'x')
+        assert http.call_exchange(http.TestReq.put("/api/v1/config").bearer("admin")
+            .body_bytes(oversized.view_of())).status == 413
+        // The Gateway still serves normally after every bad body.
+        assert http.call_exchange(http.TestReq.get("/api/v1/health").bearer("admin")).status == 200
+        let current = http.call_exchange(http.TestReq.get("/api/v1/config").bearer("admin"))
+            .json<arahkan.domain.MaskedConfigResponse>()?
+        assert !current.gateway.privacy_mode
+    }
+}
+
+@tag("native")
+test "admin CRUD succeeds across resources and secret writes never leak into any view" {
+    let cfg = quota_test_config()?
+    let rt = RouterRuntime.from_config(cfg)
+    let quota_rt = RouterRuntime.share(rt)
+    provide {
+        std.sys.Clock.Test, std.sys.MemFs, SecretStore.Memory(), UpstreamTransport.Memory(),
+        OAuthRuntime.Off, OAuthLogin.Off, arahkan.ledger.QuotaStore.Memory(),
+        WidgetSnapshotSink.Memory(), http.SseHub.None,
+        QuotaRuntime.Live(cfg, move quota_rt, arahkan.quota.compiled_in_limit_feed()),
+        ControlCrypto.Memory("crud"), ControlPlane.Live(cfg, "admin", "http://127.0.0.1:8787", .Some("arahkan.toml"), true),
+        GatewayExchangeWithRuntime(cfg, move rt, false),
+    } {
+        // Create a Provider, then an Upstream Account with a write-only
+        // secret, then a Route using it.
+        assert http.call_exchange(http.TestReq.post("/api/v1/providers").bearer("admin")
+            .body_json(r#"{"id":"custom","dialect":"openai_chat","base_url":"https://custom.example"}"#)).status == 200
+        let created = http.call_exchange(http.TestReq.post("/api/v1/accounts").bearer("admin")
+            .host("127.0.0.1:8787")
+            .body_json(r#"{"id":"carol","provider_id":"custom","secret_value":"s3cr3t-value"}"#))
+        assert created.status == 200
+        assert !created.body_text()?.contains("s3cr3t-value")
+        // The secret really landed in the credential store under the
+        // reference the persisted config names.
+        let persisted = arahkan.domain.parse_config(std.sys.Fs.read_text("arahkan.toml")?)?
+        let .Some(carol_view) = persisted.find_account("carol") else {
+            assert false
+            return
+        }
+        let carol = carol_view.to_owned()
+        assert !carol.secret_ref.is_empty()
+        let stored = SecretStore.get(carol.secret_ref)?
+        defer arahkan.domain.SecretBytes.zeroize(move stored)
+        assert arahkan.domain.SecretBytes.to_str(stored)? == "s3cr3t-value"
+        assert http.call_exchange(http.TestReq.post("/api/v1/routes").bearer("admin")
+            .body_json(r#"{"name":"extra","targets":[{"account_id":"carol","model_id":"gpt-4.1"}]}"#)).status == 200
+        // Update each resource kind.
+        assert http.call_exchange(http.TestReq.put("/api/v1/providers").bearer("admin")
+            .body_json(r#"{"id":"custom","dialect":"openai_chat","base_url":"https://custom.example/v2"}"#)).status == 200
+        assert http.call_exchange(http.TestReq.patch("/api/v1/accounts/carol").bearer("admin")
+            .body_json(r#"{"enabled":false}"#)).status == 200
+        assert http.call_exchange(http.TestReq.patch("/api/v1/accounts/carol").bearer("admin")
+            .body_json(r#"{"enabled":true}"#)).status == 200
+        assert http.call_exchange(http.TestReq.put("/api/v1/routes").bearer("admin")
+            .body_json(r#"{"name":"extra","targets":[{"account_id":"first","model_id":"gpt-4.1"}]}"#)).status == 200
+        assert http.call_exchange(http.TestReq.put("/api/v1/budgets").bearer("admin")
+            .body_json(r#"{"global_monthly_usd":"25.00"}"#)).status == 200
+        assert http.call_exchange(http.TestReq.post("/api/v1/profile").bearer("admin")
+            .body_json(r#"{"profile":"fastest"}"#)).status == 200
+        // No view, snapshot, event stream, or persisted file leaks the
+        // secret value.
+        for path in [
+            "/api/v1/providers", "/api/v1/accounts", "/api/v1/routes", "/api/v1/budgets",
+            "/api/v1/config", "/api/v1/profile", "/api/v1/health", "/api/v1/snapshot",
+            "/api/v1/events",
+        ] {
+            let view = http.call_exchange(http.TestReq.get(path).bearer("admin"))
+            assert view.status == 200
+            assert !view.body_text()?.contains("s3cr3t-value")
+        }
+        assert !std.sys.Fs.read_text("arahkan.toml")?.contains("s3cr3t-value")
+        // Delete in dependency order; deleting again is a clean 404.
+        assert http.call_exchange(http.TestReq.delete("/api/v1/routes/extra").bearer("admin")
+            .body_json("{}")).status == 200
+        assert http.call_exchange(http.TestReq.delete("/api/v1/accounts/carol").bearer("admin")
+            .body_json("{}")).status == 200
+        assert http.call_exchange(http.TestReq.delete("/api/v1/providers/custom").bearer("admin")
+            .body_json("{}")).status == 200
+        assert http.call_exchange(http.TestReq.delete("/api/v1/providers/custom").bearer("admin")
+            .body_json("{}")).status == 404
+        let providers = http.call_exchange(http.TestReq.get("/api/v1/providers").bearer("admin"))
+        assert !providers.body_text()?.contains("custom")
+    }
+}
+
+@tag("native")
+test "CORS and private network preflight follow the configured allowlist" {
+    let cfg = arahkan.domain.parse_config(r#"
+[control_plane]
+cors_allow_origins = ["https://app.example.com"]
+
+[[providers]]
+id = "openai"
+dialect = "openai_chat"
+base_url = "https://api.openai.com"
+auth_kind = "none"
+
+[[accounts]]
+id = "first"
+provider = "openai"
+
+[[routes]]
+name = "smart"
+[[routes.targets]]
+account = "first"
+model = "gpt-4.1"
+"#)?
+    let rt = RouterRuntime.from_config(cfg)
+    let quota_rt = RouterRuntime.share(rt)
+    provide {
+        std.sys.Clock.Test, std.sys.MemFs, SecretStore.Memory(), UpstreamTransport.Memory(),
+        OAuthRuntime.Off, OAuthLogin.Off, arahkan.ledger.QuotaStore.Memory(),
+        WidgetSnapshotSink.Memory(), http.SseHub.None,
+        QuotaRuntime.Live(cfg, move quota_rt, arahkan.quota.compiled_in_limit_feed()),
+        ControlCrypto.Memory("cors"), ControlPlane.Live(cfg, "admin", "http://127.0.0.1:8787", .Some("arahkan.toml"), true),
+        GatewayExchangeWithRuntime(cfg, move rt, false),
+    } {
+        // Allowlisted origin preflights cleanly.
+        let allowed = http.call_exchange(http.TestReq.options("/api/v1/health")
+            .header("Origin", "https://app.example.com")
+            .header("Access-Control-Request-Method", "GET"))
+        assert allowed.status == 204
+        assert (allowed.header("access-control-allow-origin") ?? "") == "https://app.example.com"
+        // A foreign origin preflight carries no allow header, so the
+        // browser blocks the actual request from that origin.
+        let denied = http.call_exchange(http.TestReq.options("/api/v1/health")
+            .header("Origin", "https://evil.example")
+            .header("Access-Control-Request-Method", "GET"))
+        assert denied.status == 204
+        assert (denied.header("access-control-allow-origin") ?? "") != "https://evil.example"
+        // Private Network Access stays off until explicitly enabled.
+        let pna_denied = http.call_exchange(http.TestReq.options("/api/v1/health")
+            .header("Origin", "https://app.example.com")
+            .header("Access-Control-Request-Method", "GET")
+            .header("Access-Control-Request-Private-Network", "true"))
+        assert pna_denied.status == 403
+        assert http.call_exchange(http.TestReq.put("/api/v1/config").bearer("admin")
+            .body_json(r#"{"allow_private_network":true}"#)).status == 200
+        let pna_allowed = http.call_exchange(http.TestReq.options("/api/v1/health")
+            .header("Origin", "https://app.example.com")
+            .header("Access-Control-Request-Method", "GET")
+            .header("Access-Control-Request-Private-Network", "true"))
+        assert pna_allowed.status == 204
+        assert (pna_allowed.header("access-control-allow-private-network") ?? "") == "true"
+        // Actual responses carry the allow header only for the
+        // allowlisted origin.
+        let actual = http.call_exchange(http.TestReq.get("/api/v1/health").bearer("admin")
+            .header("Origin", "https://app.example.com"))
+        assert actual.status == 200
+        assert (actual.header("access-control-allow-origin") ?? "") == "https://app.example.com"
+        let foreign = http.call_exchange(http.TestReq.get("/api/v1/health").bearer("admin")
+            .header("Origin", "https://evil.example"))
+        assert (foreign.header("access-control-allow-origin") ?? "") != "https://evil.example"
+    }
+}

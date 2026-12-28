@@ -94,6 +94,29 @@ priv layer RefreshPastExpiry: UpstreamTransport needs { std.sys.Clock.TestContro
 }
 
 @tag("native")
+test "OAuth registry follows account enablement and credential references from live config" {
+    let config = oauth_route_fixture()?
+    config.accounts[0].enabled = false
+    let startup = config.clone()
+    provide { std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(), OAuthRuntime.Live(startup) } {
+        let now = wall_ms()
+        assert (try access_matches(now, "initial-access")) == .Err(.NotConfigured)
+        config.accounts[0].enabled = true
+        OAuthRuntime.configure(config)
+        seed_primary_oauth(now + 3_600_000)?
+        assert access_matches(now, "initial-access")?
+        config.accounts[0].secret_ref = "vault:primary-new"
+        OAuthRuntime.configure(config)
+        assert (try access_matches(now, "initial-access")) == .Err(.MissingCredential)
+        seed_primary_oauth(now + 3_600_000)?
+        assert access_matches(now, "initial-access")?
+        config.accounts[0].enabled = false
+        OAuthRuntime.configure(config)
+        assert (try access_matches(now, "initial-access")) == .Err(.NotConfigured)
+    }
+}
+
+@tag("native")
 test "OAuth falls back to a cached token after failed refresh only while it is valid" {
     let config = oauth_route_fixture()?
     provide { std.sys.Clock.Test, SecretStore.Memory(), RefreshPastExpiry, OAuthRuntime.Live(config) } {
@@ -210,10 +233,10 @@ test "OAuth inference retries one 401 and publishes a redacted event when a late
     let rt = RouterRuntime.from_config(config)
     let rt_q = RouterRuntime.share(rt)
     let feed = arahkan.quota.compiled_in_limit_feed()
-    provide {
+    provide { std.sys.MemFs,
         std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(), OAuthRuntime.Live(config), OAuthLogin.Off,
         arahkan.ledger.QuotaStore.Memory(), WidgetSnapshotSink.Memory(), http.SseHub.None,
-        QuotaRuntime.Live(config, move rt_q, feed), GatewayExchangeWithRuntime(config, move rt),
+        QuotaRuntime.Live(config, move rt_q, feed), ControlPlane.Off, GatewayExchangeWithRuntime(config, move rt, false),
     } {
         std.sys.Clock.Test.set_step(std.time.nanos(0))
         seed_primary_oauth(wall_ms() + 3_600_000)?
@@ -248,7 +271,7 @@ test "OAuth inference retries one 401 and publishes a redacted event when a late
         let snapshot_response = http.call_exchange(http.TestReq.get("/api/v1/snapshot").bearer("control-key"))
         let current = snapshot_response.json<arahkan.quota.SnapshotV1>()?
         assert current.needs_reauth.len() == 1
-        assert current.needs_reauth[0].account_id == "primary"
+        assert current.needs_reauth[0].account_id == "redacted"
         assert current.needs_reauth[0].label == "Upstream Account"
         std.sys.Clock.Test.advance(std.time.seconds(5))
         QuotaRuntime.flush_due()
@@ -272,10 +295,10 @@ test "OAuth status changes update queued quota deltas while retaining quota obse
     let rt = RouterRuntime.from_config(config)
     let rt_q = RouterRuntime.share(rt)
     let feed = arahkan.quota.compiled_in_limit_feed()
-    provide {
+    provide { std.sys.MemFs,
         std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(), OAuthRuntime.Live(config), OAuthLogin.Off,
         arahkan.ledger.QuotaStore.Memory(), WidgetSnapshotSink.Memory(), http.SseHub.None,
-        QuotaRuntime.Live(config, move rt_q, feed), GatewayExchangeWithRuntime(config, move rt),
+        QuotaRuntime.Live(config, move rt_q, feed), ControlPlane.Off, GatewayExchangeWithRuntime(config, move rt, false),
     } {
         std.sys.Clock.Test.set_step(std.time.nanos(0))
         let start = wall_ms()
@@ -305,7 +328,7 @@ test "OAuth status changes update queued quota deltas while retaining quota obse
         std.sys.Clock.Test.advance(std.time.seconds(1))
         QuotaRuntime.flush_due()
         let revoked = last_quota_delta(cursor)?
-        assert revoked.needs_reauth == [arahkan.quota.AccountReauthNotice { account_id: "primary", label: "Upstream Account" }]
+        assert revoked.needs_reauth == [arahkan.quota.AccountReauthNotice { account_id: "redacted", label: "Upstream Account" }]
         assert revoked.windows.len() == 1
         assert revoked.windows[0].remaining_units == 7
 

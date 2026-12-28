@@ -1,0 +1,432 @@
+namespace arahkan.gateway
+
+@derive(Copy, Eq, Show)
+priv enum ControlEditError {
+    Invalid
+}
+
+priv fn control_config_response(path: str, view: ControlStateView) -> http.Outcome {
+    let config = view.config
+    let seq = view.seq
+    match path {
+        "/api/v1/profile" => control_response(http.Response.json(200, arahkan.domain.ProfileResponse {
+            seq, active_profile: arahkan.domain.profile_wire_name(view.profile), available_profiles: arahkan.domain.all_profile_names(),
+        }))
+        "/api/v1/providers" => control_response(http.Response.json(200, arahkan.domain.ProvidersResponse {
+            seq, providers: config.providers.map { provider => arahkan.domain.mask_provider_view(provider, config.privacy_mode) },
+        }))
+        "/api/v1/accounts" => control_response(http.Response.json(200, arahkan.domain.AccountsResponse {
+            seq, accounts: config.accounts.map { account => arahkan.domain.mask_account_view(account, config.privacy_mode) },
+        }))
+        "/api/v1/routes" => control_response(http.Response.json(200, arahkan.domain.RoutesResponse {
+            seq, routes: config.routes.map { route => arahkan.domain.route_view(route, config.privacy_mode) },
+        }))
+        "/api/v1/budgets" => control_response(http.Response.json(200, arahkan.domain.BudgetsResponse {
+            seq, budgets: arahkan.domain.budgets_view(config), privacy_redacted: config.privacy_mode,
+        }))
+        _ => control_response(http.Response.json(200, arahkan.domain.MaskedConfigResponse {
+            seq,
+            gateway: arahkan.domain.MaskedGatewaySettingsView {
+                host: if config.privacy_mode { arahkan.domain.PRIVACY_REDACTED_ID } else { config.host.clone() },
+                port: config.port,
+                default_profile: arahkan.domain.profile_wire_name(config.default_profile),
+                privacy_mode: config.privacy_mode, raw_retention_days: config.raw_retention_days,
+                cors_allow_origins: if config.privacy_mode { [] } else { config.control_plane.cors_allow_origins.clone() },
+                allow_private_network: config.control_plane.allow_private_network,
+            },
+            budgets: arahkan.domain.budgets_view(config),
+            providers: config.providers.map { provider => arahkan.domain.mask_provider_view(provider, config.privacy_mode) },
+            accounts: config.accounts.map { account => arahkan.domain.mask_account_view(account, config.privacy_mode) },
+            routes: config.routes.map { route => arahkan.domain.route_view(route, config.privacy_mode) },
+        }))
+    }
+}
+
+priv fn updated_provider(
+    config: arahkan.domain.GatewayConfig,
+    input: arahkan.domain.ProviderWriteRequest,
+) -> arahkan.domain.ProviderConfig fails { ControlEditError } {
+    let dialect = arahkan.domain.parse_dialect_name(input.dialect) ?? fail .Invalid
+    let item = config.find_provider(input.id).map { move p => p.to_owned() } ?? arahkan.domain.ProviderConfig {
+        id: input.id.clone(), dialect, base_url: input.base_url.clone(),
+    }
+    item.base_url = input.base_url.clone()
+    item.dialect = dialect
+    if input.auth_kind is .Some(raw) { item.auth_kind = arahkan.domain.parse_auth_kind_name(raw) ?? fail .Invalid }
+    if input.default_tier is .Some(raw) { item.default_tier = arahkan.domain.parse_billing_tier_name(raw) ?? fail .Invalid }
+    if input.usage_path is .Some(raw) { item.usage_path = .Some(raw.clone()) }
+    if input.models is .Some(models) { item.models = models.clone() }
+    if input.quota_headers is .Some(raw) {
+        let parser = arahkan.domain.parse_quota_header_name(raw) ?? fail .Invalid
+        item.quota_headers = .Some(parser)
+    }
+    item
+}
+
+priv fn updated_account(
+    config: arahkan.domain.GatewayConfig,
+    input: arahkan.domain.AccountWriteRequest,
+) -> arahkan.domain.UpstreamAccountConfig fails { ControlEditError } {
+    let tier = if config.find_provider(input.provider_id) is .Some(provider) {
+        provider.default_tier
+    } else {
+        arahkan.domain.builtin_provider(input.provider_id).map { move provider => provider.default_tier } ?? .PayAsYouGo
+    }
+    let item = config.find_account(input.id).map { move account => account.to_owned() } ?? arahkan.domain.UpstreamAccountConfig {
+        id: input.id.clone(), provider_id: input.provider_id.clone(), tier,
+    }
+    item.provider_id = input.provider_id.clone()
+    if input.secret_ref is .Some(value) { item.secret_ref = value.clone() }
+    if input.label is .Some(value) { item.label = value.clone() }
+    item.enabled = input.enabled ?? item.enabled
+    item.poll_usage = input.poll_usage ?? item.poll_usage
+    if input.tier is .Some(raw) { item.tier = arahkan.domain.parse_billing_tier_name(raw) ?? fail .Invalid }
+    if input.tags is .Some(value) { item.tags = value.clone() }
+    if input.monthly_budget_usd is .Some(raw) { item.monthly_budget_usd = .Some(raw.clone()) }
+    item.budget_soft_warning_pct = input.budget_soft_warning_pct ?? item.budget_soft_warning_pct
+    item.budget_hard_cap = input.budget_hard_cap ?? item.budget_hard_cap
+    item
+}
+
+// A new Target claims only capabilities its model metadata states: the
+// Limit Feed catalog first, then Provider model_metadata (whose schema has
+// no streaming/system-prompt fields, so those two chat baselines are added),
+// and nothing at all for a model no metadata describes. Claiming every
+// capability would silently defeat strict capability filtering.
+priv fn default_target_capabilities(
+    config: arahkan.domain.GatewayConfig,
+    catalog: Map<str, Vec<arahkan.domain.RoutingModel>>,
+    account_id: str,
+    model_id: str,
+) -> arahkan.domain.CapabilityMask {
+    let .Some(account) = config.find_account(account_id) else {
+        return arahkan.domain.CapabilityMask {}
+    }
+    if catalog.get_view(account.provider_id) is .Some(models) {
+        for model in models {
+            if model.id == model_id { return model.capabilities }
+        }
+    }
+    if config.find_provider(account.provider_id) is .Some(provider) {
+        for model in provider.model_metadata {
+            if model.id == model_id {
+                let caps = model.capabilities
+                caps.streaming = true
+                caps.system_prompt = true
+                return caps
+            }
+        }
+    }
+    arahkan.domain.CapabilityMask {}
+}
+
+priv fn updated_route(
+    config: arahkan.domain.GatewayConfig,
+    catalog: Map<str, Vec<arahkan.domain.RoutingModel>>,
+    input: arahkan.domain.RouteWriteRequest,
+) -> arahkan.domain.RouteConfig fails { ControlEditError } {
+    let item = arahkan.domain.RouteConfig { name: input.name.clone() }
+    let created = true
+    for route in config.routes {
+        if route.name == input.name {
+            item = route.clone()
+            created = false
+            break
+        }
+    }
+    if input.strategy is .Some(raw) { item.strategy = arahkan.domain.parse_strategy_name(raw) ?? fail .Invalid }
+    item.strict_capabilities = input.strict_capabilities ?? item.strict_capabilities
+    item.connect_timeout_ms = input.connect_timeout_ms ?? item.connect_timeout_ms
+    item.idle_timeout_ms = input.idle_timeout_ms ?? item.idle_timeout_ms
+    if input.targets is .Some(targets) {
+        let previous = item.targets.clone()
+        item.targets = targets.map { target =>
+            let capabilities = default_target_capabilities(config, catalog, target.account_id, target.model_id)
+            for old in previous {
+                if old.account_id == target.account_id && old.model_id == target.model_id {
+                    capabilities = old.capabilities
+                    break
+                }
+            }
+            arahkan.domain.RouteTargetConfig {
+                account_id: target.account_id.clone(), model_id: target.model_id.clone(),
+                priority: target.priority ?? std.u32.MAX, weight: target.weight ?? 1u32,
+                is_free_tier: target.is_free_tier ?? false,
+                cost_per_million_micro_usd: target.cost_per_million_micro_usd ?? 0u64,
+                capabilities,
+            }
+        }
+    }
+    if input.tier_pools is .Some(pools) { item.tier_policy.pools = pools.clone() }
+    if created && input.strategy.is_none() && !item.tier_policy.pools.is_empty() { item.strategy = .QuotaAware }
+    item.tier_policy.allow_paid_spillover = input.allow_paid_spillover ?? item.tier_policy.allow_paid_spillover
+    item
+}
+
+priv fn replace_control_entry<T: std.Storable>(
+    mut items: Vec<T>, move item: T, matches: (T) -> bool,
+) {
+    for i in 0..items.len() {
+        if matches(items[i]) {
+            items[i] = move item
+            return
+        }
+    }
+    items.push(move item)
+}
+
+priv fn apply_control_settings(
+    mut config: arahkan.domain.GatewayConfig, input: arahkan.domain.ConfigPatchRequest,
+) fails { ControlEditError } {
+    if input.default_profile is .Some(raw) {
+        config.default_profile = arahkan.domain.parse_profile_name(raw) ?? fail .Invalid
+    }
+    config.privacy_mode = input.privacy_mode ?? config.privacy_mode
+    config.raw_retention_days = input.raw_retention_days ?? config.raw_retention_days
+    if input.cors_allow_origins is .Some(origins) {
+        for origin in origins {
+            if !arahkan.domain.is_allowed_control_origin(origin) {
+                fail .Invalid
+            }
+        }
+        config.control_plane.cors_allow_origins = origins.clone()
+    }
+    config.control_plane.allow_private_network = input.allow_private_network ?? config.control_plane.allow_private_network
+}
+
+priv fn allows_control_secret(req: http.Request, loopback_http: bool) -> bool {
+    let origin = req.header("Origin")
+    let raw = req.rx.view_of()
+    if (try http.header(raw, req.head, "Origin")) is .Ok(span) {
+        if origin.is_none() { return false }
+        let end = req.head.headers.off.to_u64() + req.head.headers.len.to_u64()
+        if end > raw.len { return false }
+        let start = http.line_end_of(raw, span.off.to_u64() + span.len.to_u64(), end) + 2
+        if start < end {
+            let remaining = std.bytes.Span { off: start.to_u32(), len: (end - start).to_u32() }
+            if (try http.header_in(raw, remaining, "Origin")).is_ok() { return false }
+        }
+    }
+    arahkan.domain.is_allowed_secret_origin(origin, req.header("Host"), loopback_http)
+}
+
+// Session writes are limited to the privilege matrix rows a pairing
+// session may perform: Route Profile switch, Upstream Account toggle, and
+// enabling Privacy Mode on its own. Everything else needs admin, including
+// unknown methods and paths, so new endpoints fail closed by default.
+priv fn session_may_edit(path: str, method: http.Method, body: [u8]) -> bool {
+    if path == "/api/v1/profile" {
+        return arahkan.domain.control_may(.Session, .SwitchProfile)
+    }
+    if method is .Patch && path.starts_with("/api/v1/accounts/") {
+        return arahkan.domain.control_may(.Session, .ToggleAccount)
+    }
+    if path == "/api/v1/config" && (method is .Put || method is .Post) {
+        let .Ok(input) = try std.json.decode_bytes<arahkan.domain.ConfigPatchRequest>(body) else {
+            return false
+        }
+        return input.privacy_mode == .Some(true)
+            && input.default_profile.is_none()
+            && input.raw_retention_days.is_none()
+            && input.cors_allow_origins.is_none()
+            && input.allow_private_network.is_none()
+            && arahkan.domain.control_may(.Session, .EnablePrivacyMode)
+    }
+    false
+}
+
+priv fn config_secret_refs(config: arahkan.domain.GatewayConfig) -> Vec<str> {
+    let refs: Vec<str> = []
+    if config.control_secret_ref is .Some(reference) { refs.push(reference.clone()) }
+    for account in config.accounts {
+        refs.push(account.secret_ref.clone())
+        if account.oauth is .Some(oauth) && oauth.client_secret_ref is .Some(reference) {
+            refs.push(reference.clone())
+        }
+    }
+    refs
+}
+
+// Deletes store entries the applied config no longer references (replaced
+// secrets, deleted accounts). Environment/file references are not store
+// entries and stay untouched, as does any reference still in use. A
+// missing entry already counts as cleaned; any other failure is reported
+// so an orphaned credential is never left silently.
+priv fn cleanup_orphaned_secrets(
+    previous: arahkan.domain.GatewayConfig,
+    next: arahkan.domain.GatewayConfig,
+) -> bool needs { SecretStore } {
+    let retained = config_secret_refs(next)
+    let cleaned = true
+    let seen: Vec<str> = []
+    for reference in config_secret_refs(previous) {
+        if reference.trim_view().is_empty() || seen.contains(reference) { continue }
+        seen.push(reference.clone())
+        if retained.contains(reference) { continue }
+        if arahkan.domain.secret_backend_kind(reference) != "store" { continue }
+        match try SecretStore.delete(reference) {
+            .Ok(()) => ()
+            .Err(.NotFound) => ()
+            .Err(_) => { cleaned = false }
+        }
+    }
+    cleaned
+}
+
+priv fn control_edit_response(
+    path: str,
+    view: ControlStateView,
+    req: http.Request,
+    config_path: Option<str>,
+    admin: bool,
+    loopback_http: bool,
+) -> http.Outcome needs { ControlCrypto, QuotaRuntime, SecretStore } {
+    let method = req.method()
+    if method is .Get || method is .Head {
+        return control_config_response(path, view)
+    }
+    let body = req.body_bytes()
+    if !admin && !session_may_edit(path, method, body) {
+        return control_admin_required()
+    }
+    if path == "/api/v1/profile" {
+        let .Ok(input) = try std.json.decode_bytes<arahkan.domain.ProfileSwitchRequest>(body) else { return invalid_control_body() }
+        let .Some(profile) = arahkan.domain.parse_profile_name(input.profile) else { return invalid_control_body() }
+        QuotaRuntime.switch_profile(profile)
+        return control_config_response(path, QuotaRuntime.control_view(view.config))
+    }
+    if config_path.is_none() {
+        return control_error(
+            503, "config_not_persistent",
+            "The Gateway was started without a config file, so configuration edits cannot be persisted; restart with --config <path> to enable editing",
+        )
+    }
+    let next = view.config.clone()
+    let expected: Option<u64> = if method is .Patch || body.len() == 0 {
+        .None
+    } else {
+        let .Ok(version) = try std.json.decode_bytes<arahkan.domain.DeleteRequest>(body) else { return invalid_control_body() }
+        version.expected_seq
+    }
+    if expected is .Some(seq) && seq != view.seq {
+        return control_seq_conflict(seq, view.seq)
+    }
+    let secret_ref = ""
+    let secret_text = ""
+    defer zeroize_oauth_text(move secret_text)
+    let event: EventKind = .ConfigChanged
+    let section = path.clone()
+    let id = req.param(0) ?? ""
+    if method is .Delete {
+        let found = if path.starts_with("/api/v1/providers/") {
+            for account in next.accounts {
+                if account.provider_id == id {
+                    return control_error(400, "provider_in_use", "Remove its Upstream Accounts before deleting this Provider")
+                }
+            }
+            section = "/api/v1/providers"
+            next.providers = next.providers.filter { provider => provider.id != id }
+            next.providers.len() != view.config.providers.len()
+        } else if path.starts_with("/api/v1/accounts/") {
+            section = "/api/v1/accounts"
+            next.accounts = next.accounts.filter { account => account.id != id }
+            next.accounts.len() != view.config.accounts.len()
+        } else {
+            section = "/api/v1/routes"
+            next.routes = next.routes.filter { route => route.name != id }
+            next.routes.len() != view.config.routes.len()
+        }
+        if !found {
+            return control_error(404, "not_found", "Configuration entry was not found")
+        }
+    } else if method is .Patch {
+        let .Ok(input) = try std.json.decode_bytes<arahkan.domain.AccountToggleRequest>(body) else { return invalid_control_body() }
+        let .Some(original) = view.config.find_account(id) else {
+            return control_error(404, "not_found", "Upstream Account was not found")
+        }
+        let item: arahkan.domain.UpstreamAccountConfig = original.to_owned()
+        item.enabled = input.enabled
+        replace_control_entry(mut next.accounts, move item, { account => account.id == id })
+        section = "/api/v1/accounts"
+        event = .AccountChanged
+    } else if path == "/api/v1/providers" {
+        let .Ok(input) = try std.json.decode_bytes<arahkan.domain.ProviderWriteRequest>(body) else { return invalid_control_body() }
+        let .Ok(item) = try updated_provider(next, input) else { return invalid_control_body() }
+        replace_control_entry(mut next.providers, move item, { provider => provider.id == input.id })
+    } else if path == "/api/v1/accounts" {
+        let .Ok(input) = try std.json.decode_bytes<arahkan.domain.AccountWriteRequest>(body) else { return invalid_control_body() }
+        let supplied = std.mem.replace(mut input.secret_value, .None)
+        let writes_secret = supplied.is_some()
+        if move supplied is .Some(value) { secret_text = move value }
+        let .Ok(item) = try updated_account(next, input) else { return invalid_control_body() }
+        if !admin {
+            if input.secret_ref.is_some() { return control_admin_required() }
+            if view.config.find_account(input.id) is .Some(old) {
+                if !old.secret_ref.is_empty() && old.provider_id != input.provider_id && !writes_secret {
+                    return control_admin_required()
+                }
+            }
+        }
+        if (writes_secret || input.secret_ref.is_some()) && !allows_control_secret(req, loopback_http) {
+            return control_error(403, "insecure_origin", "Secret submissions require a loopback or HTTPS origin")
+        }
+        if writes_secret {
+            let backend = arahkan.domain.secret_backend_kind(item.secret_ref)
+            if secret_text.is_empty() || backend == "env" || backend == "file" || item.oauth.is_some() {
+                return control_error(400, "invalid_secret", "A non-empty secret requires a writable credential store")
+            }
+            let .Ok(key) = try ControlCrypto.random_token() else {
+                return control_error(503, "secret_unavailable", "Credential storage is unavailable")
+            }
+            secret_ref = "control-account-$key"
+            item.secret_ref = secret_ref.clone()
+        }
+        replace_control_entry(mut next.accounts, move item, { account => account.id == input.id })
+    } else if path == "/api/v1/routes" {
+        let .Ok(input) = try std.json.decode_bytes<arahkan.domain.RouteWriteRequest>(body) else { return invalid_control_body() }
+        let catalog = QuotaRuntime.tier_pool_catalog(view.config)
+        let .Ok(item) = try updated_route(next, catalog, input) else { return invalid_control_body() }
+        replace_control_entry(mut next.routes, move item, { route => route.name == input.name })
+    } else if path == "/api/v1/budgets" {
+        let .Ok(input) = try std.json.decode_bytes<arahkan.domain.BudgetsWriteRequest>(body) else { return invalid_control_body() }
+        if input.clear_global_monthly {
+            next.budgets.global_monthly_usd = .None
+        } else if input.global_monthly_usd is .Some(amount) {
+            next.budgets.global_monthly_usd = .Some(amount.clone())
+        }
+        next.budgets.soft_warning_pct = input.soft_warning_pct ?? next.budgets.soft_warning_pct
+    } else {
+        let .Ok(input) = try std.json.decode_bytes<arahkan.domain.ConfigPatchRequest>(body) else { return invalid_control_body() }
+        if (try apply_control_settings(mut next, input)).is_err() { return invalid_control_body() }
+    }
+    let encoded = arahkan.domain.serialize_config_toml(next)
+    let .Ok(normalized) = try arahkan.domain.parse_config(encoded) else {
+        return control_error(400, "invalid_config", "Configuration values or references are invalid")
+    }
+    match QuotaRuntime.apply_control_config(normalized, event, expected, config_path, encoded, secret_ref, secret_text) {
+        .Applied => {
+            if !cleanup_orphaned_secrets(view.config, normalized) {
+                return control_error(503, "secret_cleanup_failed",
+                    "Configuration was applied but a replaced secret could not be removed from the credential store")
+            }
+            control_config_response(section, QuotaRuntime.control_view(normalized))
+        }
+        .Conflict(latest) => control_seq_conflict(expected ?? view.seq, latest)
+        .SecretUnavailable => control_error(503, "secret_unavailable", "Credential storage is unavailable")
+        .ConfigUnavailable => control_error(503, "config_unavailable", "Configuration could not be saved")
+        .NotPersistent => control_error(
+            503, "config_not_persistent",
+            "The Gateway was started without a config file, so configuration edits cannot be persisted; restart with --config <path> to enable editing",
+        )
+    }
+}
+
+priv fn control_admin_required() -> http.Outcome {
+    control_error(403, "admin_required", "This Control Plane operation requires an admin bearer token")
+}
+
+priv fn control_seq_conflict(expected: u64, latest: u64) -> http.Outcome {
+    control_response(http.Response.json(409, arahkan.domain.SeqConflictResponse {
+        expected_seq: expected, latest_seq: latest,
+    }))
+}

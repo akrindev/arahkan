@@ -523,3 +523,185 @@ secret_ref = "vault:gemini"
     assert (try parse_config(source.replace("https://api.example", "http://api.example"))).is_err()
     assert (try parse_config(source.replace("https://issuer.example/token", "http://issuer.example/token"))).is_err()
 }
+
+test "GatewayConfig TOML serialization round-trips every field of a feature-rich config" {
+    let source = r#"
+[gateway]
+host = "localhost"
+port = 9999
+default_profile = "cost-saver"
+custom_ca_bundle = "/etc/arahkan/ca.pem"
+control_secret_ref = "vault:control"
+privacy_mode = true
+runtime_path = "/run/arahkan/runtime.json"
+ledger_path = "/var/lib/arahkan/ledger.db"
+widget_snapshot_path = "/var/lib/arahkan/widget.json"
+raw_retention_days = 90
+limit_feed_url = "https://feed.example/limits.json"
+limit_feed_cache_path = "/var/cache/arahkan/feed.json"
+
+[control_plane]
+cors_allow_origins = ["https://app.example.com", "http://127.0.0.1:3000"]
+allow_private_network = true
+
+[budgets]
+global_monthly_usd = "250.50"
+soft_warning_pct = 65
+
+[[limit_overrides]]
+provider_id = "issuer"
+model_id = "model-a"
+input_usd_per_million = "1.25"
+output_usd_per_million = "5.00"
+cached_input_usd_per_million = "0.125"
+rpm_limit = 120
+tpm_limit = 200000
+rolling_window_sec = 3600
+rolling_token_limit = 1000000
+
+[[providers]]
+id = "issuer"
+dialect = "anthropic_messages"
+base_url = "https://api.example"
+auth_kind = "bearer"
+usage_path = "/v1/usage"
+models = ["model-a", "model-b"]
+default_tier = "subscription"
+quota_headers = "anthropic"
+
+[providers.extra_headers]
+"X-Team" = "core \"quoted\" \\ path"
+"X-Region" = "eu"
+
+[[providers.model_metadata]]
+id = "model-a"
+tools = true
+vision = false
+structured_output = true
+reasoning = true
+streaming = true
+system_prompt = false
+max_context_tokens = 200000
+cost_per_million_micro_usd = 6250000
+
+[[providers.model_metadata]]
+id = "model-b"
+streaming = false
+system_prompt = true
+
+[providers.oauth]
+token_url = "https://issuer.example/token"
+authorize_url = "https://issuer.example/authorize"
+device_url = "https://issuer.example/device"
+client_id = "public-client"
+scopes = ["read", "predict"]
+
+[[providers]]
+id = "local-basic"
+dialect = "openai_chat"
+base_url = "http://127.0.0.1:11434"
+auth_kind = "basic"
+default_tier = "local"
+quota_headers = "none"
+
+[[accounts]]
+id = "first"
+provider = "issuer"
+secret_ref = "vault:first"
+label = "First — 東京"
+enabled = false
+poll_usage = false
+tier = "free"
+tags = ["team-a", "overflow"]
+monthly_budget_usd = "40.00"
+budget_soft_warning_pct = 50
+budget_hard_cap = false
+
+[accounts.oauth]
+client_id = "custom-client"
+client_secret_ref = "env:OAUTH_CLIENT_TEST"
+client_secret_auth = "client_secret_post"
+scopes = ["predict"]
+
+[[accounts]]
+id = "second"
+provider = "local-basic"
+secret_ref = "vault:second"
+tier = "pay-as-you-go"
+
+[[tier_pools]]
+name = "free-pool"
+tier = "free"
+tags = ["overflow"]
+tools = true
+vision = true
+structured_output = false
+reasoning = true
+streaming = true
+system_prompt = true
+max_context_tokens = 128000
+
+[[tier_pools]]
+name = "paid-pool"
+tier = "pay-as-you-go"
+streaming = false
+
+[[route_profiles]]
+name = "free-first"
+tier_pools = ["free-pool", "paid-pool"]
+allow_paid_spillover = true
+
+[[routes]]
+name = "chat"
+strategy = "cost-aware"
+strict_capabilities = true
+connect_timeout_ms = 5000
+idle_timeout_ms = 30000
+
+[[routes.targets]]
+account = "first"
+model = "model-a"
+priority = 0
+weight = 3
+is_free_tier = true
+cost_per_million_micro_usd = 2500000
+
+[routes.targets.capabilities]
+tools = true
+vision_images = false
+structured_json_schema = true
+reasoning = false
+streaming = true
+system_prompt = false
+
+[[routes.targets]]
+account = "second"
+model = "local-model"
+
+[[routes]]
+name = "pooled"
+strategy = "quota-aware"
+tier_pools = ["free-pool"]
+allow_paid_spillover = true
+
+[[routes]]
+name = "spillover-only"
+allow_paid_spillover = true
+
+[[routes.targets]]
+account = "second"
+model = "local-model"
+cost_per_million_micro_usd = 0
+"#
+    let parsed = parse_config(source)?
+    assert parsed.providers[0].model_metadata[0].capabilities.streaming
+    assert !parsed.providers[0].model_metadata[0].capabilities.system_prompt
+    assert parsed.providers[0].model_metadata[0].cost_per_million_micro_usd == 6_250_000
+    assert parsed.providers[0].model_metadata[1].cost_per_million_micro_usd == std.u64.MAX
+    assert parsed.tier_pools[0].capabilities.streaming && parsed.tier_pools[0].capabilities.system_prompt
+    assert parsed.routes[2].tier_policy.pools.is_empty() && parsed.routes[2].tier_policy.allow_paid_spillover
+    let reparsed = parse_config(serialize_config_toml(parsed))?
+    assert reparsed == parsed
+    let encoded_again = serialize_config_toml(reparsed)
+    assert parse_config(encoded_again)? == parsed
+}

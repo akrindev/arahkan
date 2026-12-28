@@ -6,11 +6,13 @@ Package {
     ffi: Ffi {
         symbols: [
             "arahkan_macos_keychain_*"
+            "arahkan_macos_runtime_has_no_acl"
             "arahkan_win_dpapi_*"
+            "arahkan_win_acl_*"
             "arahkan_linux_libsecret_*"
         ]
         macos: Link {
-            c_sources: ["c/macos_keychain.c"]
+            c_sources: ["c/macos_keychain.c", "c/macos_runtime_acl.c"]
             frameworks: ["Security", "CoreFoundation"]
         }
         windows: Link {

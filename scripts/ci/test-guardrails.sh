@@ -207,12 +207,13 @@ while i < len(lines):
     job_match = re.match(r"^  ([A-Za-z0-9_-]+):\s*(?:#.*)?$", line)
     if job_match:
         current = job_match.group(1)
-        jobs[current] = {"needs": [], "if": ""}
+        jobs[current] = {"needs": [], "if": "", "lines": []}
         i += 1
         continue
     if current is None:
         i += 1
         continue
+    jobs[current]["lines"].append(line)
     needs_match = re.match(r"^    needs:\s*(.*)$", line)
     if needs_match:
         raw = needs_match.group(1).split("#", 1)[0].strip()
@@ -293,6 +294,12 @@ require_job(
         *[f"needs.{dep}.result == 'success'" for dep in npm_needs],
     ],
 )
+npm_job_lines = jobs["publish-npm-preview"]["lines"]
+for setting in ("    environment: release", "      id-token: write"):
+    if setting not in npm_job_lines:
+        raise SystemExit(f"FAIL: npm publication requires {setting.strip()}")
+if any(re.search(r"\b(?:NPM_BOOTSTRAP_TOKEN|NODE_AUTH_TOKEN|NPM_TOKEN)\b|:_authToken", line) for line in npm_job_lines):
+    raise SystemExit("FAIL: npm publication must use Trusted Publishing without a static npm token")
 PY
 
 echo "ok: all ADR guardrail and voice self-tests passed"

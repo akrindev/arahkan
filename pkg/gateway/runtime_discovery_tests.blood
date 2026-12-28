@@ -1,0 +1,9 @@
+namespace arahkan.gateway
+
+test "RuntimeFileAcl.Noop refuses every operation instead of succeeding silently" {
+    provide { RuntimeFileAcl.Noop } {
+        assert (try RuntimeFileAcl.write_owner_only("runtime.json", std.bytes.of_str("{}"))) is .Err(.InsecurePermissions)
+        assert (try RuntimeFileAcl.load_posix("runtime.json")) is .Err(.InsecurePermissions)
+        assert (try RuntimeFileAcl.remove_posix("runtime.json", "owner")) is .Err(.InsecurePermissions)
+    }
+}

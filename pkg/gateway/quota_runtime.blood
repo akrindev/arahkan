@@ -13,9 +13,17 @@ pub enum BudgetGateDecision {
 }
 
 /// Per-Gateway hot state. The HTTP exchange, polling task and timer share one
-/// view. Network, disk and reactor wakeups always run outside the state lock.
+/// view. Background network, ledger, widget, and reactor I/O run outside the state lock.
+/// Control Plane edits claim the config generation under the lock, run secret,
+/// file, router, and OAuth I/O outside it, then commit under the lock.
 pub shareable service QuotaRuntime default QuotaRuntime.Off {
     fn control(meta: http.RequestMeta, req: http.Request) -> http.Outcome
+    fn control_read(_meta: http.RequestMeta, _req: http.Request) -> http.Outcome {
+        .Reply(http.Response.status_json(404))
+    }
+    fn control_view(fallback: arahkan.domain.GatewayConfig) -> ControlStateView {
+        ControlStateView { config: fallback.clone(), profile: fallback.default_profile, seq: 0 }
+    }
     fn current_wall_ms(fallback_ms: u64) -> u64 {
         fallback_ms
     }
@@ -60,6 +68,10 @@ pub shareable service QuotaRuntime default QuotaRuntime.Off {
         let _ = limit_reason
         let _ = now_ms
     }
+    fn apply_control_config(
+        _next: arahkan.domain.GatewayConfig, _event: EventKind, _expected: Option<u64>, _path: Option<str>,
+        _toml: str, _secret_ref: str, _secret_text: str,
+    ) -> ControlConfigResult { .ConfigUnavailable }
     fn switch_profile(profile: arahkan.domain.RouteProfile) {
         let _ = profile
     }
@@ -71,6 +83,21 @@ pub shareable service QuotaRuntime default QuotaRuntime.Off {
     }
     fn flush_due() {}
     fn poll_due() {}
+}
+
+@derive(Copy, Eq, Show)
+pub enum ControlConfigResult {
+    Applied
+    Conflict(u64)
+    SecretUnavailable
+    ConfigUnavailable
+    NotPersistent
+}
+
+pub struct ControlStateView {
+    pub config: arahkan.domain.GatewayConfig
+    pub profile: arahkan.domain.RouteProfile
+    pub seq: u64
 }
 
 pub layer QuotaRuntime.Off: QuotaRuntime {
@@ -92,6 +119,10 @@ priv struct HeadroomSync {
 }
 
 priv struct QuotaState {
+    priv config: arahkan.domain.GatewayConfig
+    priv config_gen: u64 = 0
+    priv config_pending: bool = false
+    priv catalog: Map<str, Vec<arahkan.domain.RoutingModel>>
     priv engine: arahkan.quota.EngineState
     priv poll_scheduler: arahkan.quota.PollSchedulerState
     priv ring: EventRing
@@ -117,22 +148,32 @@ priv struct PollClaim {
     priv started_at_ms: u64
 }
 
+priv struct WidgetPublication {
+    priv seq: u64
+    priv bytes: Vec<u8>
+}
+
+priv struct QuotaPublication {
+    priv widget_seq: u64 = 0
+    priv event_seq: u64 = 0
+}
+
 priv struct ObsCommit {
     priv sse_record: Option<SseEventRecord>
-    priv widget_bytes: Option<Vec<u8>>
+    priv widget_bytes: Option<WidgetPublication>
     priv headroom_updates: Vec<HeadroomSync>
 }
 
 priv struct FlushCommit {
     priv sse_record: Option<SseEventRecord>
-    priv widget_bytes: Option<Vec<u8>>
+    priv widget_bytes: Option<WidgetPublication>
     priv headroom_updates: Vec<HeadroomSync>
     priv retry_events: Vec<arahkan.ledger.UsageLedgerEvent>
 }
 
 priv struct PollCommit {
     priv sse_record: Option<SseEventRecord>
-    priv widget_bytes: Option<Vec<u8>>
+    priv widget_bytes: Option<WidgetPublication>
     priv headroom_updates: Vec<HeadroomSync>
 }
 
@@ -199,18 +240,6 @@ priv fn has_account_budget(config: arahkan.domain.GatewayConfig, account_id: str
         .Some(acct) => acct.enabled && acct.monthly_budget_usd.is_some()
         .None => false
     }
-}
-
-priv fn has_any_budget(config: arahkan.domain.GatewayConfig) -> bool {
-    if config.budgets.global_monthly_usd.is_some() {
-        return true
-    }
-    for acct in config.accounts {
-        if acct.enabled && acct.monthly_budget_usd.is_some() {
-            return true
-        }
-    }
-    false
 }
 
 priv fn collect_account_headroom_updates(
@@ -405,6 +434,25 @@ priv fn seed_target_windows(
     }
 }
 
+priv fn seed_config_windows(
+    mut engine: arahkan.quota.EngineState, config: arahkan.domain.GatewayConfig,
+    feed: arahkan.quota.LimitFeedV1, catalog: Map<str, Vec<arahkan.domain.RoutingModel>>, now: u64,
+) {
+    for route in config.routes {
+        for target in route.targets {
+            let .Some(account) = config.find_account(target.account_id) else { continue }
+            if !account.enabled { continue }
+            seed_target_windows(mut engine, feed, account.provider_id, account.id, target.model_id, now)
+        }
+    }
+    for pool in config.tier_pools {
+        let targets = arahkan.router.resolve_pool_targets(config, "", pool, catalog, arahkan.domain.CapabilityMask {}, 0)
+        for target in targets {
+            seed_target_windows(mut engine, feed, target.provider_id, target.account_id, target.model_id, now)
+        }
+    }
+}
+
 priv fn initial_quota_state(
     config: arahkan.domain.GatewayConfig,
     feed: arahkan.quota.LimitFeedV1,
@@ -422,26 +470,16 @@ priv fn initial_quota_state(
             poll_scheduler.register_account(acct.id, acct.poll_usage, now)
         }
     }
-    for route in config.routes {
-        for target in route.targets {
-            let .Some(account) = config.find_account(target.account_id) else { continue }
-            if !account.enabled { continue }
-            seed_target_windows(mut engine, feed, account.provider_id, account.id, target.model_id, now)
-        }
-    }
-    for pool in config.tier_pools {
-        let targets = arahkan.router.resolve_pool_targets(config, "", pool, catalog, arahkan.domain.CapabilityMask {}, 0)
-        for target in targets {
-            seed_target_windows(mut engine, feed, target.provider_id, target.account_id, target.model_id, now)
-        }
-    }
+    seed_config_windows(mut engine, config, feed, catalog, now)
 
     let (spend_restored, account_spend, global_spend) = match restore_spend_from_ledger(month_start) {
         .Some((accts, global)) => (true, move accts, global)
-        .None => (!has_any_budget(config), Map.new<str, decimal.Decimal>(), decimal.Decimal.ZERO)
+        .None => (false, Map.new<str, decimal.Decimal>(), decimal.Decimal.ZERO)
     }
 
     std.sync.Mutex.new(QuotaState {
+        config: config.clone(),
+        catalog: catalog.clone(),
         engine,
         poll_scheduler,
         ring: EventRing.new(EVENT_RING_CAPACITY, instance_id),
@@ -481,7 +519,10 @@ priv fn control_authorized(config: arahkan.domain.GatewayConfig, req: http.Reque
             | .Err(SecretError.InvalidRef) => return false
     }
     defer arahkan.domain.SecretBytes.zeroize(move secret)
-    let expected = secret.as_bytes()
+    bearer_matches(token, secret.as_bytes())
+}
+
+priv fn bearer_matches(token: str, expected: [u8]) -> bool {
     if expected.is_empty() || expected.len() != token.len() { return false }
     let diff: u8 = 0
     for i in 0..expected.len() {
@@ -497,8 +538,13 @@ priv fn build_snapshot(
 ) -> arahkan.quota.SnapshotV1 {
     let warnings = compute_budget_warnings(config, st)
     let snapshot = st.engine.build_snapshot(st.ring.latest_seq(), now_ms, profile_name(st.profile), warnings)
+    for summary in mut snapshot.accounts {
+        if config.find_account(summary.account_id) is .Some(account) {
+            summary.label = account.display_label(config.privacy_mode)
+        }
+    }
     snapshot.needs_reauth = account_reauth_notices(config, st.needs_reauth)
-    snapshot
+    if config.privacy_mode { snapshot.redact_for_privacy() } else { move snapshot }
 }
 
 priv fn account_reauth_notices(
@@ -520,8 +566,10 @@ priv fn flush_quota_delta(
     now_ms: u64,
 ) -> Option<SseEventRecord> {
     let .Some(snapshot) = st.coalescer.flush_due(now_ms) else { return .None }
-    // Authentication can change while this quota snapshot is queued.
+    // Authentication and Privacy Mode can change while this snapshot is queued.
     snapshot.needs_reauth = account_reauth_notices(config, st.needs_reauth)
+    let snapshot = if config.privacy_mode { snapshot.redact_for_privacy() } else { move snapshot }
+    snapshot.seq = st.ring.next_seq()
     let payload = std.json.encode(snapshot)
     let event = EventKind.wire_name(.QuotaDelta)
     let seq = st.ring.push(event, payload)
@@ -530,7 +578,7 @@ priv fn flush_quota_delta(
 
 priv fn account_reauth_notice(account: arahkan.domain.UpstreamAccountConfig, privacy_mode: bool) -> arahkan.quota.AccountReauthNotice {
     arahkan.quota.AccountReauthNotice {
-        account_id: account.id.clone(),
+        account_id: if privacy_mode { arahkan.domain.PRIVACY_REDACTED_ID } else { account.id.clone() },
         label: account.display_label(privacy_mode),
     }
 }
@@ -556,14 +604,54 @@ priv fn emit_sse_frame(rec: SseEventRecord) needs { http.SseHub } {
     }
 }
 
-priv fn flush_widget_bytes(bytes_opt: Option<Vec<u8>>) -> bool needs { WidgetSnapshotSink } {
-    let .Some(bytes) = bytes_opt else {
-        return true
-    }
-    match try WidgetSnapshotSink.write_snapshot(bytes.view_of()) {
-        .Ok(()) => true
-        .Err(WidgetSinkError.IoFailed) | .Err(WidgetSinkError.InvalidPath) => false
-    }
+priv fn widget_publication(snapshot: arahkan.quota.SnapshotV1) -> WidgetPublication {
+    WidgetPublication { seq: snapshot.seq, bytes: std.bytes.of_str(std.json.encode(snapshot)) }
+}
+
+priv fn release_quota_publication(move output: std.sync.Mutex<QuotaPublication>) {
+    let _ = std.sync.Mutex.into_inner(move output)
+}
+
+// Publication is serialized independently of state updates so disk I/O and wakeups
+// cannot reorder snapshots across a Privacy Mode edit.
+priv fn publish_quota_outputs(
+    state: std.sync.Mutex<QuotaState>, output: std.sync.Mutex<QuotaPublication>,
+    widget: Option<WidgetPublication>, event: Option<SseEventRecord>,
+) needs { WidgetSnapshotSink, http.SseHub, std.sys.Clock } {
+    std.sync.Mutex.with(output, { mut last =>
+        let floor = std.sync.Mutex.with(state, { st => st.ring.replay_floor() })
+        if widget is .Some(snapshot) {
+            if snapshot.seq >= floor && snapshot.seq >= last.widget_seq {
+                if (try WidgetSnapshotSink.write_snapshot(snapshot.bytes.view_of())).is_ok() {
+                    last.widget_seq = snapshot.seq
+                } else {
+                    mark_widget_retry(state)
+                }
+            }
+        }
+        if event.is_some() {
+            let pending: Vec<SseEventRecord> = std.sync.Mutex.with(state, { mut st =>
+                let cursor = std.num.max(last.event_seq, st.ring.replay_floor().saturating_sub(1))
+                match st.ring.replay_since(.Some(cursor)) {
+                    .Events(records) => move records
+                    .NeedSnapshot => {
+                        let config = st.config.clone()
+                        let snapshot = build_snapshot(config, mut st, wall_ms())
+                        [SseEventRecord {
+                            id: snapshot.seq,
+                            wire_id: st.ring.format_wire_id(snapshot.seq),
+                            event: EventKind.wire_name(.Snapshot),
+                            data: std.json.encode(snapshot),
+                        }]
+                    }
+                }
+            })
+            for record in pending {
+                emit_sse_frame(record)
+                last.event_seq = record.id
+            }
+        }
+    })
 }
 
 priv fn mark_widget_retry(state: std.sync.Mutex<QuotaState>) {
@@ -631,74 +719,52 @@ priv fn track_burst(mut st: QuotaState, account_id: str, now_ms: u64) -> bool {
     triggered
 }
 
-pub layer QuotaRuntime.Live(
-    config: arahkan.domain.GatewayConfig,
-    move router: RouterRuntime,
-    feed: arahkan.quota.LimitFeedV1,
-): QuotaRuntime needs { std.sys.Clock, SecretStore, UpstreamTransport, OAuthRuntime, arahkan.ledger.QuotaStore, WidgetSnapshotSink, http.SseHub } {
-    let router_slot: std.sync.Mutex<RouterRuntime> = std.sync.Mutex.new(move router)
-    defer release_router_slot(move router_slot)
-    let catalog: Map<str, Vec<arahkan.domain.RoutingModel>> = arahkan.quota.routing_catalog(feed, config)
-    let state: std.sync.Mutex<QuotaState> = initial_quota_state(config, feed, catalog)
-    defer release_quota_state(move state)
+priv fn poll_source_unchanged(
+    previous: arahkan.domain.GatewayConfig, current: arahkan.domain.GatewayConfig, account_id: str,
+) -> bool {
+    let .Some(before) = previous.find_account(account_id) else { return false }
+    let .Some(after) = current.find_account(account_id) else { return false }
+    if !after.enabled || !after.poll_usage || before != after { return false }
+    previous.find_provider(before.provider_id) == current.find_provider(after.provider_id)
+}
 
-    fn tier_pool_catalog(_config: arahkan.domain.GatewayConfig) -> Map<str, Vec<arahkan.domain.RoutingModel>> {
-        catalog.clone()
-    }
-
-    fn routing_headroom(account_id: str, model_id: str, now_ms: u64) -> arahkan.quota.RoutingHeadroom {
-        std.sync.Mutex.with(state, { st => st.engine.routing_headroom(account_id, model_id, now_ms) })
-    }
-
-    fn observe_rate_limit(provider_id: str, account_id: str, model_id: str, headers: [arahkan.domain.HeaderPair], now_ms: u64) -> arahkan.quota.RoutingHeadroom {
-        let parser = arahkan.quota.find_quota_header_parser(feed, provider_id)
-        std.sync.Mutex.with(state, { mut st =>
-            if !headers.is_empty() {
-                let _ = st.engine.reconcile_live_headers(provider_id, account_id, model_id, 429, headers, arahkan.domain.TokenUsage {}, now_ms, parser)
-            }
-            st.engine.routing_headroom(account_id, model_id, now_ms)
+priv fn control_snapshot_commit(mut st: QuotaState, now: u64, kind: EventKind) -> ObsCommit {
+    maybe_rollover_month(mut st, now)
+    let config = st.config.clone()
+    let snap = build_snapshot(config, mut st, now)
+    snap.seq = st.ring.next_seq()
+    let event = EventKind.wire_name(kind)
+    let data = if kind is .AccountChanged {
+        std.json.encode(arahkan.domain.AccountsResponse {
+            seq: snap.seq,
+            accounts: config.accounts.map { account => arahkan.domain.mask_account_view(account, config.privacy_mode) },
         })
+    } else {
+        std.json.encode(snap)
     }
-
-    fn current_wall_ms(_fallback_ms: u64) -> u64 {
-        wall_ms()
+    let id = st.ring.push(event, data)
+    st.coalescer.clear_pending(now)
+    st.widget_debouncer.mark_flushed(now)
+    st.widget_dirty = false
+    ObsCommit {
+        sse_record: .Some(SseEventRecord { id, wire_id: st.ring.format_wire_id(id), event, data: data.clone() }),
+        widget_bytes: .Some(widget_publication(snap)),
+        headroom_updates: [],
     }
+}
 
-    fn sync_account_auth(account_id: str) {
-        let .Some(account) = config.find_account(account_id) else { return }
-        let payload = std.json.encode(account_reauth_notice(account, config.privacy_mode))
-        let record: Option<SseEventRecord> = std.sync.Mutex.with(state, { mut st =>
-            let needs_reauth = OAuthRuntime.needs_reauth(account_id)
-            if needs_reauth == st.needs_reauth.contains(account_id) { return .None }
-            let kind: EventKind = if needs_reauth {
-                let _ = st.needs_reauth.insert(account_id.clone())
-                .AccountNeedsReauth
-            } else {
-                let _ = st.needs_reauth.remove(account_id)
-                .AccountReauthenticated
-            }
-            let event = EventKind.wire_name(kind)
-            let id = st.ring.push(event, payload)
-            st.widget_dirty = true
-            .Some(SseEventRecord { id, wire_id: st.ring.format_wire_id(id), event, data: payload.clone() })
-        })
-        if record is .Some(frame) { emit_sse_frame(frame) }
+priv fn quota_control_read(
+    state: std.sync.Mutex<QuotaState>, output: std.sync.Mutex<QuotaPublication>, meta: http.RequestMeta, req: http.Request,
+) -> http.Outcome needs { std.sys.Clock, http.SseHub } {
+    match req.method() {
+        .Get | .Head => ()
+        _ => return .Reply(http.Response.wrong_method_json("GET, HEAD"))
     }
+    let path = std.text.from_utf8_slice(req.path()) ?? ""
+    let now = wall_ms()
 
-    fn control(meta: http.RequestMeta, req: http.Request) -> http.Outcome {
-        match req.method() {
-            .Get | .Head => ()
-            _ => return .Reply(http.Response.wrong_method_json("GET, HEAD"))
-        }
-        if !control_authorized(config, req) {
-            let denied = http.Response.status_json(401)
-            denied.headers = "WWW-Authenticate: Bearer\r\nCache-Control: no-store\r\n"
-            return .Reply(denied)
-        }
-        let path = std.text.from_utf8_slice(req.path()) ?? ""
-        let now = wall_ms()
-
-        if path == "/api/v1/events" {
+    if path == "/api/v1/events" {
+        return std.sync.Mutex.with(output, { _ =>
             let hub_active = http.SseHub.is_active()
             // Subscribe before capturing the replay snapshot so no event published between
             // replay capture and subscription can be missed.
@@ -707,6 +773,7 @@ pub layer QuotaRuntime.Live(
             }
             let raw_last_id = req.header("Last-Event-ID")
             let initial_events: Vec<SseEventRecord> = std.sync.Mutex.with(state, { mut st =>
+                let config = st.config.clone()
                 maybe_rollover_month(mut st, now)
                 for acct in config.accounts {
                     if acct.enabled {
@@ -759,30 +826,118 @@ pub layer QuotaRuntime.Live(
             for rec in initial_events {
                 out.push(format_sse_record(rec))
             }
-            return .Reply(http.Response {
+            .Reply(http.Response {
                 status: 200,
                 content_type: "text/event-stream",
                 headers: "Cache-Control: no-store\r\nX-Accel-Buffering: no\r\n",
                 body: .Text(move out),
             })
-        }
-
-        let current = std.sync.Mutex.with(state, { mut st =>
-            maybe_rollover_month(mut st, now)
-            for acct in config.accounts {
-                if acct.enabled {
-                    st.poll_scheduler.request_trigger(acct.id, .UiOpen, now)
-                }
-            }
-            build_snapshot(config, mut st, now)
         })
-        let response = http.Response.json(200, current)
-        response.headers = "Cache-Control: no-store\r\n"
-        .Reply(response)
+    }
+
+    let current = std.sync.Mutex.with(state, { mut st =>
+        let config = st.config.clone()
+        maybe_rollover_month(mut st, now)
+        for acct in config.accounts {
+            if acct.enabled {
+                st.poll_scheduler.request_trigger(acct.id, .UiOpen, now)
+            }
+        }
+        build_snapshot(config, mut st, now)
+    })
+    let response = http.Response.json(200, current)
+    response.headers = "Cache-Control: no-store\r\n"
+    .Reply(response)
+}
+
+priv fn release_config_claim(state: std.sync.Mutex<QuotaState>) {
+    std.sync.Mutex.with(state, { mut st => st.config_pending = false })
+}
+
+pub layer QuotaRuntime.Live(
+    config: arahkan.domain.GatewayConfig,
+    move router: RouterRuntime,
+    feed: arahkan.quota.LimitFeedV1,
+): QuotaRuntime needs { std.sys.Clock, std.sys.Fs, SecretStore, UpstreamTransport, OAuthRuntime, arahkan.ledger.QuotaStore, WidgetSnapshotSink, http.SseHub } {
+    let router_slot: std.sync.Mutex<RouterRuntime> = std.sync.Mutex.new(move router)
+    defer release_router_slot(move router_slot)
+    let catalog: Map<str, Vec<arahkan.domain.RoutingModel>> = arahkan.quota.routing_catalog(feed, config)
+    let state: std.sync.Mutex<QuotaState> = initial_quota_state(config, feed, catalog)
+    defer release_quota_state(move state)
+    let output: std.sync.Mutex<QuotaPublication> = std.sync.Mutex.new(QuotaPublication {})
+    defer release_quota_publication(move output)
+
+    fn tier_pool_catalog(current: arahkan.domain.GatewayConfig) -> Map<str, Vec<arahkan.domain.RoutingModel>> {
+        let cached: Option<Map<str, Vec<arahkan.domain.RoutingModel>>> = std.sync.Mutex.with(state, { st =>
+            if current.providers == st.config.providers { .Some(st.catalog.clone()) } else { .None }
+        })
+        cached ?? arahkan.quota.routing_catalog(feed, current)
+    }
+
+    fn routing_headroom(account_id: str, model_id: str, now_ms: u64) -> arahkan.quota.RoutingHeadroom {
+        std.sync.Mutex.with(state, { st => st.engine.routing_headroom(account_id, model_id, now_ms) })
+    }
+
+    fn observe_rate_limit(provider_id: str, account_id: str, model_id: str, headers: [arahkan.domain.HeaderPair], now_ms: u64) -> arahkan.quota.RoutingHeadroom {
+        let parser = arahkan.quota.find_quota_header_parser(feed, provider_id)
+        std.sync.Mutex.with(state, { mut st =>
+            if !headers.is_empty() {
+                let _ = st.engine.reconcile_live_headers(provider_id, account_id, model_id, 429, headers, arahkan.domain.TokenUsage {}, now_ms, parser)
+            }
+            st.engine.routing_headroom(account_id, model_id, now_ms)
+        })
+    }
+
+    fn current_wall_ms(_fallback_ms: u64) -> u64 {
+        wall_ms()
+    }
+
+    fn sync_account_auth(account_id: str) {
+        let record: Option<SseEventRecord> = std.sync.Mutex.with(state, { mut st =>
+            let .Some(account) = st.config.find_account(account_id) else { return .None }
+            let payload = std.json.encode(account_reauth_notice(account, st.config.privacy_mode))
+            let needs_reauth = OAuthRuntime.needs_reauth(account_id)
+            if needs_reauth == st.needs_reauth.contains(account_id) { return .None }
+            let kind: EventKind = if needs_reauth {
+                let _ = st.needs_reauth.insert(account_id.clone())
+                .AccountNeedsReauth
+            } else {
+                let _ = st.needs_reauth.remove(account_id)
+                .AccountReauthenticated
+            }
+            let event = EventKind.wire_name(kind)
+            let id = st.ring.push(event, payload)
+            st.widget_dirty = true
+            .Some(SseEventRecord { id, wire_id: st.ring.format_wire_id(id), event, data: payload.clone() })
+        })
+        publish_quota_outputs(state, output, .None, record)
+    }
+
+    fn control(meta: http.RequestMeta, req: http.Request) -> http.Outcome {
+        // Legacy auth reads the live config, never the startup snapshot, so
+        // rotating the control secret takes effect immediately.
+        let live_config = std.sync.Mutex.with(state, { st => st.config.clone() })
+        if !control_authorized(live_config, req) {
+            let denied = http.Response.status_json(401)
+            denied.headers = "WWW-Authenticate: Bearer\r\nCache-Control: no-store\r\n"
+            return .Reply(denied)
+        }
+        quota_control_read(state, output, meta, req)
+    }
+
+    fn control_view(_fallback: arahkan.domain.GatewayConfig) -> ControlStateView {
+        std.sync.Mutex.with(state, { st =>
+            ControlStateView { config: st.config.clone(), profile: st.profile, seq: st.ring.latest_seq() }
+        })
+    }
+
+    fn control_read(meta: http.RequestMeta, req: http.Request) -> http.Outcome {
+        quota_control_read(state, output, meta, req)
     }
 
     fn check_budget_before_dispatch(account_id: str, now_ms: u64) -> BudgetGateDecision {
         std.sync.Mutex.with(state, { mut st =>
+            let config = st.config.clone()
             maybe_rollover_month(mut st, now_ms)
             if is_global_hard_capped(config, st) {
                 return .GlobalHardCapped
@@ -801,6 +956,7 @@ pub layer QuotaRuntime.Live(
         let (cost_dec, cost_micro_usd) = cost_opt ?? (decimal.Decimal.ZERO, 0)
 
         let commit: ObsCommit = std.sync.Mutex.with(state, { mut st =>
+            let config = st.config.clone()
             maybe_rollover_month(mut st, now_ms)
             let before_bps = st.engine.remaining_quota_bps(obs.account_id)
             let was_capped = is_account_hard_capped(config, st, obs.account_id) || is_global_hard_capped(config, st)
@@ -841,6 +997,7 @@ pub layer QuotaRuntime.Live(
             let sse_record: Option<SseEventRecord> = if is_critical {
                 let kind_name = EventKind.wire_name(.QuotaExhausted)
                 let snap = build_snapshot(config, mut st, now_ms)
+                snap.seq = st.ring.next_seq()
                 let payload = std.json.encode(snap)
                 let seq = st.ring.push(kind_name, payload)
                 st.coalescer.clear_pending(now_ms)
@@ -859,12 +1016,12 @@ pub layer QuotaRuntime.Live(
             } else {
                 .Routine
             }
-            let widget_bytes: Option<Vec<u8>> = if st.widget_debouncer.should_flush(now_ms, delta_bps, widget_trigger) {
+            let widget_bytes: Option<WidgetPublication> = if st.widget_debouncer.should_flush(now_ms, delta_bps, widget_trigger) {
                 st.widget_debouncer.mark_flushed(now_ms)
                 st.widget_dirty = false
                 match snap_opt {
-                    .Some(snap) => .Some(std.bytes.of_str(std.json.encode(snap)))
-                    .None => .Some(std.bytes.of_str(std.json.encode(build_snapshot(config, mut st, now_ms))))
+                    .Some(snap) => .Some(widget_publication(snap))
+                    .None => .Some(widget_publication(build_snapshot(config, mut st, now_ms)))
                 }
             } else {
                 .None
@@ -901,12 +1058,7 @@ pub layer QuotaRuntime.Live(
             enqueue_ledger_retry(state, move event)
         }
 
-        if !flush_widget_bytes(commit.widget_bytes) {
-            mark_widget_retry(state)
-        }
-        if commit.sse_record is .Some(rec) {
-            emit_sse_frame(rec)
-        }
+        publish_quota_outputs(state, output, commit.widget_bytes, commit.sse_record)
     }
 
     fn record_limit_event(
@@ -919,12 +1071,14 @@ pub layer QuotaRuntime.Live(
         now_ms: u64,
     ) {
         let commit: ObsCommit = std.sync.Mutex.with(state, { mut st =>
+            let config = st.config.clone()
             maybe_rollover_month(mut st, now_ms)
             let headroom_updates = collect_account_headroom_updates(config, st, account_id)
             if !account_id.is_empty() {
                 st.poll_scheduler.request_trigger(account_id, .RateLimited429, now_ms)
             }
             let snap = build_snapshot(config, mut st, now_ms)
+            snap.seq = st.ring.next_seq()
             let payload = std.json.encode(snap)
             let name = EventKind.wire_name(.QuotaExhausted)
             let seq = st.ring.push(name, payload)
@@ -934,7 +1088,7 @@ pub layer QuotaRuntime.Live(
             st.widget_dirty = false
             ObsCommit {
                 sse_record: .Some(SseEventRecord { id: seq, wire_id, event: name, data: payload }),
-                widget_bytes: .Some(std.bytes.of_str(std.json.encode(snap))),
+                widget_bytes: .Some(widget_publication(snap)),
                 headroom_updates,
             }
         })
@@ -964,43 +1118,118 @@ pub layer QuotaRuntime.Live(
             }
         }
 
-        if !flush_widget_bytes(commit.widget_bytes) {
-            mark_widget_retry(state)
+        publish_quota_outputs(state, output, commit.widget_bytes, commit.sse_record)
+    }
+
+    fn apply_control_config(
+        next: arahkan.domain.GatewayConfig, event: EventKind, expected: Option<u64>, path: Option<str>,
+        toml: str, secret_ref: str, secret_text: str,
+    ) -> ControlConfigResult {
+        // Fail closed: an edit that cannot be persisted must not apply
+        // live and silently vanish on restart.
+        let .Some(file) = path else { return .NotPersistent }
+        let now = wall_ms()
+        // Claim the current config generation under the state lock. While a
+        // claim is held, readers proceed but a concurrent edit conflicts
+        // instead of overwriting this edit or its persisted file.
+        let claim: Result<(arahkan.domain.GatewayConfig, u64), ControlConfigResult> =
+            std.sync.Mutex.with(state, { mut st =>
+                let latest = st.ring.latest_seq()
+                if expected is .Some(seq) && seq != latest { return .Err(.Conflict(latest)) }
+                if st.config_pending { return .Err(.Conflict(latest)) }
+                st.config_pending = true
+                .Ok((st.config.clone(), st.config_gen))
+            })
+        let (base, gen) = match move claim {
+            .Err(error) => return error
+            .Ok(claimed) => claimed
         }
-        if commit.sse_record is .Some(rec) {
-            emit_sse_frame(rec)
+        // Secret and file I/O run outside the state lock.
+        if !secret_ref.is_empty() {
+            if (try SecretStore.put(secret_ref, arahkan.domain.SecretBytes.from_str(secret_text))).is_err() {
+                release_config_claim(state)
+                return .SecretUnavailable
+            }
         }
+        if (try persist_config_toml(file, toml)).is_err() {
+            if !secret_ref.is_empty() { SecretStore.delete(secret_ref) ?? () }
+            release_config_claim(state)
+            return .ConfigUnavailable
+        }
+        let catalog: Option<Map<str, Vec<arahkan.domain.RoutingModel>>> =
+            if base.providers != next.providers {
+                .Some(arahkan.quota.routing_catalog(feed, next))
+            } else {
+                .None
+            }
+        let profile_changed = base.default_profile != next.default_profile
+        let oauth_changed = base.accounts != next.accounts || base.providers != next.providers
+        // Commit under the lock, guarded by the claimed generation so a
+        // superseded edit can never overwrite a newer live config.
+        let commit: Result<ObsCommit, ControlConfigResult> = std.sync.Mutex.with(state, { mut st =>
+            if st.config_gen != gen || !st.config_pending {
+                return .Err(.Conflict(st.ring.latest_seq()))
+            }
+            if st.config.privacy_mode != next.privacy_mode {
+                st.ring.discard_replay()
+            }
+            if profile_changed {
+                st.profile = next.default_profile
+            }
+            if catalog is .Some(next_catalog) {
+                st.catalog = next_catalog.clone()
+            }
+            if st.config.accounts != next.accounts {
+                for old in st.config.accounts {
+                    let new_provider = next.find_account(old.id)
+                    if new_provider.is_none() || (new_provider is .Some(account) && account.provider_id != old.provider_id) {
+                        st.engine.remove_account(old.id)
+                    }
+                }
+                let scheduler = arahkan.quota.PollSchedulerState.new()
+                for account in next.accounts {
+                    if account.enabled {
+                        scheduler.register_account(account.id, account.poll_usage, now)
+                    }
+                }
+                st.poll_scheduler = move scheduler
+            }
+            if st.config.accounts != next.accounts || st.config.routes != next.routes || st.config.tier_pools != next.tier_pools {
+                seed_config_windows(mut st.engine, next, feed, st.catalog, now)
+            }
+            st.config = next.clone()
+            st.config_gen += 1
+            .Ok(control_snapshot_commit(mut st, now, event))
+        })
+        let commit = match move commit {
+            .Err(error) => {
+                release_config_claim(state)
+                return error
+            }
+            .Ok(obs) => obs
+        }
+        // Router and OAuth updates run outside the state lock but before the
+        // claim is released, so a later edit cannot configure them first and
+        // then be overwritten by this edit's older view.
+        if profile_changed {
+            std.sync.Mutex.with(router_slot, { rt => rt.set_profile(next.default_profile) })
+        }
+        if oauth_changed {
+            OAuthRuntime.configure(next)
+        }
+        release_config_claim(state)
+        publish_quota_outputs(state, output, commit.widget_bytes, commit.sse_record)
+        .Applied
     }
 
     fn switch_profile(profile: arahkan.domain.RouteProfile) {
         let now = wall_ms()
-        let commit: FlushCommit = std.sync.Mutex.with(state, { mut st =>
-            maybe_rollover_month(mut st, now)
+        let commit: ObsCommit = std.sync.Mutex.with(state, { mut st =>
             st.profile = profile
-            let snap = build_snapshot(config, mut st, now)
-            let payload = std.json.encode(snap)
-            let name = EventKind.wire_name(.ProfileChanged)
-            let seq = st.ring.push(name, payload)
-            st.coalescer.clear_pending(now)
-            let wire_id = st.ring.format_wire_id(seq)
-            st.widget_debouncer.mark_flushed(now)
-            st.widget_dirty = false
-            FlushCommit {
-                sse_record: .Some(SseEventRecord { id: seq, wire_id, event: name, data: payload }),
-                widget_bytes: .Some(std.bytes.of_str(std.json.encode(snap))),
-                headroom_updates: [],
-                retry_events: [],
-            }
+            std.sync.Mutex.with(router_slot, { rt => rt.set_profile(profile) })
+            control_snapshot_commit(mut st, now, .ProfileChanged)
         })
-        std.sync.Mutex.with(router_slot, { rt =>
-            rt.set_profile(profile)
-        })
-        if !flush_widget_bytes(commit.widget_bytes) {
-            mark_widget_retry(state)
-        }
-        if commit.sse_record is .Some(rec) {
-            emit_sse_frame(rec)
-        }
+        publish_quota_outputs(state, output, commit.widget_bytes, commit.sse_record)
     }
 
     fn on_close(conn_id: http.ConnId) {
@@ -1026,6 +1255,7 @@ pub layer QuotaRuntime.Live(
             }
         }
         let commit: FlushCommit = std.sync.Mutex.with(state, { mut st =>
+            let config = st.config.clone()
             maybe_rollover_month(mut st, now)
             let changed_accounts = st.engine.tick_staleness_and_resets_changed(now)
             let headroom_updates: Vec<HeadroomSync> = []
@@ -1041,10 +1271,10 @@ pub layer QuotaRuntime.Live(
                 st.widget_dirty = true
             }
             let sse_record = flush_quota_delta(config, mut st, now)
-            let widget_bytes: Option<Vec<u8>> = if st.widget_dirty && st.widget_debouncer.should_flush(now, 0, .Routine) {
+            let widget_bytes: Option<WidgetPublication> = if st.widget_dirty && st.widget_debouncer.should_flush(now, 0, .Routine) {
                 st.widget_debouncer.mark_flushed(now)
                 st.widget_dirty = false
-                .Some(std.bytes.of_str(std.json.encode(build_snapshot(config, mut st, now))))
+                .Some(widget_publication(build_snapshot(config, mut st, now)))
             } else {
                 .None
             }
@@ -1067,12 +1297,7 @@ pub layer QuotaRuntime.Live(
             })
         }
         apply_headroom_updates(router_slot, commit.headroom_updates)
-        if !flush_widget_bytes(commit.widget_bytes) {
-            mark_widget_retry(state)
-        }
-        if commit.sse_record is .Some(rec) {
-            emit_sse_frame(rec)
-        }
+        publish_quota_outputs(state, output, commit.widget_bytes, commit.sse_record)
     }
 
     fn poll_due() {
@@ -1094,16 +1319,19 @@ pub layer QuotaRuntime.Live(
 
         for claim in claims {
             let acct_id = claim.account_id
-            let fetched = try fetch_usage_windows(config, acct_id, claim.started_at_ms)
+            let requested_config = std.sync.Mutex.with(state, { st => st.config.clone() })
+            let fetched = try fetch_usage_windows(requested_config, acct_id, claim.started_at_ms)
             let done_ms = wall_ms()
             let commit: PollCommit = std.sync.Mutex.with(state, { mut st =>
                 let _ = st.polling_in_flight.remove(acct_id)
-                st.poll_scheduler.mark_polled_gen(acct_id, claim.trigger_gen, done_ms)
+                let unchanged = poll_source_unchanged(requested_config, st.config, acct_id)
+                if unchanged { st.poll_scheduler.mark_polled_gen(acct_id, claim.trigger_gen, done_ms) }
+                let config = st.config.clone()
                 let windows = match fetched {
                     .Ok(ws) => move ws
                     .Err(_) => []
                 }
-                if windows.is_empty() {
+                if !unchanged || windows.is_empty() {
                     return PollCommit {
                         sse_record: .None,
                         widget_bytes: .None,
@@ -1120,6 +1348,7 @@ pub layer QuotaRuntime.Live(
                 let snap = build_snapshot(config, mut st, done_ms)
                 let newly_exhausted = before_bps > 0 && after_bps == 0
                 let sse_record: Option<SseEventRecord> = if newly_exhausted {
+                    snap.seq = st.ring.next_seq()
                     let payload = std.json.encode(snap)
                     let name = EventKind.wire_name(.QuotaExhausted)
                     let seq = st.ring.push(name, payload)
@@ -1132,22 +1361,17 @@ pub layer QuotaRuntime.Live(
                 }
                 st.widget_dirty = true
                 let widget_trigger: WidgetFlushTrigger = if newly_exhausted { .RateLimited429 } else { .Routine }
-                let widget_bytes: Option<Vec<u8>> = if st.widget_debouncer.should_flush(done_ms, delta_bps, widget_trigger) {
+                let widget_bytes: Option<WidgetPublication> = if st.widget_debouncer.should_flush(done_ms, delta_bps, widget_trigger) {
                     st.widget_debouncer.mark_flushed(done_ms)
                     st.widget_dirty = false
-                    .Some(std.bytes.of_str(std.json.encode(snap)))
+                    .Some(widget_publication(snap))
                 } else {
                     .None
                 }
                 PollCommit { sse_record, widget_bytes, headroom_updates }
             })
             apply_headroom_updates(router_slot, commit.headroom_updates)
-            if !flush_widget_bytes(commit.widget_bytes) {
-                mark_widget_retry(state)
-            }
-            if commit.sse_record is .Some(rec) {
-                emit_sse_frame(rec)
-            }
+            publish_quota_outputs(state, output, commit.widget_bytes, commit.sse_record)
         }
     }
 }

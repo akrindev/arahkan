@@ -40,6 +40,11 @@ pub shareable service OAuthRuntime default OAuthRuntime.Off {
     fn has_login(account_id: str) -> bool { false }
     fn take_reauth_event(account_id: str) -> bool { false }
     fn refresh_due(account_id: str, now_ms: u64) {}
+    fn configure(_config: arahkan.domain.GatewayConfig) {}
+    // Incarnation of the account's OAuth slot: stable while the account,
+    // its secret reference, and its client stay unchanged, and never
+    // reused after the slot is replaced or recreated.
+    fn generation(_account_id: str) -> Option<u64> { .None }
 }
 
 pub layer OAuthRuntime.Off: OAuthRuntime {
@@ -64,19 +69,34 @@ priv struct OAuthAccountState {
 
 priv linear struct OAuthAccountSlot {
     priv account_id: str
+    priv generation: u64
     priv secret_ref: str
     priv client: OAuthClient
     priv state: std.sync.Shared<std.sync.Mutex<OAuthAccountState>>
 }
 
+priv fn release_oauth_slot(move slot: OAuthAccountSlot) {
+    let OAuthAccountSlot { state, .. } = move slot
+    std.sync.Shared.release_mutex_with(move state, { move account =>
+        let .Some(pending) = move account.pending else { return }
+        OAuthTokenBundle.zeroize(move pending)
+    })
+}
+
 priv fn release_oauth_slots(move registry: std.sync.Mutex<Vec<OAuthAccountSlot>>) {
     Vec.drain_with(std.sync.Mutex.into_inner(move registry), { move slot =>
-        let OAuthAccountSlot { state, .. } = move slot
-        std.sync.Shared.release_mutex_with(move state, { move account =>
-            let .Some(pending) = move account.pending else { return }
-            OAuthTokenBundle.zeroize(move pending)
-        })
+        release_oauth_slot(move slot)
     })
+}
+
+priv fn share_oauth_slot(entry: OAuthAccountSlot) -> OAuthAccountSlot {
+    OAuthAccountSlot {
+        account_id: entry.account_id.clone(),
+        generation: entry.generation,
+        secret_ref: entry.secret_ref.clone(),
+        client: entry.client.clone(),
+        state: entry.state.share(),
+    }
 }
 
 priv fn oauth_slot(
@@ -84,22 +104,10 @@ priv fn oauth_slot(
 ) -> Option<OAuthAccountSlot> {
     std.sync.Mutex.with(registry, { slots =>
         for entry in Vec.view_linear(slots) {
-            if entry.account_id == account_id {
-                return .Some(OAuthAccountSlot {
-                    account_id: entry.account_id.clone(),
-                    secret_ref: entry.secret_ref.clone(),
-                    client: entry.client.clone(),
-                    state: entry.state.share(),
-                })
-            }
+            if entry.account_id == account_id { return .Some(share_oauth_slot(entry)) }
         }
         .None
     })
-}
-
-priv fn release_oauth_slot(move slot: OAuthAccountSlot) {
-    let OAuthAccountSlot { state, .. } = move slot
-    std.sync.Shared.release_mutex(move state)
 }
 
 priv fn mark_needs_reauth(mut state: OAuthAccountState) {
@@ -229,25 +237,66 @@ priv fn refresh_account(
     oauth_credential(previous, state.generation)
 }
 
-priv fn new_oauth_registry(config: arahkan.domain.GatewayConfig) -> std.sync.Mutex<Vec<OAuthAccountSlot>> {
-    let slots = Vec.new_linear<OAuthAccountSlot>()
+priv fn fill_oauth_slots(
+    mut slots: Vec<OAuthAccountSlot>, config: arahkan.domain.GatewayConfig, previous: [OAuthAccountSlot],
+    generations: std.sync.Mutex<u64>,
+) {
     for account in config.accounts {
         let .Ok(client) = try oauth_client(config, account.id) else { continue }
-        Vec.push_linear(mut slots, OAuthAccountSlot {
-            account_id: account.id.clone(),
-            secret_ref: account.secret_ref.clone(),
-            client: move client,
-            state: std.sync.Shared.new_mutex(OAuthAccountState {}),
-        })
+        let slot = for existing in previous {
+            if existing.account_id == account.id && existing.secret_ref == account.secret_ref && existing.client == client {
+                break share_oauth_slot(existing)
+            }
+        } else {
+            OAuthAccountSlot {
+                account_id: account.id.clone(),
+                generation: std.sync.Mutex.with(generations, { mut next =>
+                    let generation = next
+                    next = next.saturating_add(1)
+                    generation
+                }),
+                secret_ref: account.secret_ref.clone(),
+                client: move client,
+                state: std.sync.Shared.new_mutex(OAuthAccountState {}),
+            }
+        }
+        Vec.push_linear(mut slots, move slot)
     }
+}
+
+priv fn new_oauth_registry(
+    config: arahkan.domain.GatewayConfig, generations: std.sync.Mutex<u64>,
+) -> std.sync.Mutex<Vec<OAuthAccountSlot>> {
+    let slots = Vec.new_linear<OAuthAccountSlot>()
+    let empty = Vec.new_linear<OAuthAccountSlot>()
+    fill_oauth_slots(mut slots, config, Vec.view_linear(empty), generations)
+    Vec.drain_with(move empty, { move slot => release_oauth_slot(move slot) })
     std.sync.Mutex.new(move slots)
 }
 
 pub layer OAuthRuntime.Live(config: arahkan.domain.GatewayConfig): OAuthRuntime needs {
     SecretStore, UpstreamTransport, std.sys.Clock,
 } {
-    let registry: std.sync.Mutex<Vec<OAuthAccountSlot>> = new_oauth_registry(config)
+    let generations: std.sync.Mutex<u64> = std.sync.Mutex.new(1)
+    let registry: std.sync.Mutex<Vec<OAuthAccountSlot>> = new_oauth_registry(config, generations)
     defer release_oauth_slots(move registry)
+
+    fn configure(next: arahkan.domain.GatewayConfig) {
+        let previous = std.sync.Mutex.with(registry, { mut slots =>
+            let replacement = Vec.new_linear<OAuthAccountSlot>()
+            fill_oauth_slots(mut replacement, next, Vec.view_linear(slots), generations)
+            std.mem.replace(mut slots, move replacement)
+        })
+        Vec.drain_with(move previous, { move slot => release_oauth_slot(move slot) })
+    }
+
+    fn generation(account_id: str) -> Option<u64> {
+        let found = oauth_slot(registry, account_id)
+        let .Some(slot) = move found else { return .None }
+        let generation = slot.generation
+        release_oauth_slot(move slot)
+        .Some(generation)
+    }
 
     fn store(account_id: str, move bundle: OAuthTokenBundle) fails { OAuthError } {
         defer OAuthTokenBundle.zeroize(move bundle)

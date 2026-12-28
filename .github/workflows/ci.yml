@@ -564,6 +564,8 @@ jobs:
             throw "Unexpected MinGW/POSIX runtime DLL import detected:`n$imports"
           }
 
+          $runtimePath = Join-Path $env:RUNNER_TEMP "arahkan-runtime-$env:GITHUB_RUN_ID.json"
+          $env:ARAHKAN_RUNTIME_PATH = $runtimePath
           $proc = Start-Process -FilePath $exe -PassThru -NoNewWindow
           try {
             $resp = $null
@@ -585,12 +587,36 @@ jobs:
             if ($env:ARAHKAN_PREVIEW_VERSION -and $resp.version -ne $env:ARAHKAN_PREVIEW_VERSION) {
               throw "Expected preview version $env:ARAHKAN_PREVIEW_VERSION, got $($resp.version)"
             }
+            $runtime = Get-Content -Raw -LiteralPath $runtimePath | ConvertFrom-Json
+            if ($runtime.port -le 0 -or $runtime.port -eq 8787 -or
+                $runtime.control_url -ne "http://127.0.0.1:$($runtime.port)" -or
+                $runtime.pid -ne $proc.Id -or -not $runtime.admin_token) {
+              throw "Windows runtime discovery does not identify the running daemon"
+            }
+            $controlListener = Get-NetTCPConnection -LocalAddress "127.0.0.1" -LocalPort $runtime.port -State Listen -ErrorAction SilentlyContinue |
+              Where-Object { $_.OwningProcess -eq $proc.Id }
+            if (-not $controlListener) {
+              throw "Windows Control Plane listener is not owned by the daemon"
+            }
+            $controlHealth = Invoke-RestMethod -Uri "$($runtime.control_url)/api/v1/health" -Headers @{ Authorization = "Bearer $($runtime.admin_token)" } -TimeoutSec 2
+            if ($controlHealth.status -ne "ok") {
+              throw "Windows Control Plane failed to answer /api/v1/health with status ok"
+            }
+            $acl = Get-Acl -LiteralPath $runtimePath
+            $currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            $rules = $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
+            if (-not $acl.AreAccessRulesProtected -or $rules.Count -ne 1 -or
+                $rules[0].IdentityReference.Value -ne $currentSid -or $rules[0].AccessControlType -ne 'Allow') {
+              throw "Windows runtime discovery must grant access solely to the current user"
+            }
             Write-Host "Windows /health ok (PID $($proc.Id)): $($resp | ConvertTo-Json -Compress)"
           } finally {
             if (-not $proc.HasExited) {
               Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
               $proc.WaitForExit(5000) | Out-Null
             }
+            $runtimeLock = Join-Path $env:RUNNER_TEMP ".$(Split-Path -Leaf $runtimePath).lock"
+            Remove-Item -LiteralPath $runtimePath, $runtimeLock -Force -ErrorAction SilentlyContinue
           }
 
       - name: Package Gateway preview
@@ -886,7 +912,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ needs.linux.outputs.preview_version }}
-          NPM_BOOTSTRAP_TOKEN: ${{ secrets.NPM_BOOTSTRAP_TOKEN }}
         run: |
           set -euo pipefail
           if [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" != "$GITHUB_SHA" ]]; then
@@ -898,9 +923,6 @@ jobs:
           if [[ "$(npm view "arahkan@$RELEASE_VERSION" dist.integrity --registry https://registry.npmjs.org 2>/dev/null)" == "$integrity" ]]; then
             echo "This package is already published"
           else
-            if [[ -n "$NPM_BOOTSTRAP_TOKEN" ]]; then
-              export NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/npm-bootstrap.npmrc"
-              printf '%s\n' '//registry.npmjs.org/:_authToken=${NPM_BOOTSTRAP_TOKEN}' > "$NPM_CONFIG_USERCONFIG"
-            fi
+            # npm exchanges the release job's GitHub OIDC identity for a publish token.
             npm publish "$archive" --registry https://registry.npmjs.org --tag latest --access public --provenance
           fi
