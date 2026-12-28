@@ -3,8 +3,12 @@ name: Release
 # Stage 0 release pipeline (ADR 0008). Pushes to main run release-please,
 # which maintains the Release PR and, when that PR merges, creates the tag
 # and GitHub Release in this same workflow so artifact jobs can chain off
-# it. Manual dispatch is a dry run by default: publish defaults to false
-# and no job uploads, pushes, or attests anything externally.
+# it. Artifact build jobs run only when release-please created a release
+# or on manual dispatch; a plain push to main stops after release-please.
+# Manual dispatch is always a dry run: it has no publish or version input,
+# builds and verifies the manifest version, and never uploads, pushes, or
+# attests anything externally. Publishing requires a release-please
+# release, so no manual path can bypass the Release PR.
 #
 # Trust boundary: every build job runs with contents: read and no publish
 # secrets. The single publish job runs in the protected `release`
@@ -15,15 +19,6 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      publish:
-        description: Publish artifacts, container image, and attestations
-        type: boolean
-        default: false
-      version:
-        description: Version override for dry runs (defaults to pkg/domain/version.blood)
-        type: string
-        default: ""
 
 permissions:
   contents: read
@@ -60,44 +55,51 @@ jobs:
       contents: read
     outputs:
       version: ${{ steps.resolve.outputs.version }}
+      build: ${{ steps.resolve.outputs.build }}
       publish: ${{ steps.resolve.outputs.publish }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: pkg/domain/version.blood
+          sparse-checkout: |
+            pkg/domain/version.blood
+            .release-please-manifest.json
 
       - id: resolve
         env:
           EVENT: ${{ github.event_name }}
-          INPUT_PUBLISH: ${{ inputs.publish }}
-          INPUT_VERSION: ${{ inputs.version }}
           RELEASE_CREATED: ${{ needs.release-please.outputs.release_created }}
         run: |
           set -euo pipefail
-          version="${INPUT_VERSION:-}"
-          if [ -z "$version" ]; then
-            version=$(sed -nE 's/^pub const VERSION: str = "([^"]+)" \/\/ x-release-please-version$/\1/p' pkg/domain/version.blood)
-          fi
+          version=$(sed -nE 's/^pub const VERSION: str = "([^"]+)" \/\/ x-release-please-version$/\1/p' pkg/domain/version.blood)
+          manifest=$(sed -nE 's/^[[:space:]]*"\.": "([^"]+)",?$/\1/p' .release-please-manifest.json)
           if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
             echo "::error::Invalid release version '$version'"
             exit 1
           fi
+          if [ "$version" != "$manifest" ]; then
+            echo "::error::version.blood '$version' does not match release-please manifest '$manifest'"
+            exit 1
+          fi
+          build=false
           publish=false
-          if [ "$EVENT" = "workflow_dispatch" ] && [ "$INPUT_PUBLISH" = "true" ]; then
-            publish=true
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            build=true
           elif [ "$EVENT" = "push" ] && [ "$RELEASE_CREATED" = "true" ]; then
+            build=true
             publish=true
           fi
           {
             echo "version=$version"
+            echo "build=$build"
             echo "publish=$publish"
           } >> "$GITHUB_OUTPUT"
-          echo "version=$version publish=$publish"
+          echo "version=$version build=$build publish=$publish"
 
   build-linux-x64:
     name: Linux x64 and x64-baseline glibc tarballs
     needs: [prepare]
+    if: needs.prepare.outputs.build == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     permissions:
@@ -134,6 +136,7 @@ jobs:
   build-linux-arm64:
     name: Linux arm64 glibc tarball
     needs: [prepare]
+    if: needs.prepare.outputs.build == 'true'
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 30
     permissions:
@@ -167,6 +170,7 @@ jobs:
   build-linux-musl:
     name: Static musl tarball (${{ matrix.platform }})
     needs: [prepare]
+    if: needs.prepare.outputs.build == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     permissions:
@@ -241,6 +245,7 @@ jobs:
   build-macos:
     name: macOS Arahkan.app, dmg, and CLI tarball
     needs: [prepare]
+    if: needs.prepare.outputs.build == 'true'
     runs-on: macos-26
     timeout-minutes: 30
     permissions:
@@ -275,6 +280,7 @@ jobs:
   build-windows:
     name: Windows portable zip and WiX msi
     needs: [prepare]
+    if: needs.prepare.outputs.build == 'true'
     runs-on: windows-2025-vs2026
     timeout-minutes: 40
     permissions:
@@ -354,7 +360,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "WiX tool install failed ($LASTEXITCODE)" }
           $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
           $msi = "dist/arahkan-$env:RELEASE_VERSION-windows-x64.msi"
+          $coreVersion = ($env:RELEASE_VERSION -split '-')[0]
           wix build distribution/windows/arahkan.wxs `
+            -d "Version=$coreVersion" `
             -d "BinaryPath=$((Resolve-Path target/arahkan-daemon.exe).Path)" `
             -d "ExampleConfigPath=$((Resolve-Path docs/examples/arahkan.toml).Path)" `
             -d "LicensePath=$((Resolve-Path LICENSE).Path)" `
@@ -373,6 +381,7 @@ jobs:
   build-web:
     name: Standalone Web bundle
     needs: [prepare]
+    if: needs.prepare.outputs.build == 'true'
     runs-on: ubuntu-slim
     timeout-minutes: 10
     permissions:
@@ -407,6 +416,7 @@ jobs:
   verify:
     name: Verify artifact digests
     needs: [prepare, build-linux-x64, build-linux-arm64, build-linux-musl, build-macos, build-windows, build-web]
+    if: needs.prepare.outputs.build == 'true'
     runs-on: ubuntu-slim
     timeout-minutes: 10
     permissions:
@@ -552,17 +562,8 @@ jobs:
             dist/arahkan-*.msi
             dist/SHA256SUMS.txt
           )
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber "${assets[@]}"
-          else
-            prerelease=()
-            case "$RELEASE_VERSION" in
-              *-*) prerelease=(--prerelease --latest=false) ;;
-            esac
-            gh release create "$tag" --repo "$GITHUB_REPOSITORY" \
-              --target "$GITHUB_SHA" \
-              --title "Arahkan $tag" \
-              --notes "Stage 0 release $tag. Container image: ghcr.io/akrindev/arahkan:$RELEASE_VERSION. Verify downloads against SHA256SUMS.txt." \
-              "${prerelease[@]}" \
-              "${assets[@]}"
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::GitHub Release $tag does not exist; release-please owns Release creation and this job only uploads assets to it."
+            exit 1
           fi
+          gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber "${assets[@]}"

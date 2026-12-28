@@ -1,7 +1,13 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- Stage 0 unsigned WiX installer for the Arahkan Gateway daemon.
-     The version line carries the release-please generic marker. -->
-<?define Version="0.1.0"?> <!-- x-release-please-version -->
+     MSI ProductVersion accepts numeric x.y.z only, so the release
+     workflow passes the core version via -d Version=<x.y.z> derived
+     from RELEASE_VERSION; the default below only serves local builds.
+     A release-please generic marker must never write a prerelease
+     suffix into this file. -->
+<?ifndef Version?>
+<?define Version="0.1.0"?>
+<?endif?>
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="Arahkan"
            Manufacturer="Arahkan"

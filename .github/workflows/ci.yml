@@ -730,7 +730,7 @@ jobs:
           fi
           echo "ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
           mkdir -p target
-          blood build arahkan.platform_android.lib --target aarch64-linux-android --emit cdylib -o target/libarahkan.so
+          blood build arahkan.platform_android --target aarch64-linux-android --emit cdylib -o target/libarahkan.so
           python3 scripts/ci/check-elf-alignment.py target/libarahkan.so
 
   ci-merge-gate:

@@ -8,4 +8,8 @@ test "Android seam pins arm64-v8a, API 28, and 16 KiB page alignment" {
     assert supports_page_size(4096)
     assert supports_page_size(16384)
     assert !supports_page_size(8192)
+    assert android_min_api() == 28
+    assert android_page_alignment() == 16384
+    assert android_supports_page_size(16384)
+    assert !android_supports_page_size(8192)
 }

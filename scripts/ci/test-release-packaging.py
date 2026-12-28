@@ -86,6 +86,19 @@ def main() -> int:
         web = packaging.package_web("0.1.0", bundle_dir, out)
         assert web.name == "arahkan-0.1.0-web.tar.gz"
 
+        assert packaging.core_version("0.1.0-alpha.0") == "0.1.0"
+        assert packaging.core_version("1.2.3") == "1.2.3"
+        plist = (ROOT / "distribution/macos/Info.plist").read_text(encoding="utf-8")
+        stamped = packaging.stamp_plist(plist, "9.8.7-alpha.1")
+        assert stamped.count("<string>9.8.7</string>") == 2, stamped
+        assert "alpha" not in stamped
+        try:
+            packaging.stamp_plist("<plist><dict/></plist>", "9.8.7")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("unstamped Info.plist must fail closed")
+
         good = tmp / "libarahkan.so"
         good.write_bytes(synthetic_elf(16384))
         assert alignment.check(good) == [16384]

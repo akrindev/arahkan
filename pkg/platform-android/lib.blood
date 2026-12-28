@@ -18,3 +18,21 @@ pub fn seam_version() -> str {
 pub fn supports_page_size(page_size: u64) -> bool {
     page_size == 4096 || page_size == ANDROID_PAGE_ALIGNMENT
 }
+
+// C ABI surface for the Kotlin host. Blood cdylib builds root at the
+// package and require @export functions; without them the Android CI
+// seam cannot link libarahkan.so at all.
+@export("arahkan_android_min_api")
+pub fn android_min_api() -> u32 {
+    ANDROID_MIN_API
+}
+
+@export("arahkan_android_page_alignment")
+pub fn android_page_alignment() -> u64 {
+    ANDROID_PAGE_ALIGNMENT
+}
+
+@export("arahkan_android_supports_page_size")
+pub fn android_supports_page_size(page_size: u64) -> bool {
+    supports_page_size(page_size)
+}

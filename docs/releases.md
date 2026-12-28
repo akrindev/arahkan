@@ -3,14 +3,21 @@
 Stage 0 releases follow ADR 0008.
 
 - release-please (`release-please-config.json`,
-  `.release-please-manifest.json`, generic release type with
-  `x-release-please-version` markers) maintains the Release PR titled
-  `chore: releases <version>` and `CHANGELOG.md` from Conventional
-  Commit history.
-- `.github/workflows/release.yml` builds the Stage 0 matrix on every
-  push to `main` and on manual dispatch. Dispatch defaults to
-  `publish: false`, a dry run that builds and verifies every artifact
-  without publishing anything.
+  `.release-please-manifest.json`, generic release type) maintains the
+  Release PR titled `chore: releases <version>` and `CHANGELOG.md`
+  from Conventional Commit history. It stamps the full version into
+  `pkg/domain/version.blood` (generic marker) and
+  `distribution/npm/package.json` (JSON extra-file). The macOS
+  `Info.plist` and the WiX MSI accept numeric `x.y.z` only, so
+  packaging stamps them with the core version derived from the
+  release version instead of a release-please marker.
+- `.github/workflows/release.yml` builds the Stage 0 matrix only when
+  release-please created a release on a push to `main`, or on manual
+  dispatch. A plain push to `main` stops after release-please.
+  Dispatch is always a dry run with no publish or version input: it
+  builds and verifies the manifest version without publishing
+  anything, and the publish job only uploads to a Release that
+  release-please created.
 - Build jobs run with `contents: read` and no publish secrets. The
   publish job runs in the `release` environment, re-verifies SHA-256
   digests, attests assets and the container image with
@@ -35,3 +42,7 @@ Stage 0 releases follow ADR 0008.
 
 CI also cross-compiles the isolated Android `arm64-v8a` library seam
 (`pkg/platform-android`) and verifies 16 KiB `PT_LOAD` alignment.
+Deviation notes (ADR 0008): the Web tarball ships once the Dashboard
+bundle lands (PR #51 / issue #32), and Android `x86_64` CI plus the
+`build.gradle.kts` version marker arrive with the Android application
+in v0.2.

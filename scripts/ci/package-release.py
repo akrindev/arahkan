@@ -36,6 +36,34 @@ def check_version(version: str) -> str:
     return version
 
 
+def core_version(version: str) -> str:
+    """Numeric x.y.z core for formats that reject prerelease suffixes.
+
+    macOS CFBundleShortVersionString/CFBundleVersion and MSI
+    ProductVersion accept numeric components only, so a prerelease such
+    as 0.1.0-alpha.0 ships there as 0.1.0 while artifact names and the
+    daemon keep the full version.
+    """
+    return check_version(version).split("-", 1)[0]
+
+
+def stamp_plist(plist: str, version: str) -> str:
+    """Stamps both bundle version keys with the core release version.
+
+    Fails closed unless exactly the two stamped keys are rewritten, so a
+    renamed key or dropped stamp comment cannot silently ship the
+    checked-in placeholder version.
+    """
+    stamped, count = re.subn(
+        r"(<string>)[0-9]+\.[0-9]+\.[0-9]+(</string> <!-- stamped with the core release version by scripts/ci/package-release\.py -->)",
+        rf"\g<1>{core_version(version)}\g<2>",
+        plist,
+    )
+    if count != 2:
+        raise ValueError(f"expected 2 stamped Info.plist version keys, rewrote {count}")
+    return stamped
+
+
 def digest(path: Path) -> str:
     checksum = hashlib.sha256()
     with path.open("rb") as content:
@@ -114,10 +142,9 @@ def package_macos_app(version: str, binary: Path, output: Path, work: Path) -> l
     macos_dir.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(binary, macos_dir / "arahkan-daemon")
     (macos_dir / "arahkan-daemon").chmod(0o755)
-    plist = (ROOT / "distribution/macos/Info.plist").read_text(encoding="utf-8")
-    short = version.split("-", 1)[0]
-    plist = re.sub(r"(<string>)[0-9]+\.[0-9]+\.[0-9]+(</string> <!-- x-release-please-version -->)",
-                   rf"\g<1>{short}\g<2>", plist)
+    plist = stamp_plist(
+        (ROOT / "distribution/macos/Info.plist").read_text(encoding="utf-8"), version
+    )
     (app / "Contents" / "Info.plist").write_text(plist, encoding="utf-8", newline="\n")
     # Stage 0 ad-hoc signing; Developer ID signing arrives with Stage 1.
     subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(app)], check=True)

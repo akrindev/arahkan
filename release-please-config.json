@@ -21,8 +21,6 @@
       ],
       "extra-files": [
         { "type": "generic", "path": "pkg/domain/version.blood" },
-        { "type": "generic", "path": "distribution/macos/Info.plist" },
-        { "type": "generic", "path": "distribution/windows/arahkan.wxs" },
         { "type": "json", "path": "distribution/npm/package.json", "jsonpath": "$.version" }
       ]
     }
