@@ -11,10 +11,10 @@
 <a class="skip-link" href="#section-title">Skip to content</a>
 <header class="masthead">
   <div class="frame masthead-inner">
-    <div class="brand"><span>arahkan</span><span class="brand-context">Dashboard</span></div>
+    <div class="brand"><span>arahkan</span><span class="brand-context">dashboard</span></div>
     <div class="header-controls">
       <div id="connection" class="connection" role="status"></div>
-      <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Dark mode"></button>
+      <button id="theme-toggle" class="theme-toggle" type="button"></button>
     </div>
   </div>
 </header>
@@ -28,12 +28,14 @@
   </div>
   <p id="banner" class="banner" role="alert" hidden></p>
   <p id="feedback" class="banner" role="status" hidden></p>
-  <div id="summary" hidden></div>
   <div class="workspace">
-    <div id="rows" class="section-content" aria-busy="true">
-      <div class="loading" role="status">
-        <p>Loading Dashboard</p>
-        <div class="skeleton" aria-hidden="true"><span></span><span></span></div>
+    <div class="section-stack">
+      <div id="summary" hidden></div>
+      <div id="rows" class="section-content" aria-busy="true">
+        <div class="loading" role="status">
+          <p>Loading dashboard</p>
+          <div class="skeleton" aria-hidden="true"><span></span><span></span></div>
+        </div>
       </div>
     </div>
     <aside class="gateway panel" aria-labelledby="panel-title">
@@ -43,15 +45,15 @@
       <form id="pair-form" class="pair-form" method="post" hidden>
         <label for="pair-code">Pairing code</label>
         <input id="pair-code" autocomplete="one-time-code" autocapitalize="none" spellcheck="false" required>
-        <label class="check"><input type="checkbox" id="remember"> Keep session in this tab</label>
+        <label class="check"><input type="checkbox" id="remember"> Remember session in this tab</label>
         <button type="submit" class="primary">Pair browser</button>
       </form>
       <details id="origin-details">
-        <summary>Change Gateway origin</summary>
+        <summary>Change gateway origin</summary>
         <form id="origin-form">
           <label for="gateway-origin">Gateway origin</label>
-          <input id="gateway-origin" name="gateway-origin" type="url" placeholder="http://127.0.0.1:8787" aria-describedby="origin-hint" autocomplete="url">
-          <small id="origin-hint">Leave empty to use this page’s origin.</small>
+          <input id="gateway-origin" name="gateway-origin" type="url" placeholder="http://127.0.0.1:8787" aria-describedby="origin-hint" autocomplete="url" enterkeyhint="go">
+          <small id="origin-hint">Leave blank to use this page’s origin.</small>
           <button type="submit">Use origin</button>
         </form>
       </details>
