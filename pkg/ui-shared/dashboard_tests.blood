@@ -62,6 +62,13 @@ test "Dashboard exposes the five sections with responsive breakpoints and AA tok
     assert contrast_ratio(tokens.accent, tokens.background) >= 4.5
     assert contrast_ratio(tokens.on_accent, tokens.accent) >= 4.5
     assert contrast_ratio("#000000", "#ffffff") > 20.0
+    let dark = dark_theme_tokens()
+    assert contrast_ratio(dark.text, dark.background) >= 4.5
+    assert contrast_ratio(dark.muted, dark.background) >= 4.5
+    assert contrast_ratio(dark.muted, dark.surface) >= 4.5
+    assert contrast_ratio(dark.accent, dark.background) >= 4.5
+    assert contrast_ratio(dark.accent, dark.surface) >= 4.5
+    assert contrast_ratio(dark.on_accent, dark.accent) >= 4.5
     let view = render(state, 1440)
     assert view.nav.len() == 5
     assert view.section == "overview"

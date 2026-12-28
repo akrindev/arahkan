@@ -296,6 +296,33 @@ async function lock(signOut) {
 
 // ---------- Rendering ----------
 
+// Inline SVG icons (currentColor, no emoji, no CDN).
+const ICONS = {
+  overview: "M4 5a1 1 0 0 1 1-1h4v7H4V5Zm11-1h4a1 1 0 0 1 1 1v4h-5V4ZM4 15h5v5H5a1 1 0 0 1-1-1v-4Zm11 0h5v4a1 1 0 0 1-1 1h-4v-5Z",
+  providers: "M12 3v3m0 12v3M5 8h14M7 8v8m10-8v8M5 16h14M9 21h6",
+  routes: "M6 19a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm12-8a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM6 13v-1a4 4 0 0 1 4-4h5",
+  usage: "M4 20V10m6 10V4m6 16v-8m4 8H2",
+  settings: "M4 8h10M18 8h2M4 16h4m4 0h8M14 5v6M8 13v6",
+};
+const SHORT_LABELS = { overview: "overview", providers: "providers", routes: "routes", usage: "usage", settings: "settings" };
+function icon(id) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  path.setAttribute("d", ICONS[id] ?? ICONS.overview);
+  path.setAttribute("fill", "none");
+  path.setAttribute("stroke", "currentColor");
+  path.setAttribute("stroke-width", "1.8");
+  path.setAttribute("stroke-linecap", "round");
+  path.setAttribute("stroke-linejoin", "round");
+  svg.append(path);
+  return svg;
+}
+let lastSection = null;
+const lastRowValues = new Map();
+
+
 function showBanner(text) {
   const banner = $("banner");
   banner.textContent = text;
@@ -354,14 +381,17 @@ async function drawMeter(canvas, percent) {
     }
   }
   const ctx = canvas.getContext("2d");
-  ctx.fillStyle = "#f4f6f8";
+  ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--surface-2").trim() || "#f3ecec";
   ctx.fillRect(0, 0, canvas.width, canvas.height);
-  ctx.fillStyle = "#0b5cad";
+  ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#b91c1c";
   ctx.fillRect(0, 0, canvas.width * fraction, canvas.height);
 }
 
 function renderRow(row) {
   const node = el("div", `row ${row.kind}`);
+  const key = `${row.kind}:${row.label}`;
+  if (lastRowValues.has(key) && lastRowValues.get(key) !== row.value) node.classList.add("changed");
+  lastRowValues.set(key, row.value);
   const left = el("div");
   left.append(el("div", "label", row.label));
   if (row.detail) left.append(el("div", "detail", row.detail));
@@ -369,7 +399,7 @@ function renderRow(row) {
   const right = el("div", "value");
   if (row.kind === "meter") {
     const wrap = el("div", "meter-wrap");
-    const meter = el("div", "meter");
+    const meter = el("div", "meter-bar");
     const canvas = document.createElement("canvas");
     canvas.setAttribute("role", "img");
     canvas.setAttribute("aria-label", `${row.label}: ${row.value}`);
@@ -433,19 +463,25 @@ async function runAction(action) {
 
 function render() {
   if (!view) return;
-  $("connection").textContent = view.connection.replaceAll("_", " ");
+  $("connection").dataset.state = view.connection;
+  $("connection-label").textContent = view.connection.replaceAll("_", " ");
   $("section-title").textContent = view.title;
   showBanner(view.banner);
   const nav = $("nav");
   nav.replaceChildren(...view.nav.map((item) => {
-    const button = el("button", null, item.title);
+    const button = el("button");
     button.type = "button";
+    button.append(icon(item.id), el("span", "nav-label", SHORT_LABELS[item.id] ?? item.title));
+    button.setAttribute("aria-label", item.title);
     if (item.active) button.setAttribute("aria-current", "page");
     button.addEventListener("click", () =>
       push({ type: "select_section", id: item.id }));
     return button;
   }));
-  $("rows").replaceChildren(...view.rows.map(renderRow));
+  const rowsEl = $("rows");
+  rowsEl.classList.toggle("section-enter", view.section !== lastSection);
+  lastSection = view.section;
+  rowsEl.replaceChildren(...view.rows.map(renderRow));
   $("gateway-panel").replaceChildren(...view.gateway_panel.map(renderRow));
   $("pair-form").hidden = view.connection !== "locked";
 }

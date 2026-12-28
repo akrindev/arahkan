@@ -2,37 +2,50 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Arahkan Dashboard</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>arahkan dashboard</title>
 <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
 <header class="topbar">
-  <div class="brand">Arahkan</div>
-  <div id="connection" class="connection" role="status">Locked</div>
+  <div class="brand">
+    <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.7c3.2 4.1 6.3 8.1 6.3 11.6a6.3 6.3 0 1 1-12.6 0C5.7 10.8 8.8 6.8 12 2.7Z" fill="currentColor"/></svg>
+    <span>arahkan</span>
+    <span class="brand-sub">gateway dashboard</span>
+  </div>
+  <div id="connection" class="connection" role="status">
+    <span class="status-dot" aria-hidden="true"></span>
+    <span id="connection-label">locked</span>
+  </div>
 </header>
 <div id="banner" class="banner" role="alert" hidden></div>
 <main id="app" class="layout">
   <nav id="nav" aria-label="Dashboard sections"></nav>
   <section class="content" aria-labelledby="section-title">
-    <h1 id="section-title">Overview</h1>
-    <div id="rows"></div>
+    <h1 id="section-title">overview</h1>
+    <div id="rows" aria-live="off">
+      <div class="skeleton" aria-hidden="true"><span></span><span></span><span></span></div>
+    </div>
   </section>
   <aside class="panel" aria-labelledby="panel-title">
-    <h2 id="panel-title">Gateway &amp; Connection</h2>
+    <h2 id="panel-title">gateway &amp; connection</h2>
     <div id="gateway-panel"></div>
     <form id="pair-form">
-      <label for="pair-code">Pairing code</label>
-      <input id="pair-code" name="pair-code" autocomplete="one-time-code" inputmode="text">
-      <label class="check"><input type="checkbox" id="remember"> Keep session in this tab (sessionStorage)</label>
-      <button type="submit">Pair this browser</button>
+      <label for="pair-code">pairing code</label>
+      <input id="pair-code" name="pair-code" autocomplete="one-time-code" inputmode="text" placeholder="6-character code">
+      <label class="check"><input type="checkbox" id="remember"> keep session in this tab</label>
+      <button type="submit">pair this browser</button>
     </form>
     <form id="origin-form">
-      <label for="gateway-origin">Gateway origin (standalone hosting)</label>
-      <input id="gateway-origin" name="gateway-origin" placeholder="http://127.0.0.1:8787">
-      <button type="submit">Use origin</button>
+      <label for="gateway-origin">gateway origin (standalone hosting)</label>
+      <input id="gateway-origin" name="gateway-origin" placeholder="http://127.0.0.1:8787" inputmode="url">
+      <button type="submit" class="secondary">use origin</button>
     </form>
-    <button id="retry" type="button">Reconnect now</button>
+    <button id="retry" type="button" class="secondary">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 3v5h-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      reconnect now
+    </button>
   </aside>
 </main>
 <noscript>The Arahkan Dashboard needs JavaScript and WebAssembly.</noscript>

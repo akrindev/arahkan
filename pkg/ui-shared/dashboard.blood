@@ -241,16 +241,33 @@ pub struct ThemeTokens {
     pub font_numeric: str
 }
 
+// Blood-inspired palette: near-black ink, warm paper, one blood-red
+// accent. Both schemes keep every text pair at WCAG AA or better, which
+// the tests verify through contrast_ratio.
 pub fn theme_tokens() -> ThemeTokens {
     ThemeTokens {
         background: "#ffffff",
-        surface: "#f4f6f8",
-        text: "#17202a",
-        muted: "#44546a",
-        accent: "#0b5cad",
+        surface: "#faf6f6",
+        text: "#1a1515",
+        muted: "#5c4a4a",
+        accent: "#b91c1c",
         on_accent: "#ffffff",
-        danger: "#b3261e",
-        border: "#c9d2dc",
+        danger: "#b91c1c",
+        border: "#e3d7d7",
+        font_numeric: "tabular-nums",
+    }
+}
+
+pub fn dark_theme_tokens() -> ThemeTokens {
+    ThemeTokens {
+        background: "#0d0b0b",
+        surface: "#171313",
+        text: "#f6f1f1",
+        muted: "#cdbdbd",
+        accent: "#ff6b7a",
+        on_accent: "#1a0508",
+        danger: "#ff6b7a",
+        border: "#332626",
         font_numeric: "tabular-nums",
     }
 }
