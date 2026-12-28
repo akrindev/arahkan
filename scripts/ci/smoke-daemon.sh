@@ -83,6 +83,7 @@ fi
 # inference listener keeps refusing the root.
 CONTROL_PORT=$(python3 -c 'import json,os;print(json.load(open(os.environ["ARAHKAN_RUNTIME_PATH"]))["port"])')
 curl -fsS --max-time 5 "http://127.0.0.1:${CONTROL_PORT}/" | grep -q "Arahkan Dashboard"
+curl -fsS --max-time 5 "http://127.0.0.1:${CONTROL_PORT}/dashboard-session.js" | grep -q "SessionCustody"
 WGSL_TYPE=$(curl -sS --max-time 5 -o /dev/null -w '%{content_type}' "http://127.0.0.1:${CONTROL_PORT}/ui.wgsl")
 if [[ "$WGSL_TYPE" != text/plain* ]]; then
   echo "ERROR: expected text/plain for /ui.wgsl, got ${WGSL_TYPE}" >&2
