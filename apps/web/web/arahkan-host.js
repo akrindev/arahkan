@@ -13,6 +13,7 @@ const TRAP_LIMIT = 3;
 const TRAP_WINDOW_MS = 60_000;
 const SESSION_KEY = "arahkan.session";
 const ORIGIN_KEY = "arahkan.gateway_origin";
+const THEME_KEY = "arahkan.theme";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -28,8 +29,7 @@ let backoffMs = BACKOFF_MIN_MS;
 let reconnectTimer = null;
 let sseAbort = null;
 let trapTimes = [];
-let gpuDevice = null;
-let gpuShader = null;
+let loadingGateway = false;
 
 const $ = (id) => document.getElementById(id);
 
@@ -100,17 +100,17 @@ async function recoverFromTrap(error) {
 
 async function push(event) {
   const payload = { state, width: window.innerWidth, event };
+  let reply;
   try {
-    const reply = callBridge("push_gateway_event", payload);
-    state = reply.state;
-    view = reply.view;
+    reply = callBridge("push_gateway_event", payload);
   } catch (error) {
     if (!(await recoverFromTrap(error))) return;
-    const reply = callBridge("push_gateway_event", payload);
-    state = reply.state;
-    view = reply.view;
+    reply = callBridge("push_gateway_event", payload);
   }
+  state = reply.state;
+  view = reply.view;
   render();
+  if (reply.command) await executeCommand(reply.command);
   await drainCommands();
 }
 
@@ -133,18 +133,27 @@ async function executeCommand(command) {
   if (command.kind === "lock") return lock(false);
   if (command.kind === "sign_out") return lock(true);
   if (!sessionToken) return;
+  const token = sessionToken;
+  const messages = {
+    switch_profile: ["switch the Route Profile", "Route Profile switched."],
+    toggle_account: ["change the Upstream Account", "Upstream Account updated."],
+    submit_credential: ["save the credential", "Credential saved."],
+  };
+  const [action, success] = messages[command.kind] ?? ["apply the change", "Change saved."];
   try {
     const response = await api(command.path, {
       method: command.method,
       body: command.body || undefined,
     });
+    if (sessionToken !== token) return;
     if (!response.ok) {
-      showBanner(`Gateway rejected ${command.kind}: HTTP ${response.status}`);
+      showBanner(`Could not ${action}. The Gateway returned HTTP ${response.status}.`);
       return;
     }
     await refreshState();
+    if (sessionToken === token) showFeedback(success);
   } catch {
-    showBanner("Gateway unreachable. The change was not applied.");
+    if (sessionToken === token) showBanner("The Gateway connection dropped before confirming the change.");
   }
 }
 
@@ -159,15 +168,21 @@ function api(path, options = {}) {
 
 async function refreshState() {
   if (!sessionToken) return;
+  const token = sessionToken;
+  const origin = gatewayOrigin;
   const now = Date.now();
   const [snapshot, config, profile] = await Promise.all([
     api("/api/v1/snapshot").then((r) => (r.ok ? r.json() : null)).catch(() => null),
     api("/api/v1/config").then((r) => (r.ok ? r.json() : null)).catch(() => null),
     api("/api/v1/profile").then((r) => (r.ok ? r.json() : null)).catch(() => null),
   ]);
-  if (config) await push({ type: "config", config, now_ms: now });
-  if (profile) await push({ type: "profile", profile_response: profile });
+  if (token !== sessionToken || origin !== gatewayOrigin) return;
+  // Apply the snapshot before the other envelopes advance the shared sequence.
   if (snapshot) await push({ type: "snapshot", snapshot, now_ms: now });
+  if (token !== sessionToken || origin !== gatewayOrigin) return;
+  if (config) await push({ type: "config", config, now_ms: now });
+  if (token !== sessionToken || origin !== gatewayOrigin) return;
+  if (profile) await push({ type: "profile", profile_response: profile });
 }
 
 // ---------- SSE over fetch() ----------
@@ -195,7 +210,9 @@ async function connectEvents() {
   if (!sessionToken || sseAbort) return;
   const abort = new AbortController();
   sseAbort = abort;
-  await push({ type: "connection", state: "connecting", now_ms: Date.now() });
+  loadingGateway = !view?.last_sync_ms;
+  const connection = loadingGateway ? "connecting" : "reconnecting";
+  await push({ type: "connection", state: connection, now_ms: Date.now() });
   try {
     const headers = { Authorization: `Bearer ${sessionToken}` };
     if (lastEventId) headers["Last-Event-ID"] = lastEventId;
@@ -203,6 +220,7 @@ async function connectEvents() {
       headers,
       signal: abort.signal,
     });
+    if (abort.signal.aborted) return;
     if (response.status === 401) {
       await lock(true);
       showBanner("Session expired. Pair this browser again.");
@@ -213,15 +231,20 @@ async function connectEvents() {
     lastFrameAt = Date.now();
     await push({ type: "connection", state: "connected", now_ms: Date.now() });
     await refreshState();
+    if (abort.signal.aborted) return;
+    loadingGateway = false;
+    render();
     const reader = response.body.getReader();
+    const streamDecoder = new TextDecoder();
     let buffer = "";
     for (;;) {
       const { done, value } = await reader.read();
+      if (abort.signal.aborted) return;
       if (done) break;
       lastFrameAt = Date.now();
-      buffer += decoder.decode(value, { stream: true });
+      buffer += streamDecoder.decode(value, { stream: true });
       let split;
-      while ((split = buffer.indexOf("\n\n")) >= 0) {
+      while (!abort.signal.aborted && (split = buffer.indexOf("\n\n")) >= 0) {
         const frame = buffer.slice(0, split);
         buffer = buffer.slice(split + 2);
         await handleFrame(frame);
@@ -230,6 +253,7 @@ async function connectEvents() {
     throw new Error("event stream closed");
   } catch (error) {
     if (abort.signal.aborted) return;
+    loadingGateway = false;
     await push({ type: "connection", state: "reconnecting", now_ms: Date.now() });
     scheduleReconnect();
   } finally {
@@ -250,7 +274,7 @@ async function handleFrame(frame) {
   if (id) lastEventId = id;
   const seq = id ? Number(id.split("-").pop()) : 0;
   const now = Date.now();
-  if (event === "snapshot" && data.length) {
+  if ((event === "snapshot" || event === "quota.delta") && data.length) {
     try {
       await push({ type: "snapshot", snapshot: JSON.parse(data.join("\n")), now_ms: now });
       return;
@@ -265,13 +289,15 @@ async function handleFrame(frame) {
 // ---------- Pairing, lock, sign out ----------
 
 async function exchangePairingCode(code) {
-  const response = await fetch(`${gatewayOrigin}/api/v1/auth/exchange`, {
+  const origin = gatewayOrigin;
+  const response = await fetch(`${origin}/api/v1/auth/exchange`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ code }),
   });
   if (!response.ok) throw new Error(`pairing exchange: HTTP ${response.status}`);
   const session = await response.json();
+  if (origin !== gatewayOrigin) return;
   sessionToken = session.access_token;
   if ($("remember").checked) sessionStorage.setItem(SESSION_KEY, sessionToken);
   await push({ type: "set_origin", origin: gatewayOrigin });
@@ -279,11 +305,12 @@ async function exchangePairingCode(code) {
 }
 
 async function lock(signOut) {
-  if (signOut && sessionToken) {
-    await api("/api/v1/auth/logout", { method: "POST" }).catch(() => null);
-    sessionStorage.removeItem(SESSION_KEY);
-  }
+  const logout = signOut && sessionToken
+    ? api("/api/v1/auth/logout", { method: "POST" }).catch(() => null)
+    : null;
+  sessionStorage.removeItem(SESSION_KEY);
   sessionToken = null;
+  loadingGateway = false;
   lastEventId = null;
   sseAbort?.abort();
   sseAbort = null;
@@ -292,41 +319,108 @@ async function lock(signOut) {
   if (view?.connection !== "locked") {
     await push({ type: "lock" });
   }
+  await logout;
 }
 
 // ---------- Rendering ----------
 
 // Inline SVG icons (currentColor, no emoji, no CDN).
 const ICONS = {
-  overview: "M4 5a1 1 0 0 1 1-1h4v7H4V5Zm11-1h4a1 1 0 0 1 1 1v4h-5V4ZM4 15h5v5H5a1 1 0 0 1-1-1v-4Zm11 0h5v4a1 1 0 0 1-1 1h-4v-5Z",
-  providers: "M12 3v3m0 12v3M5 8h14M7 8v8m10-8v8M5 16h14M9 21h6",
-  routes: "M6 19a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm12-8a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM6 13v-1a4 4 0 0 1 4-4h5",
-  usage: "M4 20V10m6 10V4m6 16v-8m4 8H2",
-  settings: "M4 8h10M18 8h2M4 16h4m4 0h8M14 5v6M8 13v6",
+  overview: "M4 5h16v14H4z M4 10h16 M10 10v9",
+  providers: "M4 5h16v5H4z M4 14h16v5H4z M8 7.5h1 M8 16.5h1",
+  routes: "M5 5h4v4H5z M15 5h4v4h-4z M10 16h4v4h-4z M7 9v3h10V9 M12 12v4",
+  usage: "M4 18h16 M6 15v-4 M12 15V5 M18 15V8",
+  settings: "M4 8h6m4 0h6M4 16h10m4 0h2M10 5v6M14 13v6",
+  connected: "M12 8v8 M8 12h8 M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18Z",
+  waiting: "M12 7v5l3 2 M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18Z",
+  offline: "M12 7v6 M12 17h.01 M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18Z",
+  lock: "M6 10h12v10H6z M8 10V7a4 4 0 0 1 8 0v3",
+  sign_out: "M11 4H5v16h6 M10 12h10 M16 8l4 4-4 4",
+  retry: "M19 9a7.5 7.5 0 1 0 .5 5 M19 4v5h-5",
+  sun: "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5",
+  moon: "M19.8 14.2A8 8 0 0 1 9.8 4.2 8 8 0 1 0 19.8 14.2Z",
+  toggle_account: "M4 9h16v6H4z M8 12h.01",
+  switch_profile: "M4 8h15m-4-4 4 4-4 4 M20 16H5m4-4-4 4 4 4",
+  save: "M5 4h12l2 2v14H5z M8 4v5h8V4 M8 20v-6h8v6",
 };
-const SHORT_LABELS = { overview: "overview", providers: "providers", routes: "routes", usage: "usage", settings: "settings" };
+const SECTION_DESCRIPTIONS = {
+  overview: "Routing configuration and upstream quota.",
+  providers: "Upstream endpoints, account access, and credentials.",
+  routes: "Switch the active Route Profile or inspect configured Routes.",
+  usage: "Observed Quota Windows and budget warnings.",
+  settings: "Gateway defaults, privacy, and network access.",
+};
+const GROUPS = {
+  overview: [["Upstream quota", ["meter", "alert", "empty"]]],
+  providers: [["Providers", ["provider"]], ["Upstream Accounts", ["account", "credential_form"]]],
+  routes: [["Route Profiles", ["profile"]], ["Routes", ["route", "empty"]]],
+  usage: [["Budget", ["stat", "alert"]], ["Quota Windows", ["meter", "empty"]]],
+  settings: [["Gateway configuration", ["stat", "empty"]]],
+};
+const STATUS = {
+  locked: ["Locked", "lock"],
+  connecting: ["Connecting", "waiting"],
+  connected: ["Connected", "connected"],
+  reconnecting: ["Reconnecting", "waiting"],
+  disconnected_stale: ["Disconnected", "offline"],
+};
+
 function icon(id) {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   svg.setAttribute("viewBox", "0 0 24 24");
   svg.setAttribute("aria-hidden", "true");
   const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-  path.setAttribute("d", ICONS[id] ?? ICONS.overview);
+  path.setAttribute("d", ICONS[id]);
   path.setAttribute("fill", "none");
   path.setAttribute("stroke", "currentColor");
-  path.setAttribute("stroke-width", "1.8");
+  path.setAttribute("stroke-width", "1.65");
   path.setAttribute("stroke-linecap", "round");
   path.setAttribute("stroke-linejoin", "round");
   svg.append(path);
   return svg;
 }
-let lastSection = null;
-const lastRowValues = new Map();
+const systemTheme = window.matchMedia("(prefers-color-scheme: dark)");
+const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+let lastSection;
+let lastConnection;
+let errorMessage = "";
 
+function applyTheme() {
+  const theme = document.documentElement.dataset.theme;
+  const dark = theme ? theme === "dark" : systemTheme.matches;
+  $("theme-toggle").setAttribute("aria-pressed", String(dark));
+  $("theme-toggle").replaceChildren(icon(dark ? "moon" : "sun"), el("span", null, "Dark mode"));
+}
+
+function initTheme() {
+  try {
+    const saved = localStorage.getItem(THEME_KEY);
+    if (saved === "dark" || saved === "light") document.documentElement.dataset.theme = saved;
+  } catch { /* The toggle still works when storage is unavailable. */ }
+  applyTheme();
+  systemTheme.addEventListener("change", applyTheme);
+  $("theme-toggle").addEventListener("click", () => {
+    const theme = $("theme-toggle").getAttribute("aria-pressed") === "true" ? "light" : "dark";
+    document.documentElement.dataset.theme = theme;
+    try { localStorage.setItem(THEME_KEY, theme); } catch { /* Use the theme for this page. */ }
+    applyTheme();
+  });
+}
+
+function setNotice(id, text) {
+  const node = $(id);
+  if (node.textContent !== text) node.textContent = text;
+  node.hidden = !text;
+}
 
 function showBanner(text) {
-  const banner = $("banner");
-  banner.textContent = text;
-  banner.hidden = !text;
+  errorMessage = text;
+  setNotice("banner", text || view?.banner || "");
+}
+
+function showFeedback(text) {
+  showBanner("");
+  setNotice("feedback", text);
 }
 
 function el(tag, className, text) {
@@ -336,124 +430,239 @@ function el(tag, className, text) {
   return node;
 }
 
-async function drawMeter(canvas, percent) {
-  const fraction = Math.max(0, Math.min(100, percent)) / 100;
-  canvas.width = canvas.clientWidth || 180;
-  canvas.height = 8;
-  if (gpuDevice && gpuShader) {
-    try {
-      const context = canvas.getContext("webgpu");
-      const format = navigator.gpu.getPreferredCanvasFormat();
-      context.configure({ device: gpuDevice, format });
-      const uniforms = gpuDevice.createBuffer({
-        size: 8,
-        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-      });
-      gpuDevice.queue.writeBuffer(
-        uniforms, 0, new Float32Array([fraction * canvas.width, 0]),
-      );
-      const pipeline = gpuDevice.createRenderPipeline({
-        layout: "auto",
-        vertex: { module: gpuShader, entryPoint: "vertex_main" },
-        fragment: { module: gpuShader, entryPoint: "fragment_main", targets: [{ format }] },
-        primitive: { topology: "triangle-list" },
-      });
-      const bindGroup = gpuDevice.createBindGroup({
-        layout: pipeline.getBindGroupLayout(0),
-        entries: [{ binding: 0, resource: { buffer: uniforms } }],
-      });
-      const encoderGpu = gpuDevice.createCommandEncoder();
-      const pass = encoderGpu.beginRenderPass({
-        colorAttachments: [{
-          view: context.getCurrentTexture().createView(),
-          loadOp: "clear", storeOp: "store",
-          clearValue: { r: 0.957, g: 0.965, b: 0.973, a: 1 },
-        }],
-      });
-      pass.setPipeline(pipeline);
-      pass.setBindGroup(0, bindGroup);
-      pass.draw(3);
-      pass.end();
-      gpuDevice.queue.submit([encoderGpu.finish()]);
-      return;
-    } catch {
-      gpuDevice = null; // fall through to Canvas 2D permanently
-    }
-  }
-  const ctx = canvas.getContext("2d");
-  ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--surface-2").trim() || "#f3ecec";
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-  ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#b91c1c";
-  ctx.fillRect(0, 0, canvas.width * fraction, canvas.height);
+function actionButton(label, glyph, action) {
+  const button = el("button");
+  button.type = "button";
+  button.append(icon(glyph), el("span", null, label));
+  if (action) button.addEventListener("click", action);
+  return button;
 }
 
-function renderRow(row) {
-  const node = el("div", `row ${row.kind}`);
-  const key = `${row.kind}:${row.label}`;
-  if (lastRowValues.has(key) && lastRowValues.get(key) !== row.value) node.classList.add("changed");
-  lastRowValues.set(key, row.value);
-  const left = el("div");
-  left.append(el("div", "label", row.label));
-  if (row.detail) left.append(el("div", "detail", row.detail));
-  node.append(left);
-  const right = el("div", "value");
-  if (row.kind === "meter") {
-    const wrap = el("div", "meter-wrap");
-    const meter = el("div", "meter-bar");
-    const canvas = document.createElement("canvas");
-    canvas.setAttribute("role", "img");
-    canvas.setAttribute("aria-label", `${row.label}: ${row.value}`);
-    meter.append(canvas);
-    wrap.append(meter, el("div", "detail", row.value));
-    right.append(wrap);
-    requestAnimationFrame(() => drawMeter(canvas, row.percent));
-  } else if (row.kind === "credential_form") {
-    const form = el("form", "credential");
-    const input = document.createElement("input");
-    input.type = "password";
-    input.autocomplete = "new-password";
-    input.placeholder = "New credential (write-only)";
-    input.disabled = !row.enabled;
-    input.setAttribute("aria-label", `New credential for ${row.value}`);
-    const button = el("button", "secondary", "Save");
-    button.type = "submit";
-    button.disabled = !row.enabled;
-    form.append(input, button);
-    form.addEventListener("submit", async (event) => {
-      event.preventDefault();
-      const secret = input.value;
-      input.value = "";
-      if (!secret) return;
-      await push({ type: "submit_credential", id: row.value, secret });
-    });
-    right.append(form);
-  } else {
-    if (row.value) right.append(el("div", null, row.value));
-    if (row.action) {
-      const button = el("button", "secondary", actionLabel(row));
-      button.type = "button";
-      button.disabled = !row.enabled;
-      button.addEventListener("click", () => runAction(row.action));
-      right.append(button);
+function animateValue(node) {
+  if (reducedMotion.matches) return;
+  node.classList.remove("changed");
+  node.getBoundingClientRect();
+  node.classList.add("changed");
+}
+
+// Keep focused inputs and buttons mounted as updates arrive.
+function reconcile(parent, items, keyFor, updateItem) {
+  const existing = new Map(Array.from(parent.children, (node) => [node.dataset.key, node]));
+  const keys = items.map(keyFor);
+  const wanted = new Set(keys);
+  for (const [key, node] of existing) {
+    if (!wanted.has(key)) {
+      node.remove();
+      existing.delete(key);
     }
   }
-  node.append(right);
+  let next = parent.firstElementChild;
+  items.forEach((item, index) => {
+    const key = keys[index];
+    const node = updateItem(existing.get(key), item, index);
+    node.dataset.key = key;
+    if (node !== next) parent.insertBefore(node, next);
+    next = node.nextElementSibling;
+  });
+}
+
+function credentialForm(row) {
+  const form = el("form", "credential");
+  const input = document.createElement("input");
+  input.type = "password";
+  input.autocomplete = "new-password";
+  input.required = true;
+  const label = el("label", null, "New credential for " + row.value);
+  const button = actionButton("Save", "save");
+  button.type = "submit";
+  form.append(label, input, button);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (view.read_only) return;
+    const secret = input.value;
+    input.value = "";
+    if (!secret) return;
+    showFeedback("");
+    await push({ type: "submit_credential", id: row.value, secret });
+  });
+  return form;
+}
+
+function renderEntry(node, row, index) {
+  const kind = row.kind;
+  if (!node) {
+    node = el("li", "entry");
+    node.dataset.kind = kind;
+    if (kind === "credential_form") {
+      node.append(credentialForm(row));
+    } else {
+      const description = el("div");
+      description.append(el("div", "entry-name", row.label), el("div", "entry-detail"));
+      const end = el("div", "entry-end");
+      end.append(el("span", "datum"));
+      node.append(description, end);
+      if (row.action) {
+        end.append(actionButton("", row.action.split(":")[0], (event) =>
+          runAction(event.currentTarget.dataset.action)));
+      }
+      if (kind === "meter") {
+        const meter = document.createElement("meter");
+        meter.max = 100;
+        meter.setAttribute("aria-label", "Quota remaining for " + row.label);
+        node.append(meter);
+      }
+    }
+  }
+  if (kind === "credential_form") {
+    const input = node.querySelector("input");
+    input.id = "credential-" + index;
+    node.querySelector("label").htmlFor = input.id;
+    if (!row.enabled) input.value = "";
+    input.disabled = node.querySelector("button").disabled = !row.enabled;
+    return node;
+  }
+  const value = node.querySelector(".datum");
+  if (value.textContent !== row.value) {
+    if (node.isConnected) animateValue(node);
+    value.textContent = row.value;
+  }
+  value.hidden = !row.value;
+  const detail = node.querySelector(".entry-detail");
+  if (detail.textContent !== row.detail) detail.textContent = row.detail;
+  detail.hidden = !row.detail;
+  const meter = node.querySelector("meter");
+  if (meter) meter.value = row.percent;
+  const button = node.querySelector("button");
+  if (button) {
+    const label = kind === "profile" ? "Switch" : row.action.endsWith(":true") ? "Enable" : "Disable";
+    if (button.lastChild.textContent !== label) button.lastChild.textContent = label;
+    button.setAttribute("aria-label", label + " " + row.label);
+    button.dataset.action = row.action;
+    button.disabled = !row.enabled;
+    button.hidden = kind === "profile" && row.value === "Active";
+  }
+  node.querySelector(".entry-end").hidden = !row.value && (!button || button.hidden);
   return node;
 }
 
-function actionLabel(row) {
-  if (row.action.startsWith("toggle_account:")) {
-    return row.action.endsWith(":true") ? "Enable" : "Disable";
+function emptyState(title, description, glyph) {
+  const node = el("div", "empty");
+  node.append(icon(glyph), el("p", "entry-name", title), el("p", "muted", description));
+  return node;
+}
+
+function renderGroup(node, group) {
+  if (!node) {
+    node = el("section", "group");
+    node.append(el("h2", "group-title", group.title), el("ul", "entry-list"));
   }
-  if (row.action.startsWith("switch_profile:")) return "Switch";
-  if (row.action === "lock") return "Lock";
-  if (row.action === "sign_out") return "Sign Out";
-  return "Apply";
+  const list = node.querySelector("ul");
+  const entries = group.rows.filter((row) => row.kind !== "empty");
+  const occurrences = new Map();
+  reconcile(list, entries, (row) => {
+    const base = JSON.stringify([row.kind, row.label, row.kind === "credential_form" ? row.value : ""]);
+    const occurrence = (occurrences.get(base) ?? 0) + 1;
+    occurrences.set(base, occurrence);
+    return base + ":" + occurrence;
+  }, renderEntry);
+  list.hidden = !entries.length;
+  const empty = group.rows.find((row) => row.kind === "empty");
+  const message = node.querySelector(".empty");
+  if (empty && !message) node.append(emptyState(empty.label, empty.value, group.glyph));
+  else if (empty) {
+    message.children[1].textContent = empty.label;
+    message.children[2].textContent = empty.value;
+  } else {
+    message?.remove();
+  }
+  return node;
+}
+
+function renderContent() {
+  const rows = $("rows");
+  const locked = view.connection === "locked";
+  const loading = loadingGateway;
+  rows.setAttribute("aria-busy", String(loading));
+  if (locked || loading) {
+    const mode = locked ? "locked" : "loading";
+    if (rows.firstElementChild?.dataset.mode === mode) return;
+    let status;
+    if (locked) {
+      status = emptyState("Pair this browser",
+        "Run arahkan ui on the Gateway, or enter a code from arahkan pair.", "lock");
+    } else {
+      status = el("div", "loading");
+      status.setAttribute("role", "status");
+      const skeleton = el("div", "skeleton");
+      skeleton.setAttribute("aria-hidden", "true");
+      skeleton.append(el("span"), el("span"));
+      status.append(el("p", null, "Loading Gateway data"), skeleton);
+    }
+    status.dataset.mode = mode;
+    rows.replaceChildren(status);
+    return;
+  }
+  rows.querySelector(":scope > :not(.group)")?.remove();
+  const empty = view.rows.length === 1 && view.rows[0].kind === "empty";
+  const groups = GROUPS[view.section].map(([title, kinds]) => ({
+    title, glyph: view.section, rows: view.rows.filter((row) => kinds.includes(row.kind)),
+  })).filter((group) => group.rows.length);
+  if (!groups.length && empty) {
+    groups.push({ title: view.title, glyph: view.section, rows: view.rows });
+  }
+  reconcile(rows, groups, (group) => group.title, renderGroup);
+}
+
+function renderSummary() {
+  const host = $("summary");
+  const overview = view.section === "overview" && view.connection !== "locked" && !loadingGateway;
+  const rows = overview ? view.rows.filter((row) => row.kind === "inventory" || row.kind === "stat") : [];
+  host.hidden = !rows.length;
+  if (!rows.length) {
+    host.replaceChildren();
+    return;
+  }
+  if (!host.firstChild) host.append(el("dl", "summary"));
+  reconcile(host.firstChild, rows, (row) => row.label, (node, row) => {
+    if (!node) {
+      node = el("div", row.kind === "stat" ? "featured" : null);
+      node.append(el("dt", null, row.label), el("dd", "datum", row.value));
+    } else if (node.lastChild.textContent !== row.value) {
+      node.lastChild.textContent = row.value;
+      animateValue(node.lastChild);
+    }
+    return node;
+  });
+}
+
+const syncTimeFormat = new Intl.DateTimeFormat(undefined, { timeStyle: "medium" });
+
+function renderGateway() {
+  const metadata = view.gateway_panel.filter((row) => row.kind === "stat" && row.label !== "Connection");
+  reconcile($("gateway-panel"), metadata, (row) => row.label, (node, row) => {
+    if (!node) {
+      node = el("div");
+      node.append(el("dt", null, row.label), el("dd", "datum"));
+    }
+    const sync = row.label === "Last sync" && view.last_sync_ms;
+    const value = sync ? syncTimeFormat.format(sync) : row.value;
+    if (node.lastChild.textContent !== value) node.lastChild.textContent = value;
+    if (sync) node.lastChild.title = new Date(sync).toLocaleString();
+    else node.lastChild.removeAttribute("title");
+    return node;
+  });
+  const locked = view.connection === "locked";
+  $("pair-form").hidden = !locked;
+  $("session-actions").hidden = locked;
 }
 
 async function runAction(action) {
-  if (action === "lock") return push({ type: "lock" });
-  if (action === "sign_out") return push({ type: "sign_out" });
+  showFeedback("");
+  if (action === "lock" || action === "sign_out") {
+    await push({ type: action });
+    $("pair-code").focus();
+    return;
+  }
   const [kind, a, b] = action.split(":");
   if (kind === "switch_profile") await push({ type: "switch_profile", profile: a });
   else if (kind === "toggle_account") {
@@ -461,96 +670,129 @@ async function runAction(action) {
   }
 }
 
+function renderNavigation() {
+  reconcile($("nav-links"), view.nav, (item) => item.id, (node, item) => {
+    if (!node) {
+      node = el("a");
+      node.href = "#" + item.id;
+      node.append(icon(item.id), el("span", null, item.id));
+      node.setAttribute("aria-label", item.title);
+      node.addEventListener("click", (event) => {
+        if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        if (location.hash !== node.hash) history.pushState(null, "", node.hash);
+        selectSection(true);
+      });
+    }
+    if (item.active) node.setAttribute("aria-current", "page");
+    else node.removeAttribute("aria-current");
+    return node;
+  });
+}
+
+async function selectSection(focus = false) {
+  const id = location.hash.slice(1);
+  const section = view.nav.find((item) => item.id === id)?.id ?? "overview";
+  if (section !== view.section) await push({ type: "select_section", id: section });
+  if (focus) {
+    $("section-title").focus({ preventScroll: true });
+    window.scrollTo(0, 0);
+  }
+}
+
 function render() {
   if (!view) return;
-  $("connection").dataset.state = view.connection;
-  $("connection-label").textContent = view.connection.replaceAll("_", " ");
-  $("section-title").textContent = view.title;
-  showBanner(view.banner);
-  const nav = $("nav");
-  nav.replaceChildren(...view.nav.map((item) => {
-    const button = el("button");
-    button.type = "button";
-    button.append(icon(item.id), el("span", "nav-label", SHORT_LABELS[item.id] ?? item.title));
-    button.setAttribute("aria-label", item.title);
-    if (item.active) button.setAttribute("aria-current", "page");
-    button.addEventListener("click", () =>
-      push({ type: "select_section", id: item.id }));
-    return button;
-  }));
-  const rowsEl = $("rows");
-  rowsEl.classList.toggle("section-enter", view.section !== lastSection);
-  lastSection = view.section;
-  rowsEl.replaceChildren(...view.rows.map(renderRow));
-  $("gateway-panel").replaceChildren(...view.gateway_panel.map(renderRow));
-  $("pair-form").hidden = view.connection !== "locked";
+  if (view.connection !== lastConnection) {
+    lastConnection = view.connection;
+    const [label, glyph] = STATUS[view.connection];
+    $("connection").dataset.state = view.connection;
+    $("connection").replaceChildren(icon(glyph), el("span", null, label));
+    $("app").dataset.connection = view.connection;
+  }
+  if (view.section !== lastSection) {
+    lastSection = view.section;
+    $("section-title").textContent = view.title;
+    $("section-description").textContent = SECTION_DESCRIPTIONS[view.section];
+    $("rows").replaceChildren();
+    $("rows").classList.remove("section-enter");
+    requestAnimationFrame(() => $("rows").classList.add("section-enter"));
+    renderNavigation();
+  }
+  setNotice("banner", errorMessage || view.banner);
+  renderSummary();
+  renderContent();
+  renderGateway();
 }
 
 // ---------- Boot ----------
 
-async function initGpu() {
-  if (!navigator.gpu) return;
-  try {
-    const adapter = await navigator.gpu.requestAdapter();
-    if (!adapter) return;
-    gpuDevice = await adapter.requestDevice();
-    const shaderText = await fetch(new URL("./ui.wgsl", import.meta.url))
-      .then((r) => (r.ok ? r.text() : null))
-      .catch(() => null);
-    if (!shaderText) {
-      gpuDevice = null;
-      return;
-    }
-    gpuShader = gpuDevice.createShaderModule({ code: shaderText });
-  } catch {
-    gpuDevice = null; // Canvas 2D fallback
-  }
-}
-
 async function boot() {
-  await instantiate();
-  initGpu();
-  $("gateway-origin").value = gatewayOrigin;
-  await push({ type: "set_origin", origin: gatewayOrigin });
-  await push({ type: "render" });
-
   const fragment = new URLSearchParams(location.hash.slice(1));
   const pairCode = fragment.get("pair");
+  if (fragment.has("pair")) history.replaceState(null, "", location.pathname + location.search);
+
+  initTheme();
+  document.querySelector(".skip-link").addEventListener("click", (event) => {
+    event.preventDefault();
+    $("section-title").focus();
+  });
+  $("session-actions").append(
+    actionButton("Reconnect", "retry", () => { showFeedback(""); reconnectNow(); }),
+    actionButton("Lock", "lock", () => runAction("lock")),
+    actionButton("Sign out", "sign_out", () => runAction("sign_out")),
+  );
+  $("gateway-origin").value = gatewayOrigin;
+  await instantiate();
+  await push({ type: "set_origin", origin: gatewayOrigin });
+  await selectSection();
+
   if (pairCode) {
-    history.replaceState(null, "", location.pathname + location.search);
     try {
       await exchangePairingCode(pairCode);
     } catch {
-      showBanner("That pairing code was rejected or has expired. Request a new one with arahkan pair.");
+      showBanner("That pairing code was rejected or expired. Run arahkan pair for a new code.");
     }
   } else {
     const remembered = sessionStorage.getItem(SESSION_KEY);
     if (remembered) {
       sessionToken = remembered;
+      $("remember").checked = true;
       connectEvents();
     }
   }
 
   $("pair-form").addEventListener("submit", async (event) => {
     event.preventDefault();
+    showFeedback("");
     const code = $("pair-code").value.trim();
     $("pair-code").value = "";
     if (!code) return;
+    const button = $("pair-form").querySelector("button");
+    button.disabled = true;
     try {
       await exchangePairingCode(code);
     } catch {
-      showBanner("That pairing code was rejected or has expired.");
+      showBanner("That pairing code was rejected or expired. Run arahkan pair for a new code.");
+    } finally {
+      button.disabled = false;
     }
   });
   $("origin-form").addEventListener("submit", async (event) => {
     event.preventDefault();
-    gatewayOrigin = $("gateway-origin").value.trim().replace(/\/$/, "");
+    showFeedback("");
+    const origin = $("gateway-origin").value.trim().replace(/\/$/, "");
+    if (gatewayOrigin !== origin && sessionToken) await lock(false);
+    gatewayOrigin = origin;
     if (gatewayOrigin) sessionStorage.setItem(ORIGIN_KEY, gatewayOrigin);
     else sessionStorage.removeItem(ORIGIN_KEY);
     await push({ type: "set_origin", origin: gatewayOrigin });
-    if (sessionToken) reconnectNow();
+    $("origin-details").open = false;
+    $("origin-details").querySelector("summary").focus();
+    showFeedback("Gateway origin updated.");
   });
-  $("retry").addEventListener("click", reconnectNow);
+  window.addEventListener("hashchange", () => {
+    if (location.hash !== "#section-title") selectSection();
+  });
   window.addEventListener("online", reconnectNow);
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") reconnectNow();
@@ -568,4 +810,8 @@ async function boot() {
   }, 5_000);
 }
 
-boot().catch((error) => showBanner(`Dashboard failed to start: ${error.message}`));
+boot().catch((error) => {
+  $("rows").replaceChildren();
+  $("rows").setAttribute("aria-busy", "false");
+  showBanner("Dashboard failed to start: " + error.message);
+});

@@ -98,6 +98,24 @@ test "Dashboard renders every section from snapshot and masked config" {
     assert !encoded.contains("secret_value")
 }
 
+test "Dashboard overview distinguishes configured inventory from observed quota" {
+    let state = DashboardState.new()
+    let locked = render(state, 390)
+    for row in locked.rows { assert row.kind != "inventory" }
+    update(mut state, .ConnectionChanged(.Connected, 1000))
+    update(mut state, .ConfigReceived(sample_config(), 1000))
+    let overview = render(state, 390)
+    let counts: Map<str, str> = Map.new()
+    for row in overview.rows {
+        if row.kind == "inventory" { counts.insert(row.label.clone(), row.value.clone()) }
+        assert row.kind != "meter"
+    }
+    assert counts.len() == 3
+    assert counts.lookup("Providers") == .Some("1")
+    assert counts.lookup("Upstream Accounts") == .Some("1")
+    assert counts.lookup("Routes") == .Some("1")
+}
+
 test "Dashboard discards out-of-order events and goes stale read-only after 35 seconds" {
     let state = connected_state()
     update(mut state, .GatewayEvent(7, "quota.delta", 2000))
@@ -120,17 +138,20 @@ test "Dashboard commands switch profile, toggle account, and submit write-only c
     let state = connected_state()
     update(mut state, .SwitchProfile("free-first"))
     update(mut state, .ToggleAccount("alice", false))
-    update(mut state, .SubmitCredential("alice", "sk-live-secret"))
+    let .Some(credential) = submit_credential(state, "alice", "sk-live-secret") else {
+        assert false
+        return
+    }
     let view_json = std.json.encode(render(state, 1200))
     assert !view_json.contains("sk-live-secret")
     let commands = drain_commands(mut state)
-    assert commands.len() == 3
+    assert commands.len() == 2
     assert commands[0].method == "PUT" && commands[0].path == "/api/v1/profile"
     assert commands[0].body.contains("free-first")
     assert commands[1].method == "PATCH" && commands[1].path == "/api/v1/accounts/alice"
-    assert commands[2].method == "PUT" && commands[2].path == "/api/v1/accounts"
-    assert commands[2].body.contains("sk-live-secret")
-    assert commands[2].body.contains("\"provider_id\":\"acme\"")
+    assert credential.method == "PUT" && credential.path == "/api/v1/accounts"
+    assert credential.body.contains("sk-live-secret")
+    assert credential.body.contains("\"provider_id\":\"acme\"")
     assert drain_commands(mut state).is_empty()
     assert !std.json.encode(state).contains("sk-live-secret")
 }

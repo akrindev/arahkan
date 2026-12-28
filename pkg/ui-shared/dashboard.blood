@@ -3,9 +3,8 @@ namespace arahkan.ui_shared
 // Shared Dashboard view model. Zero-capability: every surface (Web WASM
 // today, Desktop later) drives the same reducer and renders the same view
 // tree, while hosts own networking, storage, and pixels. Mutations leave
-// as GatewayCommand values the host executes; credential values travel
-// only inside a drained command body and are never stored in state or
-// rendered back (write-only forms).
+// as GatewayCommand values the host executes. Credential submission returns
+// its command directly and never stores the credential in state or view.
 
 pub const STALE_AFTER_MS: u64 = 35_000
 
@@ -72,9 +71,7 @@ pub fn ConnectionState.id(state: ConnectionState) -> str {
     }
 }
 
-// One host-executed mutation. `body` is the exact JSON request body; for
-// credential submission it briefly carries the secret until the host
-// drains it, after which state retains no copy.
+// One host-executed mutation with its JSON request body.
 @derive(Eq, Show, std.Json)
 pub struct GatewayCommand {
     pub kind: str
@@ -115,7 +112,6 @@ pub enum DashboardMsg {
     Tick(u64)
     SwitchProfile(str)
     ToggleAccount(str, bool)
-    SubmitCredential(str, str)
     SetGatewayOrigin(str)
     Lock
     SignOut
@@ -129,8 +125,8 @@ pub fn update(mut state: DashboardState, move msg: DashboardMsg) {
             if connection == .Connected { state.last_sync_ms = now_ms }
         }
         .SnapshotReceived(snapshot, now_ms) => {
-            if state.seq > 0 && snapshot.seq <= state.seq && state.snapshot.is_some() {
-                return
+            if state.snapshot is .Some(current) {
+                if snapshot.seq < state.seq || snapshot.seq <= current.seq { return }
             }
             state.seq = std.num.max(state.seq, snapshot.seq)
             state.active_profile = snapshot.active_profile.clone()
@@ -180,39 +176,46 @@ pub fn update(mut state: DashboardState, move msg: DashboardMsg) {
                 body: std.json.encode(arahkan.domain.AccountToggleRequest { enabled }),
             })
         }
-        .SubmitCredential(account_id, secret) => {
-            defer zeroize(move secret)
-            if state.read_only() || secret.is_empty() { return }
-            let provider_id = ""
-            if state.config is .Some(config) {
-                for account in config.accounts {
-                    if account.id == account_id { provider_id = account.provider_id.clone() }
-                }
-            }
-            if provider_id.is_empty() { return }
-            state.pending.push(GatewayCommand {
-                kind: "submit_credential", method: "PUT", path: "/api/v1/accounts",
-                body: std.json.encode(arahkan.domain.AccountWriteRequest {
-                    id: account_id, provider_id, secret_value: .Some(secret.clone()),
-                }),
-            })
-        }
         .SetGatewayOrigin(origin) => state.gateway_origin = origin
         .Lock => {
-            state.connection = .Locked
-            state.snapshot = .None
-            state.config = .None
+            clear_session(mut state)
             state.pending = [GatewayCommand { kind: "lock" }]
         }
         .SignOut => {
-            state.connection = .Locked
-            state.snapshot = .None
-            state.config = .None
+            clear_session(mut state)
             state.pending = [GatewayCommand {
                 kind: "sign_out", method: "POST", path: "/api/v1/auth/logout",
             }]
         }
     }
+}
+
+priv fn clear_session(mut state: DashboardState) {
+    state.connection = .Locked
+    state.seq = 0
+    state.last_sync_ms = 0
+    state.active_profile.clear()
+    state.available_profiles.clear()
+    state.snapshot = .None
+    state.config = .None
+}
+
+pub fn submit_credential(state: DashboardState, account_id: str, move secret: str) -> Option<GatewayCommand> {
+    defer zeroize(move secret)
+    if state.read_only() || secret.is_empty() { return .None }
+    let .Some(config) = state.config else { return .None }
+    for account in config.accounts {
+        if account.id == account_id {
+            return .Some(GatewayCommand {
+                kind: "submit_credential", method: "PUT", path: "/api/v1/accounts",
+                body: std.json.encode(arahkan.domain.AccountWriteRequest {
+                    id: account_id.clone(), provider_id: account.provider_id.clone(),
+                    secret_value: .Some(secret.clone()),
+                }),
+            })
+        }
+    }
+    .None
 }
 
 priv fn zeroize(move secret: str) {
@@ -365,8 +368,13 @@ priv fn overview_rows(state: DashboardState) -> Vec<ViewRow> {
     let rows: Vec<ViewRow> = []
     rows.push(ViewRow {
         kind: "stat", label: "Active Route Profile",
-        value: if state.active_profile.is_empty() { "—" } else { state.active_profile.clone() },
+        value: if state.active_profile.is_empty() { "Unavailable" } else { state.active_profile.clone() },
     })
+    if state.config is .Some(config) {
+        rows.push(row("inventory", "Providers", "${config.providers.len()}"))
+        rows.push(row("inventory", "Upstream Accounts", "${config.accounts.len()}"))
+        rows.push(row("inventory", "Routes", "${config.routes.len()}"))
+    }
     if state.snapshot is .Some(snapshot) {
         for account in snapshot.accounts {
             let label = if account.label.is_empty() { account.account_id.clone() } else { account.label.clone() }
@@ -385,10 +393,10 @@ priv fn overview_rows(state: DashboardState) -> Vec<ViewRow> {
             })
         }
         if snapshot.accounts.is_empty() {
-            rows.push(row("empty", "No Upstream Accounts yet", "Add a Provider and an account to start routing."))
+            rows.push(row("empty", "No quota observations yet", "Quota appears after a routed request or a provider poll reports a limit."))
         }
     } else {
-        rows.push(row("empty", "Waiting for the first snapshot", "Quota Windows appear here once the Gateway responds."))
+        rows.push(row("empty", "Quota unavailable", "Reconnect to the Gateway to load its quota snapshot."))
     }
     rows
 }
@@ -456,6 +464,9 @@ priv fn route_rows(state: DashboardState) -> Vec<ViewRow> {
                 value: route.strategy.clone(), detail: targets,
             })
         }
+    }
+    if rows.len() == profiles.len() {
+        rows.push(row("empty", "No routes to display", "Routes configured on this Gateway appear here."))
     }
     rows
 }
@@ -559,10 +570,10 @@ pub fn render(state: DashboardState, width_px: u32) -> DashboardView {
         .Settings => settings_rows(state)
     }
     let banner = match state.connection {
-        .DisconnectedStale => "Disconnected / Stale. Showing the last known snapshot read-only."
-        .Reconnecting => "Reconnecting to the Gateway. Controls are read-only until sync resumes."
-        .Locked => "Locked. Pair this browser to manage the Gateway."
-        .Connecting => "Connecting to the Gateway."
+        .DisconnectedStale => "Disconnected. The last snapshot is read-only."
+        .Reconnecting => "Reconnecting. Changes are paused until the Gateway reconnects."
+        .Locked => ""
+        .Connecting => ""
         .Connected => ""
     }
     DashboardView {

@@ -44,6 +44,8 @@ priv struct DrainEnvelope {
 priv struct PushReply {
     pub state: arahkan.ui_shared.DashboardState
     pub view: arahkan.ui_shared.DashboardView
+    @std.Json(omit_empty)
+    pub command: Option<arahkan.ui_shared.GatewayCommand> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -77,7 +79,7 @@ pub fn handle_push(input: str) -> str {
     let state = envelope.state ?? arahkan.ui_shared.DashboardState.new()
     let event = envelope.event
     let msg: Option<arahkan.ui_shared.DashboardMsg> = match event.type {
-        "render" => .None
+        "render" | "submit_credential" => .None
         "select_section" => arahkan.ui_shared.section_from_id(event.id).map {
             move section => arahkan.ui_shared.DashboardMsg.SelectSection(section)
         }
@@ -97,22 +99,27 @@ pub fn handle_push(input: str) -> str {
         "tick" => .Some(arahkan.ui_shared.DashboardMsg.Tick(event.now_ms))
         "switch_profile" => .Some(arahkan.ui_shared.DashboardMsg.SwitchProfile(event.profile.clone()))
         "toggle_account" => .Some(arahkan.ui_shared.DashboardMsg.ToggleAccount(event.id.clone(), event.enabled))
-        "submit_credential" => .Some(arahkan.ui_shared.DashboardMsg.SubmitCredential(event.id.clone(), event.secret.clone()))
         "set_origin" => .Some(arahkan.ui_shared.DashboardMsg.SetGatewayOrigin(event.origin.clone()))
         "lock" => .Some(arahkan.ui_shared.DashboardMsg.Lock)
         "sign_out" => .Some(arahkan.ui_shared.DashboardMsg.SignOut)
         _ => return error_reply("unknown_event")
     }
-    if event.type != "render" && msg.is_none() {
+    if event.type != "render" && event.type != "submit_credential" && msg.is_none() {
         return error_reply("invalid_event")
     }
     let message = move msg
     if message is .Some(inner) {
         arahkan.ui_shared.update(mut state, move inner)
     }
+    let command: Option<arahkan.ui_shared.GatewayCommand> = if event.type == "submit_credential" {
+        arahkan.ui_shared.submit_credential(state, event.id, event.secret.clone())
+    } else {
+        .None
+    }
     std.json.encode(PushReply {
         state: state.clone(),
         view: arahkan.ui_shared.render(state, envelope.width),
+        command,
     })
 }
 

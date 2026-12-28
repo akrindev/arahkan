@@ -33,10 +33,23 @@ Plane port (allowlisted static files, `--no-web-ui` opt-out), and
 `arahkan ui` prints the pairing URL. One deviation from the decision text
 remains: `apps/web` does not compile through `pkg/ui/web`
 (`ui.web.Surface<Msg>`). Instead `pkg/ui-shared` is a zero-capability
-reducer plus view tree, `surface.wasm` exposes only
+reducer plus view tree, `surface.wasm` exposes
 `drain_gateway_commands` / `push_gateway_event` / `abi_version` with zero
-host imports, and the ESM host renders the view tree to accessible DOM
-(forms, focus, text) with WebGPU/Canvas 2D quota meters. This keeps the
-zero-import and host-owns-networking properties the decision requires,
-while credential forms stay native password inputs; adopting
-`pkg/ui/web` later only replaces the host renderer.
+host imports, and the ESM host renders the view tree to accessible DOM,
+including native password fields and `meter` elements. This retains
+same-origin delivery, browser focus, and the host-owned network boundary.
+Credential submission returns its command directly from the bridge, outside
+the state and view.
+
+Blood 0.0.25 includes a [zero-import web adapter][blood-web] in its source
+tree. Its runtime projects a retained `ui.App` scene into frame planes and
+uses its own canvas and editor host. Neither `ui.web` nor `ui.tokens` was
+available in the pinned Arahkan package cache or its installed standard
+store. A `.Blood` package resolution probe required fetching the release
+repository, which was unavailable in the build environment. The Dashboard
+applies the same grouped view tree, light and dark role tokens, and finite
+state transitions through DOM and CSS. Stable row keys preserve native form
+focus during an SSE refresh. Browser quota meters use the same tested color
+roles as the rest of the Dashboard.
+
+[blood-web]: https://github.com/anomalyco/blood/blob/v0.0.25/pkg/ui/web/README.md
