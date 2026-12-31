@@ -249,7 +249,7 @@ jobs:
                   cp -a "/usr/include/$d" "/out/usr/include/$d"
                 fi
               done
-              for f in crt1.o crti.o crtn.o libc.a libm.a; do
+              for f in crt1.o crti.o crtn.o libc.a libm.a libdl.a libpthread.a librt.a libresolv.a libutil.a libxnet.a libcrypt.a; do
                 cp -L "/usr/lib/$f" "/out/usr/lib/${MUSL_ARCH}-linux-musl/$f"
               done
               gcc_dir=$(dirname "$(gcc -print-libgcc-file-name)")
