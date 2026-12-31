@@ -442,8 +442,16 @@ priv fn control_edit_response(
         if (try apply_control_settings(mut next, input)).is_err() { return invalid_control_body() }
     }
     let encoded = arahkan.domain.serialize_config_toml(next)
-    let .Ok(normalized) = try arahkan.domain.parse_config(encoded) else {
-        return control_error(400, "invalid_config", "Configuration values or references are invalid")
+    let normalized = match try arahkan.domain.parse_config(encoded) {
+        .Ok(cfg) => move cfg
+        .Err(err) => {
+            let message = if err.path.is_empty() {
+                err.message
+            } else {
+                "${err.path}: ${err.message}"
+            }
+            return control_error(400, "invalid_config", message)
+        }
     }
     match QuotaRuntime.apply_control_config(normalized, event, expected, config_path, encoded, secret_ref, secret_text) {
         .Applied => {

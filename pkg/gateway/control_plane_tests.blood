@@ -756,3 +756,66 @@ model = "gpt-4.1"
             .body_json(r#"{"enabled":false}"#)).status == 400
     }
 }
+
+@tag("native")
+test "Control Plane rejects non-loopback credentialed http Provider writes with descriptive errors" {
+    let cfg = arahkan.domain.parse_config(r#"
+[[providers]]
+id = "secure-oauth"
+dialect = "openai_chat"
+base_url = "https://api.example.com"
+auth_kind = "bearer"
+[providers.oauth]
+token_url = "https://issuer.example/token"
+authorize_url = "https://issuer.example/authorize"
+"#)?
+    let rt = RouterRuntime.from_config(cfg)
+    provide {
+        std.sys.Clock.Test, std.sys.MemFs, SecretStore.Memory(), UpstreamTransport.Memory(),
+        OAuthRuntime.Off, OAuthLogin.Off, arahkan.ledger.QuotaStore.Memory(),
+        WidgetSnapshotSink.Memory(), http.SseHub.None,
+        QuotaRuntime.Live(cfg, move rt, arahkan.quota.compiled_in_limit_feed()),
+        ControlCrypto.Memory("test"),
+        ControlPlane.Live(cfg, "admin", "http://127.0.0.1:8787", .Some("arahkan.toml"), true, .None),
+        ControlExchange,
+    } {
+        // Creating a credentialed non-loopback http:// Provider (explicit or default bearer) fails closed.
+        let post_bad = http.call_exchange(http.TestReq.post("/api/v1/providers").bearer("admin")
+            .body_json(r#"{"id":"lan-auth","dialect":"openai_chat","base_url":"http://192.168.1.10:8080","auth_kind":"bearer"}"#))
+        assert post_bad.status == 400
+        let post_err = post_bad.json<arahkan.domain.ControlErrorResponse>()?
+        assert post_err.error == "invalid_config"
+        assert post_err.message.contains("non-loopback http://")
+
+        let put_default_auth = http.call_exchange(http.TestReq.put("/api/v1/providers").bearer("admin")
+            .body_json(r#"{"id":"lan-default","dialect":"openai_chat","base_url":"http://api.example.com"}"#))
+        assert put_default_auth.status == 400
+        assert put_default_auth.json<arahkan.domain.ControlErrorResponse>()?.message.contains("non-loopback http://")
+
+        // Non-loopback http:// with usage_path fails closed even when auth_kind is "none".
+        let bad_usage = http.call_exchange(http.TestReq.post("/api/v1/providers").bearer("admin")
+            .body_json(r#"{"id":"lan-usage","dialect":"openai_chat","base_url":"http://192.168.1.10:8080","auth_kind":"none","usage_path":"/usage"}"#))
+        assert bad_usage.status == 400
+        assert bad_usage.json<arahkan.domain.ControlErrorResponse>()?.message.contains("usage_path")
+
+        // Downgrading an existing HTTPS OAuth Provider to non-loopback http:// fails closed.
+        let downgrade = http.call_exchange(http.TestReq.put("/api/v1/providers").bearer("admin")
+            .body_json(r#"{"id":"secure-oauth","dialect":"openai_chat","base_url":"http://api.example.com"}"#))
+        assert downgrade.status == 400
+        assert downgrade.json<arahkan.domain.ControlErrorResponse>()?.message.contains("http://")
+
+        // Unauthenticated non-loopback http:// and credentialed loopback http:// remain allowed.
+        let lan_open = http.call_exchange(http.TestReq.post("/api/v1/providers").bearer("admin")
+            .body_json(r#"{"id":"lan-open","dialect":"openai_chat","base_url":"http://192.168.1.10:11434","auth_kind":"none"}"#))
+        assert lan_open.status == 200
+        let local_auth = http.call_exchange(http.TestReq.post("/api/v1/providers").bearer("admin")
+            .body_json(r#"{"id":"local-auth","dialect":"openai_chat","base_url":"http://127.0.0.1:11434","auth_kind":"bearer"}"#))
+        assert local_auth.status == 200
+
+        // Upgrading an existing unauthenticated non-loopback http:// Provider to bearer fails closed.
+        let upgrade_auth = http.call_exchange(http.TestReq.put("/api/v1/providers").bearer("admin")
+            .body_json(r#"{"id":"lan-open","dialect":"openai_chat","base_url":"http://192.168.1.10:11434","auth_kind":"bearer"}"#))
+        assert upgrade_auth.status == 400
+        assert upgrade_auth.json<arahkan.domain.ControlErrorResponse>()?.message.contains("non-loopback http://")
+    }
+}

@@ -6,6 +6,7 @@ pub enum TransportError {
     InvalidHeader
     TlsNotConfigured
     TlsFailed { err: TlsError }
+    InsecureHttpRefused
     ConnectFailed
     ConnectTimeout
     IdleTimeout
@@ -733,6 +734,22 @@ priv fn read_until_close_step(
     .Some(std.bytes.Bytes.into_vec(move buf))
 }
 
+priv fn refuse_credentialed_cleartext(
+    req: UpstreamRequest,
+    auth: UpstreamAuth,
+    parsed: http.Url,
+) fails { TransportError } {
+    if !(parsed.scheme is .Http) {
+        return
+    }
+    if arahkan.domain.is_loopback_host(parsed.host) {
+        return
+    }
+    if !(auth is .None) || req.sensitive_body {
+        fail .InsecureHttpRefused
+    }
+}
+
 // Incremental cleartext HTTP/1.1 upstream transport over std.sys.Net + sans-I/O pkg/http framing
 // (`http.parse_reply_head` + `http.ChunkedDecoder`), compliant with ADR 0003.
 // Supports local http:// endpoints (IPv4, IPv6, localhost, DNS); rejects https:// until static
@@ -748,6 +765,7 @@ pub layer UpstreamTransport.CleartextHttp: UpstreamTransport needs { std.sys.Net
         if parsed.scheme is .Https {
             fail .TlsNotConfigured
         }
+        refuse_credentialed_cleartext(req, auth, parsed)?
         let wire = build_http1_request(req, auth, parsed)?
         defer zeroize_bytes_buf(mut wire)
 
@@ -1531,6 +1549,7 @@ pub layer UpstreamTransport.Live(tls_cfg: TlsConfig): UpstreamTransport needs {
         } catch {
             http.BadUrl { .. } => fail .BadUrl
         }
+        refuse_credentialed_cleartext(req, auth, parsed)?
 
         if parsed.scheme is .Https {
             let fd = connect_host(parsed.host, parsed.port, req.connect_timeout_ms)?
