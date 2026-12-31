@@ -653,3 +653,308 @@ test "TlsTransport server mode accepts inbound TLS and exchanges plaintext" {
         std.sys.Net.close_quiet(move bad_client)
     }
 }
+
+priv fn accept_and_close_n(move listener: std.os.Fd, count: u64, alpn_h2: u8) -> u64 needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, TlsFfi,
+} {
+    defer std.sys.Net.close_quiet(move listener)
+    let ok_count: u64 = 0
+    while ok_count < count {
+        let .Ok(fd) = (try std.sys.Net.accept(listener)) else {
+            break
+        }
+        let .Ok(sess) = (try tls_server_accept_session(move fd, alpn_h2)) else {
+            continue
+        }
+        let buf = std.bytes.Bytes.new()
+        let _ = try tls_server_read(mut sess, mut buf, 16)
+        let _ = try tls_server_write_all(mut sess, std.bytes.of_str("ok"))
+        tls_server_close(move sess)
+        ok_count += 1
+    }
+    ok_count
+}
+
+priv fn connect_ping(
+    port: u16,
+    tls_cfg: arahkan.gateway.TlsConfig,
+) -> bool needs { arahkan.gateway.TlsTransport, std.sys.Net } {
+    let .Ok(fd) = (try std.sys.Net.connect(
+        std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port },
+        .Some(std.os.Timespec { sec: 5, nsec: 0 }),
+    )) else {
+        dbg("connect_ping: tcp connect failed")
+        return false
+    }
+    match (try arahkan.gateway.TlsTransport.connect(move fd, "localhost", tls_cfg)) {
+        .Ok(session) => {
+            let wrote = (try arahkan.gateway.TlsTransport.write_all(mut session, std.bytes.of_str("hi"))).is_ok()
+            let buf = std.bytes.Bytes.new()
+            let read_ok = (try arahkan.gateway.TlsTransport.read(mut session, mut buf, 16)).is_ok()
+            arahkan.gateway.TlsTransport.close(move session)
+            let ok = wrote && read_ok && (buf.to_str() ?? "") == "ok"
+            if !ok {
+                dbg(("connect_ping: io failed", wrote, read_ok, buf.to_str() ?? ""))
+            }
+            ok
+        }
+        .Err(err) => {
+            dbg(("connect_ping: tls connect failed", err))
+            false
+        }
+    }
+}
+
+@tag("native")
+test "TlsTransport.Rustls reuses cached ClientConfig across handshakes, isolates keys, and handles concurrency" {
+    provide {
+        TlsFfi, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Net.Live,
+        std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("arahkan-tls-cache-")?
+        defer { tmp.close() ?? () }
+        let ca1 = std.path.join(tmp.path(), "ca1.pem")
+        let ca2 = std.path.join(tmp.path(), "ca2.pem")
+        let missing = std.path.join(tmp.path(), "missing.pem")
+        std.sys.Fs.write(ca1, std.bytes.of_str(TEST_CA_PEM))?
+        std.sys.Fs.write(ca2, std.bytes.of_str(TEST_CA_PEM))?
+
+        let cfg_h1 = arahkan.gateway.TlsConfig { custom_ca_bundle: .Some(ca1.clone()), allow_h2: false }
+        let cfg_h2 = arahkan.gateway.TlsConfig { custom_ca_bundle: .Some(ca1.clone()), allow_h2: true }
+        let cfg_ca2 = arahkan.gateway.TlsConfig { custom_ca_bundle: .Some(ca2.clone()), allow_h2: false }
+        let cfg_missing = arahkan.gateway.TlsConfig { custom_ca_bundle: .Some(missing), allow_h2: false }
+
+        let before = client_config_cache_stats()
+        let (listener, port) = open_loopback_listener()?
+        let raw_listener = std.os.into_raw(move listener)
+        scope {
+            // 2x (ca1, h1) + 1x (ca1, h2) + 1x (ca2, h1) + 1x (ca1, h1) after invalid + 4x concurrent (ca1, h1) = 9
+            let server_task = fork { accept_and_close_n(std.os.from_raw(raw_listener), 9, 1u8) }
+
+            provide { TlsTransport.Rustls(arahkan.gateway.TlsConfig { allow_h2: true }) } {
+                assert connect_ping(port, cfg_h1)
+                assert connect_ping(port, cfg_h1)
+                let after_two = client_config_cache_stats()
+                // Blood cache holds the handle so client_config_new runs only once (zero Rust cache hits).
+                assert after_two.misses - before.misses == 1
+                assert after_two.hits - before.hits == 0
+
+                // Different alpn_h2 key -> 1 new miss.
+                assert connect_ping(port, cfg_h2)
+                let after_h2 = client_config_cache_stats()
+                assert after_h2.misses - before.misses == 2
+                assert after_h2.hits - before.hits == 0
+
+                // Different ca_bundle_path key -> 1 new miss.
+                assert connect_ping(port, cfg_ca2)
+                let after_ca2 = client_config_cache_stats()
+                assert after_ca2.misses - before.misses == 3
+                assert after_ca2.hits - before.hits == 0
+
+                // Invalid CA bundle fails closed without poisoning the cache.
+                assert !connect_ping(port, cfg_missing)
+                let after_bad = client_config_cache_stats()
+                assert after_bad.entries == after_ca2.entries
+                // Repeat (ca1, h1) -> still served from Blood cache with zero extra FFI config builds.
+                assert connect_ping(port, cfg_h1)
+                let after_retry = client_config_cache_stats()
+                assert after_retry.misses == after_bad.misses
+                assert after_retry.hits == after_bad.hits
+
+                // Concurrent handshakes share the cached handle safely.
+                scope {
+                    let t1 = fork { connect_ping(port, cfg_h1.clone()) }
+                    let t2 = fork { connect_ping(port, cfg_h1.clone()) }
+                    let t3 = fork { connect_ping(port, cfg_h1.clone()) }
+                    let t4 = fork { connect_ping(port, cfg_h1.clone()) }
+                    assert std.tasks.Task.join_ok(move t1)
+                    assert std.tasks.Task.join_ok(move t2)
+                    assert std.tasks.Task.join_ok(move t3)
+                    assert std.tasks.Task.join_ok(move t4)
+                }
+                let after_conc = client_config_cache_stats()
+                assert after_conc.misses == after_retry.misses
+                assert after_conc.hits == after_retry.hits
+            }
+            assert std.tasks.Task.join_ok(move server_task) == 9
+        }
+    }
+}
+
+@tag("native")
+test "ClientConfigCache bounds entries with LRU eviction and frees handles on release" {
+    provide { TlsFfi, std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("arahkan-tls-lru-")?
+        defer { tmp.close() ?? () }
+        let ca1 = std.path.join(tmp.path(), "ca1.pem")
+        let ca2 = std.path.join(tmp.path(), "ca2.pem")
+        let ca3 = std.path.join(tmp.path(), "ca3.pem")
+        std.sys.Fs.write(ca1, std.bytes.of_str(TEST_CA_PEM))?
+        std.sys.Fs.write(ca2, std.bytes.of_str(TEST_CA_PEM))?
+        std.sys.Fs.write(ca3, std.bytes.of_str(TEST_CA_PEM))?
+
+        let cache = std.sync.Mutex.new(new_client_config_cache_state(2))
+        defer release_client_config_cache(move cache)
+
+        let conn1 = open_cached_client_conn(cache, ca1, 0u8, "localhost")?
+        TlsFfi.conn_free(conn1)
+        let conn2 = open_cached_client_conn(cache, ca2, 0u8, "localhost")?
+        TlsFfi.conn_free(conn2)
+        // Touch ca1 so ca2 is least-recently-used.
+        let conn1b = open_cached_client_conn(cache, ca1, 0u8, "localhost")?
+        TlsFfi.conn_free(conn1b)
+        // Insert ca3 -> evicts and frees ca2, retains ca1 and ca3.
+        let conn3 = open_cached_client_conn(cache, ca3, 0u8, "localhost")?
+        TlsFfi.conn_free(conn3)
+        let stats1 = client_cache_snapshot(cache)
+        assert stats1.entries == 2
+        assert stats1.hits == 1
+        assert stats1.misses == 3
+
+        // ca1 must still be cached.
+        let conn1c = open_cached_client_conn(cache, ca1, 0u8, "localhost")?
+        TlsFfi.conn_free(conn1c)
+        let stats2 = client_cache_snapshot(cache)
+        assert stats2.entries == 2
+        assert stats2.hits == 2
+        assert stats2.misses == 3
+    }
+}
+
+priv fn accept_ping_pong_once(
+    move server_fd: std.os.Fd,
+) -> bool needs { arahkan.gateway.TlsTransport } {
+    match (try arahkan.gateway.TlsTransport.accept(
+        move server_fd,
+        std.bytes.of_str(TEST_SERVER_CERT_PEM),
+        std.bytes.of_str(TEST_SERVER_KEY_PEM),
+        .None,
+    )) {
+        .Ok(session) => {
+            let buf = std.bytes.Bytes.new()
+            let read_ok = (try arahkan.gateway.TlsTransport.read(mut session, mut buf, 64)).is_ok()
+            let write_ok = read_ok
+                && (try arahkan.gateway.TlsTransport.write_all(mut session, std.bytes.of_str("pong"))).is_ok()
+            arahkan.gateway.TlsTransport.close(move session)
+            write_ok && (buf.to_str() ?? "") == "ping"
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn connect_ping_pong_once(
+    port: u16,
+    tls_cfg: arahkan.gateway.TlsConfig,
+) -> bool needs { arahkan.gateway.TlsTransport, std.sys.Net } {
+    let .Ok(client_fd) = (try std.sys.Net.connect(
+        std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port },
+        .Some(std.os.Timespec { sec: 5, nsec: 0 }),
+    )) else {
+        return false
+    }
+    match (try arahkan.gateway.TlsTransport.connect(move client_fd, "localhost", tls_cfg)) {
+        .Ok(session) => {
+            let write_ok = (try arahkan.gateway.TlsTransport.write_all(mut session, std.bytes.of_str("ping"))).is_ok()
+            let buf = std.bytes.Bytes.new()
+            let read_res = try arahkan.gateway.TlsTransport.read(mut session, mut buf, 64)
+            arahkan.gateway.TlsTransport.close(move session)
+            write_ok && read_res == .Ok(4) && (buf.to_str() ?? "") == "pong"
+        }
+        .Err(_) => false
+    }
+}
+
+@tag("native")
+test "TlsTransport.Rustls server mode reuses cached ServerConfig across accepts without poisoning on invalid PEM" {
+    provide {
+        TlsFfi, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Net.Live,
+        std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("arahkan-tls-srv-cache-")?
+        defer { tmp.close() ?? () }
+        let ca_path = std.path.join(tmp.path(), "ca.pem")
+        std.sys.Fs.write(ca_path, std.bytes.of_str(TEST_CA_PEM))?
+        let tls_cfg = arahkan.gateway.TlsConfig { custom_ca_bundle: .Some(ca_path), allow_h2: false }
+
+        let before = server_config_cache_stats()
+        let (listener, port) = open_loopback_listener()?
+        let raw_listener = std.os.into_raw(move listener)
+        let bad_pair_ok = false
+        let bad_rejected = false
+        let invalid_entries_stable = false
+        let two_ok = false
+        let two_reused = false
+        let three_ok = false
+        let three_hit = false
+        let accepted_count: u64 = 0
+        scope {
+            let server_task = fork {
+                provide { TlsTransport.Rustls(arahkan.gateway.TlsConfig { allow_h2: false }) } {
+                    let srv_listener: std.os.Fd = std.os.from_raw(raw_listener)
+                    defer std.sys.Net.close_quiet(move srv_listener)
+                    let ok_count: u64 = 0
+                    for _ in 0..3 {
+                        let .Ok(fd) = (try std.sys.Net.accept(srv_listener)) else {
+                            break
+                        }
+                        if accept_ping_pong_once(move fd) {
+                            ok_count += 1
+                        }
+                    }
+                    ok_count
+                }
+            }
+
+            provide { TlsTransport.Rustls(tls_cfg.clone()) } {
+                // First two accepts must reuse the cached ServerConfig (at most 1 miss if cold).
+                let ok1 = connect_ping_pong_once(port, tls_cfg)
+                let ok2 = connect_ping_pong_once(port, tls_cfg)
+                two_ok = ok1 && ok2
+                let after_two = server_config_cache_stats()
+                two_reused = after_two.entries >= 1
+                    && after_two.misses - before.misses <= 1
+                    && after_two.hits - before.hits >= 1
+
+                // Invalid PEM fails closed without poisoning the cache.
+                let after_bad = after_two
+                match (try open_loopback_pair()) {
+                    .Ok((bad_client, bad_server)) => {
+                        bad_pair_ok = true
+                        match (try arahkan.gateway.TlsTransport.accept(
+                            move bad_server,
+                            std.bytes.of_str("not a certificate"),
+                            std.bytes.of_str("not a key"),
+                            .None,
+                        )) {
+                            .Ok(session) => {
+                                arahkan.gateway.TlsTransport.close(move session)
+                            }
+                            .Err(_) => {
+                                bad_rejected = true
+                            }
+                        }
+                        std.sys.Net.close_quiet(move bad_client)
+                        after_bad = server_config_cache_stats()
+                        invalid_entries_stable = after_bad.entries == after_two.entries
+                    }
+                    .Err(_) => ()
+                }
+
+                // Third accept hits the cached entry with zero additional misses.
+                three_ok = connect_ping_pong_once(port, tls_cfg)
+                let after_three = server_config_cache_stats()
+                three_hit = after_three.misses == after_bad.misses
+                    && after_three.hits == after_bad.hits + 1
+            }
+            accepted_count = std.tasks.Task.join_ok(move server_task)
+        }
+        assert accepted_count == 3
+        assert two_ok
+        assert two_reused
+        assert bad_pair_ok
+        assert bad_rejected
+        assert invalid_entries_stable
+        assert three_ok
+        assert three_hit
+    }
+}
