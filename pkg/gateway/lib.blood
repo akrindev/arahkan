@@ -180,6 +180,13 @@ priv fn register_control_routes(mut b: http.RouterBuilder) fails { http.RouteCon
     b.add(.Put, "/api/v1/budgets", 30)?
     b.add(.Get, "/api/v1/config", 31)?
     b.add(.Put, "/api/v1/config", 32)?
+    b.add(.Get, "/", 40)?
+    b.add(.Get, "/index.html", 41)?
+    b.add(.Get, "/arahkan-host.js", 42)?
+    b.add(.Get, "/styles.css", 43)?
+    b.add(.Get, "/surface.wasm", 44)?
+    b.add(.Get, "/ui.wgsl", 45)?
+    b.add(.Get, "/dashboard-session.js", 46)?
     let option_id: u32 = 100
     for path in [
         "/api/v1/snapshot",
@@ -243,7 +250,8 @@ pub layer GatewayExchangeWithRuntime(
             return .Reply(answer.into_json_error())
         }
         let path = std.text.from_utf8_slice(req.path()) ?? ""
-        if path.starts_with("/api/v1/") && ControlPlane.enabled() {
+        if ControlPlane.enabled()
+            && (path.starts_with("/api/v1/") || web_asset_for_path(path).is_some()) {
             return ControlPlane.handle(meta, req)
         }
         if path == "/api/v1/snapshot" || path == "/api/v1/events" {
@@ -349,7 +357,8 @@ pub layer GatewayExchange(config: arahkan.domain.GatewayConfig): http.Exchange n
             return .Reply(answer.into_json_error())
         }
         let path = std.text.from_utf8_slice(req.path()) ?? ""
-        if path.starts_with("/api/v1/") && ControlPlane.enabled() {
+        if ControlPlane.enabled()
+            && (path.starts_with("/api/v1/") || web_asset_for_path(path).is_some()) {
             return ControlPlane.handle(meta, req)
         }
         if path == "/api/v1/snapshot" || path == "/api/v1/events" {

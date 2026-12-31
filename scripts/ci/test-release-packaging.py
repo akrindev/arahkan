@@ -22,6 +22,7 @@ def load(name: str, relative: str):
 
 
 packaging = load("package_release", "scripts/ci/package-release.py")
+preview = load("gateway_preview", "scripts/ci/gateway-preview.py")
 alignment = load("check_elf_alignment", "scripts/ci/check-elf-alignment.py")
 
 
@@ -47,69 +48,102 @@ def main() -> int:
         binary.write_bytes(b"fake-daemon-binary")
         out = tmp / "out"
 
-        archive = packaging.package_binary("0.1.0-alpha.0", "linux-x64", binary, out)
-        assert archive.name == "arahkan-0.1.0-alpha.0-linux-x64.tar.gz"
-        with tarfile.open(archive, "r:gz") as bundle:
-            names = bundle.getnames()
-        assert names == ["arahkan-daemon", "arahkan.toml.example", "LICENSE"], names
-
-        again = packaging.package_binary("0.1.0-alpha.0", "linux-x64", binary, tmp / "out2")
-        assert archive.read_bytes() == again.read_bytes(), "archives must be deterministic"
-
-        windows = packaging.package_binary("0.1.0", "windows-x64", binary, out)
-        with zipfile.ZipFile(windows) as bundle:
-            assert bundle.namelist() == ["arahkan-daemon.exe", "arahkan.toml.example", "LICENSE"]
-
-        packaging.verify(out, [archive.name, windows.name])
-        sums = (out / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()
-        assert len(sums) == 2 and all("  arahkan-" in line for line in sums)
-
-        archive.write_bytes(archive.read_bytes() + b"tamper")
-        try:
-            packaging.verify(out, [archive.name])
-        except ValueError:
-            pass
-        else:
-            raise AssertionError("tampered archive must fail checksum verification")
-
-        try:
-            packaging.package_web("0.1.0", tmp / "missing-web", out)
-        except ValueError as error:
-            assert "issue #32" in str(error)
-        else:
-            raise AssertionError("missing Web bundle must fail closed")
-
         bundle_dir = tmp / "web"
         bundle_dir.mkdir()
         (bundle_dir / "surface.wasm").write_bytes(b"\x00asm")
         (bundle_dir / "index.html").write_text("<!doctype html>", encoding="utf-8")
-        web = packaging.package_web("0.1.0", bundle_dir, out)
-        assert web.name == "arahkan-0.1.0-web.tar.gz"
+        (bundle_dir / "arahkan-host.js").write_text("// host", encoding="utf-8")
+        (bundle_dir / "dashboard-session.js").write_text("// session", encoding="utf-8")
+        (bundle_dir / "styles.css").write_text("/* css */", encoding="utf-8")
+        (bundle_dir / "ui.wgsl").write_text("// wgsl", encoding="utf-8")
 
-        assert packaging.core_version("0.1.0-alpha.0") == "0.1.0"
-        assert packaging.core_version("1.2.3") == "1.2.3"
-        plist = (ROOT / "distribution/macos/Info.plist").read_text(encoding="utf-8")
-        stamped = packaging.stamp_plist(plist, "9.8.7-alpha.1")
-        assert stamped.count("<string>9.8.7</string>") == 2, stamped
-        assert "alpha" not in stamped
+        old_packaging_bundle = packaging.WEB_BUNDLE
+        old_preview_bundle = preview.WEB_BUNDLE
+        packaging.WEB_BUNDLE = bundle_dir
+        preview.WEB_BUNDLE = bundle_dir
         try:
-            packaging.stamp_plist("<plist><dict/></plist>", "9.8.7")
-        except ValueError:
-            pass
-        else:
-            raise AssertionError("unstamped Info.plist must fail closed")
+            archive = packaging.package_binary("0.1.0-alpha.0", "linux-x64", binary, out)
+            assert archive.name == "arahkan-0.1.0-alpha.0-linux-x64.tar.gz"
+            with tarfile.open(archive, "r:gz") as bundle:
+                names = bundle.getnames()
+            assert names[:3] == ["arahkan-daemon", "arahkan.toml.example", "LICENSE"], names
+            assert "web/index.html" in names and "web/surface.wasm" in names, names
+            assert "web/dashboard-session.js" in names, names
 
-        good = tmp / "libarahkan.so"
-        good.write_bytes(synthetic_elf(16384))
-        assert alignment.check(good) == [16384]
-        bad = tmp / "libbad.so"
-        bad.write_bytes(synthetic_elf(4096))
-        try:
-            alignment.check(bad)
-        except ValueError:
-            pass
-        else:
-            raise AssertionError("4 KiB PT_LOAD alignment must be rejected")
+            again = packaging.package_binary("0.1.0-alpha.0", "linux-x64", binary, tmp / "out2")
+            assert archive.read_bytes() == again.read_bytes(), "archives must be deterministic"
+
+            windows = packaging.package_binary("0.1.0", "windows-x64", binary, out)
+            with zipfile.ZipFile(windows) as bundle:
+                win_names = bundle.namelist()
+                assert win_names[:3] == ["arahkan-daemon.exe", "arahkan.toml.example", "LICENSE"]
+                assert "web/index.html" in win_names and "web/surface.wasm" in win_names
+
+            packaging.verify(out, [archive.name, windows.name])
+            sums = (out / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()
+            assert len(sums) == 2 and all("  arahkan-" in line for line in sums)
+
+            archive.write_bytes(archive.read_bytes() + b"tamper")
+            try:
+                packaging.verify(out, [archive.name])
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("tampered archive must fail checksum verification")
+
+            try:
+                packaging.package_web("0.1.0", tmp / "missing-web", out)
+            except ValueError as error:
+                assert "missing" in str(error)
+            else:
+                raise AssertionError("missing Web bundle must fail closed")
+
+            web = packaging.package_web("0.1.0", bundle_dir, out)
+            assert web.name == "arahkan-0.1.0-web.tar.gz"
+
+            assert packaging.core_version("0.1.0-alpha.0") == "0.1.0"
+            assert packaging.core_version("1.2.3") == "1.2.3"
+            plist = (ROOT / "distribution/macos/Info.plist").read_text(encoding="utf-8")
+            stamped = packaging.stamp_plist(plist, "9.8.7-alpha.1")
+            assert stamped.count("<string>9.8.7</string>") == 2, stamped
+            assert "alpha" not in stamped
+            try:
+                packaging.stamp_plist("<plist><dict/></plist>", "9.8.7")
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("unstamped Info.plist must fail closed")
+
+            good = tmp / "libarahkan.so"
+            good.write_bytes(synthetic_elf(16384))
+            assert alignment.check(good) == [16384]
+            bad = tmp / "libbad.so"
+            bad.write_bytes(synthetic_elf(4096))
+            try:
+                alignment.check(bad)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("4 KiB PT_LOAD alignment must be rejected")
+
+            # The npm package must carry the Dashboard bundle next to the
+            # native binaries, and the CLI must point the daemon at it.
+            preview_dir = tmp / "preview"
+            for platform in preview.ARCHIVES:
+                preview.package(platform, binary, preview_dir)
+            npm_out = tmp / "npm"
+            preview.stage_npm("0.1.0-preview.1", preview_dir, npm_out)
+            for name in ("index.html", "arahkan-host.js", "dashboard-session.js", "styles.css", "surface.wasm"):
+                staged = npm_out / "web" / name
+                assert staged.is_file() and staged.stat().st_size > 0, staged
+            import json as _json
+            manifest = _json.loads((npm_out / "package.json").read_text(encoding="utf-8"))
+            assert "web/" in manifest["files"], manifest["files"]
+            cli = (ROOT / "distribution/npm/cli.cjs").read_text(encoding="utf-8")
+            assert "ARAHKAN_WEB_ROOT" in cli and '"web"' in cli
+        finally:
+            packaging.WEB_BUNDLE = old_packaging_bundle
+            preview.WEB_BUNDLE = old_preview_bundle
 
     print("release packaging self-tests passed")
     return 0

@@ -226,10 +226,38 @@ jobs:
       - name: Run release packaging and ELF alignment self-tests
         run: python3 scripts/ci/test-release-packaging.py
 
-  linux:
-    name: Linux check, lint, test, and smoke (ubuntu-26.04)
+  web:
+    name: Web WASM Dashboard (zero-import and ABI parity)
     needs: [scope]
     if: always() && needs.scope.result == 'success' && needs.scope.outputs.code == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup pinned Blood
+        uses: ./.github/actions/setup-blood
+        with:
+          save_caches: "false"
+
+      - name: Verify zero-import Web WASM bridge and ABI parity
+        run: bash scripts/ci/check-web-wasm.sh
+
+      - name: Upload verified Dashboard surface.wasm
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dashboard-wasm
+          path: apps/web/web/surface.wasm
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  linux:
+    name: Linux check, lint, test, and smoke (ubuntu-26.04)
+    needs: [scope, web]
+    if: always() && needs.scope.result == 'success' && needs.web.result == 'success' && needs.scope.outputs.code == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     outputs:
@@ -277,6 +305,13 @@ jobs:
           blood test --engine vm --skip-tag native
           blood test --engine native
 
+      - name: Download verified Dashboard surface.wasm
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dashboard-wasm
+          path: apps/web/web
+          digest-mismatch: error
+
       - name: Stamp Gateway preview version
         id: preview
         if: env.ARAHKAN_PREVIEW_BUILD == 'true'
@@ -310,8 +345,8 @@ jobs:
 
   macos:
     name: macOS check, lint, test, and smoke (macos-26)
-    needs: [scope]
-    if: always() && needs.scope.result == 'success' && needs.scope.outputs.macos == 'true'
+    needs: [scope, web]
+    if: always() && needs.scope.result == 'success' && needs.web.result == 'success' && needs.scope.outputs.macos == 'true'
     runs-on: macos-26
     timeout-minutes: 25
     env:
@@ -384,6 +419,13 @@ jobs:
         shell: bash
         run: python3 scripts/ci/gateway-preview.py stamp
 
+      - name: Download verified Dashboard surface.wasm
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dashboard-wasm
+          path: apps/web/web
+          digest-mismatch: error
+
       - name: Build daemon and run loopback /health smoke test
         run: bash scripts/ci/smoke-daemon.sh target/arahkan-daemon 8787
 
@@ -409,8 +451,8 @@ jobs:
 
   windows:
     name: Windows check, lint, test, and smoke (windows-2025-vs2026)
-    needs: [scope]
-    if: always() && needs.scope.result == 'success' && needs.scope.outputs.windows == 'true'
+    needs: [scope, web]
+    if: always() && needs.scope.result == 'success' && needs.web.result == 'success' && needs.scope.outputs.windows == 'true'
     runs-on: windows-2025-vs2026
     timeout-minutes: 30
     env:
@@ -622,6 +664,13 @@ jobs:
             Remove-Item -LiteralPath $runtimePath, $runtimeLock -Force -ErrorAction SilentlyContinue
           }
 
+      - name: Download verified Dashboard surface.wasm
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dashboard-wasm
+          path: apps/web/web
+          digest-mismatch: error
+
       - name: Package Gateway preview
         if: env.ARAHKAN_PREVIEW_BUILD == 'true'
         uses: ./.github/actions/package-gateway
@@ -735,7 +784,7 @@ jobs:
 
   ci-merge-gate:
     name: ci-merge-gate
-    needs: [scope, voice-check, guardrails, linux, macos, windows, npm-package, android]
+    needs: [scope, voice-check, guardrails, web, linux, macos, windows, npm-package, android]
     if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     runs-on: ubuntu-slim
     timeout-minutes: 5
@@ -749,6 +798,7 @@ jobs:
           WINDOWS_SCOPE: ${{ needs.scope.outputs.windows }}
           VOICE_RESULT: ${{ needs.voice-check.result }}
           GUARDRAILS_RESULT: ${{ needs.guardrails.result }}
+          WEB_RESULT: ${{ needs.web.result }}
           LINUX_RESULT: ${{ needs.linux.result }}
           MACOS_RESULT: ${{ needs.macos.result }}
           WINDOWS_RESULT: ${{ needs.windows.result }}
@@ -756,7 +806,7 @@ jobs:
           ANDROID_RESULT: ${{ needs.android.result }}
         run: |
           set -eu
-          echo "event=$EVENT scope=$SCOPE_RESULT code=$CODE_SCOPE macos_scope=$MACOS_SCOPE windows_scope=$WINDOWS_SCOPE voice=$VOICE_RESULT guardrails=$GUARDRAILS_RESULT linux=$LINUX_RESULT macos=$MACOS_RESULT windows=$WINDOWS_RESULT"
+          echo "event=$EVENT scope=$SCOPE_RESULT code=$CODE_SCOPE macos_scope=$MACOS_SCOPE windows_scope=$WINDOWS_SCOPE voice=$VOICE_RESULT guardrails=$GUARDRAILS_RESULT web=$WEB_RESULT linux=$LINUX_RESULT macos=$MACOS_RESULT windows=$WINDOWS_RESULT"
           fail=0
 
           require_success() {
@@ -796,10 +846,12 @@ jobs:
 
           if [ "$CODE_SCOPE" = "true" ]; then
             require_success "guardrails" "$GUARDRAILS_RESULT"
+            require_success "web" "$WEB_RESULT"
             require_success "linux" "$LINUX_RESULT"
             require_success "android" "$ANDROID_RESULT"
           else
             require_skipped_or_success "guardrails" "$GUARDRAILS_RESULT"
+            require_skipped_or_success "web" "$WEB_RESULT"
             require_skipped_or_success "linux" "$LINUX_RESULT"
             require_skipped_or_success "android" "$ANDROID_RESULT"
           fi

@@ -1,0 +1,9 @@
+Package {
+    name: "arahkan.ui_shared"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "arahkan.domain", caps: [] }
+        Dep { name: "arahkan.quota", caps: [] }
+    ]
+}

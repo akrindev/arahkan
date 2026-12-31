@@ -41,6 +41,7 @@ priv struct DaemonOptions {
     priv no_web_ui: bool = false
     priv cert_pem: Vec<u8> = []
     priv key_pem: Vec<u8> = []
+    priv web_root: Option<str> = .None
 }
 
 priv fn parse_daemon_flags(args: Vec<str>) -> (bool, bool, Vec<str>) {
@@ -133,6 +134,27 @@ priv fn resolve_config_path(explicit: Option<str>) -> Option<str> needs { std.sy
     }
     if exists {
         return .Some("arahkan.toml")
+    }
+    .None
+}
+
+// Dashboard bundle root: ARAHKAN_WEB_ROOT wins (used for unpackaged dev
+// binaries), then locations strictly relative to the executable (packaged
+// web/ beside the binary, the npm package root, macOS app Resources).
+// --no-web-ui opts out entirely; a missing bundle leaves GET / as a
+// Control Plane 404.
+priv fn resolve_web_root(no_web_ui: bool) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if no_web_ui { return .None }
+    if std.sys.Env.var("ARAHKAN_WEB_ROOT") is .Some(root) {
+        if !root.trim_view().is_empty() { return .Some(root) }
+    }
+    let argv0 = match std.os.argv0_bytes() {
+        .Some(bytes) => bytes.to_str() ?? ""
+        .None => ""
+    }
+    for candidate in arahkan.gateway.web_root_candidates(argv0) {
+        let exists = (try std.sys.Fs.exists(std.path.join(candidate, "index.html"))).ok() ?? false
+        if exists { return .Some(candidate.clone()) }
     }
     .None
 }
@@ -442,7 +464,7 @@ priv fn serve_daemon_inner(
             arahkan.gateway.OAuthRuntime.Live(config),
             arahkan.gateway.QuotaRuntime.Live(config, move rt_q, feed),
             arahkan.gateway.OAuthLogin.Live(config, callback_port),
-            arahkan.gateway.ControlPlane.Live(config, admin_token, "http://127.0.0.1:$control_port", config_path, true),
+            arahkan.gateway.ControlPlane.Live(config, admin_token, "http://127.0.0.1:$control_port", config_path, true, options.web_root.clone()),
             arahkan.gateway.ControlExchange,
         } {
             let stop_ch: std.sync.Channel<()> = std.sync.Channel.new(1)
@@ -885,7 +907,7 @@ pub fn main() -> u8 {
                     return 1u8
                 }
             }
-            run_daemon_server(config, feed, config_path, DaemonOptions { headless, no_web_ui, cert_pem: cert_pem.clone(), key_pem: key_pem.clone() })
+            run_daemon_server(config, feed, config_path, DaemonOptions { headless, no_web_ui, cert_pem: cert_pem.clone(), key_pem: key_pem.clone(), web_root: resolve_web_root(no_web_ui) })
         }
     }
 }

@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>Arahkan Dashboard</title>
+<link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+<a class="skip-link" href="#section-title">Skip to content</a>
+<header class="masthead">
+  <div class="frame masthead-inner">
+    <div class="brand"><span>arahkan</span><span class="brand-context">dashboard</span></div>
+    <div class="header-controls">
+      <div id="connection" class="connection" role="status"></div>
+      <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Dark mode"></button>
+    </div>
+  </div>
+</header>
+<nav id="nav" class="navigation" aria-label="Dashboard sections">
+  <div id="nav-links" class="frame nav-links"></div>
+</nav>
+<main id="app" class="frame layout">
+  <div class="page-heading">
+    <h1 id="section-title" tabindex="-1">overview</h1>
+    <p id="section-description"></p>
+  </div>
+  <p id="banner" class="banner" role="alert" hidden></p>
+  <p id="feedback" class="banner" role="status" hidden></p>
+  <div class="workspace">
+    <div class="section-stack">
+      <div id="summary" hidden></div>
+      <div id="rows" class="section-content" aria-busy="true">
+        <div class="loading" role="status">
+          <p>Loading dashboard</p>
+          <div class="skeleton" aria-hidden="true"><span></span><span></span></div>
+        </div>
+      </div>
+    </div>
+    <aside class="gateway panel" aria-labelledby="panel-title">
+      <h2 id="panel-title">gateway connection</h2>
+      <dl id="gateway-panel" class="gateway-data"></dl>
+      <div id="session-actions" class="session-actions" hidden></div>
+      <form id="pair-form" class="pair-form" method="post" hidden>
+        <label for="pair-code">Pairing code</label>
+        <input id="pair-code" autocomplete="one-time-code" autocapitalize="none" spellcheck="false" required>
+        <label class="check"><input type="checkbox" id="remember"> Remember session in this tab</label>
+        <button type="submit" class="primary">Pair browser</button>
+      </form>
+      <details id="origin-details">
+        <summary>Change gateway origin</summary>
+        <form id="origin-form">
+          <label for="gateway-origin">Gateway origin</label>
+          <input id="gateway-origin" name="gateway-origin" type="url" placeholder="http://127.0.0.1:8787" aria-describedby="origin-hint" autocomplete="url" enterkeyhint="go">
+          <small id="origin-hint">Leave blank to use this page’s origin.</small>
+          <button type="submit">Use origin</button>
+        </form>
+      </details>
+    </aside>
+  </div>
+</main>
+<noscript>Arahkan Dashboard needs JavaScript and WebAssembly.</noscript>
+<script type="module" src="./arahkan-host.js"></script>
+</body>
+</html>

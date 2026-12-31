@@ -109,11 +109,31 @@ def write_zip(archive: Path, files: list[tuple[str, Path, int]]) -> None:
     write_sidecar(archive)
 
 
+WEB_BUNDLE_FILES = (
+    "index.html",
+    "arahkan-host.js",
+    "dashboard-session.js",
+    "styles.css",
+    "surface.wasm",
+    "ui.wgsl",
+)
+WEB_BUNDLE = ROOT / "apps/web/web"
+
+
+def web_bundle_files() -> list[tuple[str, Path, int]]:
+    bundle = WEB_BUNDLE
+    return [
+        (f"web/{name}", require_file(bundle / name, f"Dashboard bundle file {name}"), 0o644)
+        for name in WEB_BUNDLE_FILES
+    ]
+
+
 def daemon_files(binary: Path, windows: bool) -> list[tuple[str, Path, int]]:
     return [
         ("arahkan-daemon.exe" if windows else "arahkan-daemon", require_file(binary, "Gateway binary"), 0o755),
         ("arahkan.toml.example", ROOT / "docs/examples/arahkan.toml", 0o644),
         ("LICENSE", ROOT / "LICENSE", 0o644),
+        *web_bundle_files(),
     ]
 
 
@@ -142,6 +162,10 @@ def package_macos_app(version: str, binary: Path, output: Path, work: Path) -> l
     macos_dir.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(binary, macos_dir / "arahkan-daemon")
     (macos_dir / "arahkan-daemon").chmod(0o755)
+    resources_web = app / "Contents" / "Resources" / "web"
+    resources_web.mkdir(parents=True)
+    for _name, source, _mode in web_bundle_files():
+        shutil.copyfile(source, resources_web / source.name)
     plist = stamp_plist(
         (ROOT / "distribution/macos/Info.plist").read_text(encoding="utf-8"), version
     )
@@ -169,16 +193,15 @@ def package_macos_app(version: str, binary: Path, output: Path, work: Path) -> l
 def package_web(version: str, bundle_dir: Path, output: Path) -> Path:
     """Packages the standalone Web Dashboard bundle.
 
-    Fails closed when the bundle does not exist: the Dashboard arrives with
-    issue #32, and a placeholder archive must never ship as the real bundle.
+    Fails closed when any bundle file is missing: a placeholder archive
+    must never ship as the real Dashboard bundle.
     """
     check_version(version)
-    required = ["surface.wasm", "index.html"]
+    required = list(WEB_BUNDLE_FILES)
     missing = [name for name in required if not (bundle_dir / name).is_file()]
     if missing:
         raise ValueError(
-            f"standalone Web bundle is missing {missing} under {bundle_dir}; "
-            "the Dashboard bundle arrives with issue #32"
+            f"standalone Web bundle is missing {missing} under {bundle_dir}"
         )
     files = [
         (path.relative_to(bundle_dir).as_posix(), path, 0o644)

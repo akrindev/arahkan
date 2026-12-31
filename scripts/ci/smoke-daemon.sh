@@ -43,7 +43,7 @@ cleanup() {
 trap cleanup EXIT
 
 printf '[gateway]\nhost = "127.0.0.1"\nport = %s\n' "$PORT" > "$CONFIG"
-"$BIN" --config "$CONFIG" &
+ARAHKAN_WEB_ROOT="${ARAHKAN_WEB_ROOT:-$(pwd)/apps/web/web}" "$BIN" --config "$CONFIG" &
 pid=$!
 
 ready=0
@@ -75,6 +75,35 @@ fi
 head_code=$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' -I "http://127.0.0.1:${PORT}/health")
 if [ "$head_code" != "200" ]; then
   echo "ERROR: expected HTTP 200 on HEAD /health, got ${head_code}" >&2
+  exit 1
+fi
+
+# Same-origin Dashboard on the Control Plane port (issue #32): the bundle
+# index and ui.wgsl (explicit text/plain) serve without auth, while the
+# inference listener keeps refusing the root.
+CONTROL_PORT=$(python3 -c 'import json,os;print(json.load(open(os.environ["ARAHKAN_RUNTIME_PATH"]))["port"])')
+INDEX_HEAD=$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' -I "http://127.0.0.1:${CONTROL_PORT}/")
+if [ "$INDEX_HEAD" != "200" ]; then
+  echo "ERROR: expected HTTP 200 on Control Plane HEAD /, got ${INDEX_HEAD}" >&2
+  exit 1
+fi
+curl -fsS --max-time 5 "http://127.0.0.1:${CONTROL_PORT}/" | grep -q "Arahkan Dashboard"
+curl -fsS --max-time 5 "http://127.0.0.1:${CONTROL_PORT}/dashboard-session.js" | grep -q "SessionCustody"
+WGSL_TYPE=$(curl -sS --max-time 5 -o /dev/null -w '%{content_type}' "http://127.0.0.1:${CONTROL_PORT}/ui.wgsl")
+if [[ "$WGSL_TYPE" != text/plain* ]]; then
+  echo "ERROR: expected text/plain for /ui.wgsl, got ${WGSL_TYPE}" >&2
+  exit 1
+fi
+if [ -f apps/web/web/surface.wasm ]; then
+  WASM_TYPE=$(curl -sS --max-time 5 -o /dev/null -w '%{content_type}' "http://127.0.0.1:${CONTROL_PORT}/surface.wasm")
+  if [[ "$WASM_TYPE" != application/wasm* ]]; then
+    echo "ERROR: expected application/wasm for /surface.wasm, got ${WASM_TYPE}" >&2
+    exit 1
+  fi
+fi
+ROOT_CODE=$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/")
+if [ "$ROOT_CODE" != "404" ]; then
+  echo "ERROR: expected HTTP 404 on inference GET /, got ${ROOT_CODE}" >&2
   exit 1
 fi
 

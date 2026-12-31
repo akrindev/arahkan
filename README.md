@@ -97,11 +97,19 @@ The Gateway serves inference on the configured `host:port` listener
 and an authenticated Control Plane on a separate loopback listener
 bound to `127.0.0.1` on an ephemeral port, published in the owner-only
 `runtime.json` discovery file. The `/api/v1/*` routes exist only on
-that Control Plane listener, not on the inference listener. The
-Dashboard page is not available yet (issue
-#32): `arahkan ui` refuses explicitly instead of opening a page nothing
-serves, and pairing works through the CLI (`arahkan pair [--ttl 5m]`)
-and the API below. Gateway Target selection is likewise not wired into
+that Control Plane listener, not on the inference listener. The Web
+Dashboard is served same-origin on `GET /` of that Control Plane
+listener from the `web/` bundle shipped with every distribution and
+resolved relative to the executable, not the working directory
+(`--no-web-ui` disables it; `ARAHKAN_WEB_ROOT` overrides the bundle
+directory). A pairing session reads every section and may switch the
+Route Profile, toggle an Upstream Account, and enable Privacy Mode;
+Provider, Route, budget, credential, and other settings editing
+requires an admin bearer token and is shown read-only with that
+explanation instead of a form the Gateway would reject. `arahkan ui`
+prints a pairing URL with a one-time code in the fragment, and pairing
+also works through the CLI (`arahkan pair [--ttl 5m]`) and the API
+below. Gateway Target selection is likewise not wired into
 the daemon yet; the target store is a hardened persistence seam only,
 so no endpoint switches the active Gateway Target.
 

@@ -1,0 +1,61 @@
+namespace arahkan.gateway
+
+// Same-origin Dashboard delivery (ADR 0006). The bundle is a fixed
+// allowlist of prebuilt files under a trusted static root; request paths
+// never reach the filesystem, so traversal spellings simply miss the
+// allowlist. `--no-web-ui` (web_root .None) disables serving entirely and
+// GET / falls back to the Control Plane 404.
+
+pub fn web_asset_for_path(path: str) -> Option<(str, str)> {
+    match path {
+        "/" | "/index.html" => .Some(("index.html", "text/html; charset=utf-8"))
+        "/arahkan-host.js" => .Some(("arahkan-host.js", "text/javascript; charset=utf-8"))
+        "/dashboard-session.js" => .Some(("dashboard-session.js", "text/javascript; charset=utf-8"))
+        "/styles.css" => .Some(("styles.css", "text/css; charset=utf-8"))
+        "/surface.wasm" => .Some(("surface.wasm", "application/wasm"))
+        // .wgsl is absent from std.mime; the WebGPU shader is served as
+        // plain text explicitly so browsers accept it for fetch().
+        "/ui.wgsl" => .Some(("ui.wgsl", "text/plain; charset=utf-8"))
+        _ => .None
+    }
+}
+
+pub fn serve_web_asset(web_root: Option<str>, path: str) -> Option<http.Outcome> needs { std.sys.Fs } {
+    let root = web_root ?? return .None
+    let (file_name, content_type) = web_asset_for_path(path) ?? return .None
+    let bytes = std.sys.Fs.read(std.path.join(root, file_name)) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if bytes.is_empty() {
+        return .None
+    }
+    .Some(.Reply(http.Response {
+        status: 200,
+        content_type,
+        headers: "Cache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self' http://127.0.0.1:* http://localhost:* https:; img-src 'self' data:\r\n",
+        body: .Bytes(move bytes),
+    }))
+}
+
+// Dashboard bundle locations in priority order, resolved strictly relative
+// to the executable so an installed Gateway serves GET / from any working
+// directory without trusting the cwd: beside the binary (release tarball,
+// MSI), two levels up (npm package root above native/<platform>/), and the
+// macOS app Resources directory. A bare argv[0] (PATH lookup) has no
+// directory to resolve against and yields an empty list; development runs
+// set ARAHKAN_WEB_ROOT.
+pub fn web_root_candidates(argv0: str) -> Vec<str> {
+    let normalized = argv0.replace("\\", "/")
+    let candidates: Vec<str> = []
+    if (try normalized.find("/")).is_ok() {
+        let dir = match (try std.path.parent(normalized)).ok() {
+            .Some(parent) if !parent.is_empty() => parent
+            _ => "."
+        }
+        candidates.push(std.path.normalize(std.path.join(dir, "web")))
+        candidates.push(std.path.normalize(std.path.join(dir, "../web")))
+        candidates.push(std.path.normalize(std.path.join(dir, "../../web")))
+        candidates.push(std.path.normalize(std.path.join(dir, "../Resources/web")))
+    }
+    candidates
+}

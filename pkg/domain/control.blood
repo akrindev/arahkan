@@ -99,8 +99,8 @@ pub struct AuthPairRequest {
 }
 
 // Intentionally omits Show so pairing code cannot leak through formatting.
-// No ui_url is issued: the Dashboard (issue #32) does not exist yet, so a
-// pairing URL would point at a page nothing serves.
+// No ui_url is issued in the API response: the CLI composes the pairing
+// URL itself so the code only ever travels in a URL fragment.
 @derive(Eq, std.Json)
 pub struct AuthPairResponse {
     pub code: str

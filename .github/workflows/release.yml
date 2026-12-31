@@ -98,7 +98,7 @@ jobs:
 
   build-linux-x64:
     name: Linux x64 and x64-baseline glibc tarballs
-    needs: [prepare]
+    needs: [prepare, build-web]
     if: needs.prepare.outputs.build == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 30
@@ -113,6 +113,12 @@ jobs:
       - uses: ./.github/actions/setup-blood
         with:
           save_caches: "false"
+      - name: Download verified Dashboard surface.wasm
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dashboard-wasm
+          path: apps/web/web
+          digest-mismatch: error
       - name: Build arahkan-tls-ffi static archive
         run: bash scripts/build-tls-ffi.sh
       - name: Build and package linux-x64 and linux-x64-baseline
@@ -135,7 +141,7 @@ jobs:
 
   build-linux-arm64:
     name: Linux arm64 glibc tarball
-    needs: [prepare]
+    needs: [prepare, build-web]
     if: needs.prepare.outputs.build == 'true'
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 30
@@ -152,6 +158,12 @@ jobs:
           save_caches: "false"
       - name: Build arahkan-tls-ffi static archive
         run: bash scripts/build-tls-ffi.sh
+      - name: Download verified Dashboard surface.wasm
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dashboard-wasm
+          path: apps/web/web
+          digest-mismatch: error
       - name: Build and package linux-arm64
         run: |
           set -euo pipefail
@@ -169,7 +181,7 @@ jobs:
 
   build-linux-musl:
     name: Static musl tarball (${{ matrix.platform }})
-    needs: [prepare]
+    needs: [prepare, build-web]
     if: needs.prepare.outputs.build == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
@@ -215,6 +227,12 @@ jobs:
           export "CARGO_TARGET_${upper}_LINKER=musl-gcc"
           export "CC_${RUST_TARGET//-/_}=musl-gcc"
           bash scripts/build-tls-ffi.sh
+      - name: Download verified Dashboard surface.wasm
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dashboard-wasm
+          path: apps/web/web
+          digest-mismatch: error
       - name: Build, verify static linkage, and package
         env:
           BLOOD_TARGET: ${{ matrix.blood_target }}
@@ -244,7 +262,7 @@ jobs:
 
   build-macos:
     name: macOS Arahkan.app, dmg, and CLI tarball
-    needs: [prepare]
+    needs: [prepare, build-web]
     if: needs.prepare.outputs.build == 'true'
     runs-on: macos-26
     timeout-minutes: 30
@@ -260,6 +278,12 @@ jobs:
       - uses: ./.github/actions/setup-blood
         with:
           save_caches: "false"
+      - name: Download verified Dashboard surface.wasm
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dashboard-wasm
+          path: apps/web/web
+          digest-mismatch: error
       - name: Build arahkan-tls-ffi static archive
         run: bash scripts/build-tls-ffi.sh
       - name: Build daemon and package ad-hoc signed app bundle
@@ -279,7 +303,7 @@ jobs:
 
   build-windows:
     name: Windows portable zip and WiX msi
-    needs: [prepare]
+    needs: [prepare, build-web]
     if: needs.prepare.outputs.build == 'true'
     runs-on: windows-2025-vs2026
     timeout-minutes: 40
@@ -341,6 +365,12 @@ jobs:
           save_caches: "false"
       - name: Build arahkan-tls-ffi static archive
         run: pwsh -File scripts/build-tls-ffi.ps1
+      - name: Download verified Dashboard surface.wasm
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dashboard-wasm
+          path: apps/web/web
+          digest-mismatch: error
       - name: Build daemon and package portable zip
         run: |
           $ErrorActionPreference = 'Stop'
@@ -366,6 +396,7 @@ jobs:
             -d "BinaryPath=$((Resolve-Path target/arahkan-daemon.exe).Path)" `
             -d "ExampleConfigPath=$((Resolve-Path docs/examples/arahkan.toml).Path)" `
             -d "LicensePath=$((Resolve-Path LICENSE).Path)" `
+            -d "WebBundlePath=$((Resolve-Path apps/web/web).Path)" `
             -o $msi
           if ($LASTEXITCODE -ne 0) { throw "wix build failed ($LASTEXITCODE)" }
           python scripts/ci/package-release.py sidecar $msi
@@ -382,7 +413,7 @@ jobs:
     name: Standalone Web bundle
     needs: [prepare]
     if: needs.prepare.outputs.build == 'true'
-    runs-on: ubuntu-slim
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       contents: read
@@ -392,18 +423,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Package the Web bundle when the Dashboard exists
+      - uses: ./.github/actions/setup-blood
+        with:
+          save_caches: "false"
+      - name: Build and package the Web bundle
         run: |
           set -euo pipefail
           mkdir -p dist
-          if [ -f apps/web/dist/surface.wasm ] && [ -f apps/web/dist/index.html ]; then
-            python3 scripts/ci/package-release.py web "$RELEASE_VERSION" apps/web/dist dist
-          else
-            # The Dashboard bundle arrives with issue #32. A placeholder
-            # archive must never ship as the standalone Web bundle, so the
-            # release proceeds without it and says so loudly.
-            echo "::warning::Standalone Web bundle is absent (issue #32); arahkan-$RELEASE_VERSION-web.tar.gz is not part of this release."
-          fi
+          bash scripts/ci/check-web-wasm.sh
+          python3 scripts/ci/package-release.py web "$RELEASE_VERSION" apps/web/web dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: hashFiles('dist/*') != ''
         with:
@@ -412,6 +440,13 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dashboard-wasm
+          path: apps/web/web/surface.wasm
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
 
   verify:
     name: Verify artifact digests
@@ -520,8 +555,8 @@ jobs:
           set -euo pipefail
           context="$RUNNER_TEMP/container-context"
           mkdir -p "$context/amd64" "$context/arm64"
-          tar -xzf "dist/arahkan-$RELEASE_VERSION-linux-x64-musl.tar.gz" -C "$context/amd64" arahkan-daemon
-          tar -xzf "dist/arahkan-$RELEASE_VERSION-linux-arm64-musl.tar.gz" -C "$context/arm64" arahkan-daemon
+          tar -xzf "dist/arahkan-$RELEASE_VERSION-linux-x64-musl.tar.gz" -C "$context/amd64" arahkan-daemon web
+          tar -xzf "dist/arahkan-$RELEASE_VERSION-linux-arm64-musl.tar.gz" -C "$context/arm64" arahkan-daemon web
           cp distribution/container/Dockerfile "$context/Dockerfile"
           cp LICENSE "$context/LICENSE"
           cp /etc/ssl/certs/ca-certificates.crt "$context/ca-certificates.crt"

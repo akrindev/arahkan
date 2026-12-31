@@ -1,0 +1,261 @@
+namespace arahkan.ui_shared
+
+priv fn sample_config() -> arahkan.domain.MaskedConfigResponse {
+    arahkan.domain.MaskedConfigResponse {
+        seq: 7,
+        gateway: arahkan.domain.MaskedGatewaySettingsView {
+            host: "127.0.0.1", port: 8787, default_profile: "balanced",
+            privacy_mode: false, raw_retention_days: 30,
+        },
+        budgets: arahkan.domain.BudgetsView { global_monthly_usd: .Some("100.00"), soft_warning_pct: 80 },
+        providers: [arahkan.domain.MaskedProviderView {
+            id: "acme", dialect: "openai_chat", base_url: "https://api.example.com",
+            auth_kind: "bearer", default_tier: "subscription", models: ["acme-1"],
+        }],
+        accounts: [arahkan.domain.MaskedAccountView {
+            id: "alice", provider_id: "acme", label: "Alice", enabled: true,
+            poll_usage: true, tier: "subscription", secret_configured: true,
+            secret_backend: "store", secret_masked: "••••••••",
+        }],
+        routes: [arahkan.domain.RouteView {
+            name: "default", strategy: "priority-fallback",
+            targets: [arahkan.domain.RouteTargetView { account_id: "alice", model_id: "acme-1" }],
+        }],
+    }
+}
+
+priv fn sample_snapshot(seq: u64) -> arahkan.quota.SnapshotV1 {
+    arahkan.quota.SnapshotV1 {
+        seq, generated_at_ms: 1000, active_profile: "balanced",
+        accounts: [arahkan.quota.AccountQuotaSummary {
+            account_id: "alice", provider_id: "acme", label: "Alice",
+            remaining_bps: 6250, confidence: .Exact, window_count: 1,
+        }],
+        windows: [arahkan.quota.Window {
+            account_id: "alice", provider_id: "acme", target_model: "acme-1",
+            metric: .Requests, kind: .Fixed, limit_units: 100, used_units: 38,
+            remaining_units: 62, remaining_bps: 6250,
+        }],
+    }
+}
+
+priv fn connected_state() -> DashboardState {
+    let state = DashboardState.new()
+    update(mut state, .ConnectionChanged(.Connected, 1000))
+    update(mut state, .ConfigReceived(sample_config(), 1000))
+    update(mut state, .SnapshotReceived(sample_snapshot(7), 1000))
+    state
+}
+
+test "Dashboard exposes the five sections with responsive breakpoints and AA tokens" {
+    let state = connected_state()
+    let titles: Vec<str> = []
+    for section in all_sections() { titles.push(section.title()) }
+    assert titles == ["Overview", "Providers & Accounts", "Routes & Profiles", "Usage & Budgets", "Settings"]
+    assert breakpoint_for_width(390) == "compact"
+    assert breakpoint_for_width(900) == "regular"
+    assert breakpoint_for_width(1440) == "wide"
+    let tokens = theme_tokens()
+    assert tokens.font_numeric == "tabular-nums"
+    assert contrast_ratio(tokens.text, tokens.background) >= 4.5
+    assert contrast_ratio(tokens.muted, tokens.background) >= 4.5
+    assert contrast_ratio(tokens.accent, tokens.background) >= 4.5
+    assert contrast_ratio(tokens.on_accent, tokens.accent) >= 4.5
+    assert contrast_ratio("#000000", "#ffffff") > 20.0
+    let dark = dark_theme_tokens()
+    assert contrast_ratio(dark.text, dark.background) >= 4.5
+    assert contrast_ratio(dark.muted, dark.background) >= 4.5
+    assert contrast_ratio(dark.muted, dark.surface) >= 4.5
+    assert contrast_ratio(dark.accent, dark.background) >= 4.5
+    assert contrast_ratio(dark.accent, dark.surface) >= 4.5
+    assert contrast_ratio(dark.on_accent, dark.accent) >= 4.5
+    let view = render(state, 1440)
+    assert view.nav.len() == 5
+    assert view.section == "overview"
+    assert !view.read_only
+}
+
+test "Dashboard renders every section from snapshot and masked config" {
+    let state = connected_state()
+    for section in all_sections() {
+        update(mut state, .SelectSection(section))
+        let view = render(state, 1200)
+        assert view.rows.len() > 0
+        assert view.gateway_panel.len() > 0
+    }
+    update(mut state, .SelectSection(.Overview))
+    let overview = render(state, 1200)
+    let found_meter = false
+    for row in overview.rows {
+        if row.kind == "meter" && row.percent == 63 && row.tabular { found_meter = true }
+    }
+    assert found_meter
+    update(mut state, .SelectSection(.Providers))
+    let providers = render(state, 1200)
+    let encoded = std.json.encode(providers)
+    assert encoded.contains("acme")
+    assert encoded.contains("••••••••")
+    assert !encoded.contains("secret_value")
+}
+
+test "Dashboard overview distinguishes configured inventory from observed quota" {
+    let state = DashboardState.new()
+    let locked = render(state, 390)
+    for row in locked.rows { assert row.kind != "inventory" }
+    update(mut state, .ConnectionChanged(.Connected, 1000))
+    update(mut state, .ConfigReceived(sample_config(), 1000))
+    let overview = render(state, 390)
+    let counts: Map<str, str> = Map.new()
+    for row in overview.rows {
+        if row.kind == "inventory" { counts.insert(row.label.clone(), row.value.clone()) }
+        assert row.kind != "meter"
+    }
+    assert counts.len() == 3
+    assert counts.lookup("Providers") == .Some("1")
+    assert counts.lookup("Upstream Accounts") == .Some("1")
+    assert counts.lookup("Routes") == .Some("1")
+}
+
+test "Dashboard discards out-of-order events and goes stale read-only after 35 seconds" {
+    let state = connected_state()
+    update(mut state, .GatewayEvent(7, "quota.delta", 2000))
+    assert state.seq == 7
+    update(mut state, .GatewayEvent(9, "quota.delta", 2000))
+    assert state.seq == 9
+    update(mut state, .Tick(2000 + 35_000))
+    assert state.connection == .Connected
+    update(mut state, .Tick(2000 + 35_001))
+    assert state.connection == .DisconnectedStale
+    assert state.read_only()
+    let view = render(state, 1200)
+    assert view.banner.contains("Disconnected")
+    assert view.read_only
+    update(mut state, .SwitchProfile("free-first"))
+    assert drain_commands(mut state).is_empty()
+}
+
+test "Dashboard commands switch profile, toggle account, and submit write-only credentials" {
+    let state = connected_state()
+    update(mut state, .SwitchProfile("free-first"))
+    update(mut state, .ToggleAccount("alice", false))
+    let .Some(credential) = submit_credential(state, "alice", "sk-live-secret") else {
+        assert false
+        return
+    }
+    let view_json = std.json.encode(render(state, 1200))
+    assert !view_json.contains("sk-live-secret")
+    let commands = drain_commands(mut state)
+    assert commands.len() == 2
+    assert commands[0].method == "PUT" && commands[0].path == "/api/v1/profile"
+    assert commands[0].body.contains("free-first")
+    assert commands[1].method == "PATCH" && commands[1].path == "/api/v1/accounts/alice"
+    assert credential.method == "PUT" && credential.path == "/api/v1/accounts"
+    assert credential.body.contains("sk-live-secret")
+    assert credential.body.contains("\"provider_id\":\"acme\"")
+    assert drain_commands(mut state).is_empty()
+    assert !std.json.encode(state).contains("sk-live-secret")
+}
+
+test "Dashboard encodes reserved characters in account toggle URLs" {
+    let state = connected_state()
+    update(mut state, .ToggleAccount("team:prod", false))
+    update(mut state, .ToggleAccount("team?prod#1", true))
+    update(mut state, .ToggleAccount("alice", false))
+    let commands = drain_commands(mut state)
+    assert commands.len() == 3
+    assert commands[0].path == "/api/v1/accounts/team%3Aprod"
+    assert commands[1].path == "/api/v1/accounts/team%3Fprod%231"
+    assert commands[2].path == "/api/v1/accounts/alice"
+}
+
+test "Dashboard lock and sign out clear state and queue host commands" {
+    let state = connected_state()
+    update(mut state, .Lock)
+    assert state.connection == .Locked
+    assert state.snapshot.is_none()
+    let commands = drain_commands(mut state)
+    assert commands.len() == 1 && commands[0].kind == "lock"
+    update(mut state, .SignOut)
+    let commands = drain_commands(mut state)
+    assert commands.len() == 1 && commands[0].kind == "sign_out"
+    assert commands[0].path == "/api/v1/auth/logout"
+}
+
+test "Dashboard quota delta survives config and profile sequences ahead of it" {
+    let state = connected_state()
+    let newer_config = sample_config()
+    newer_config.seq = 12
+    update(mut state, .ConfigReceived(newer_config, 2000))
+    update(mut state, .ProfileReceived(arahkan.domain.ProfileResponse {
+        seq: 13, active_profile: "balanced", available_profiles: ["balanced"],
+    }))
+    let delta = sample_snapshot(11)
+    delta.accounts[0].remaining_bps = 2500
+    update(mut state, .SnapshotReceived(move delta, 3000))
+    assert state.seq == 13
+    let .Some(snapshot) = state.snapshot else {
+        assert false
+        return
+    }
+    assert snapshot.seq == 11
+    assert snapshot.accounts[0].remaining_bps == 2500
+}
+
+test "Dashboard discards stale config and profile envelopes" {
+    let state = connected_state()
+    let stale_config = sample_config()
+    stale_config.seq = 6
+    stale_config.providers[0].id = "stale-provider"
+    update(mut state, .ConfigReceived(move stale_config, 2000))
+    let .Some(config) = state.config else {
+        assert false
+        return
+    }
+    assert config.seq == 7
+    assert config.providers[0].id == "acme"
+    update(mut state, .ProfileReceived(arahkan.domain.ProfileResponse {
+        seq: 9, active_profile: "free-first", available_profiles: ["free-first"],
+    }))
+    update(mut state, .ProfileReceived(arahkan.domain.ProfileResponse {
+        seq: 8, active_profile: "balanced", available_profiles: ["balanced"],
+    }))
+    assert state.active_profile == "free-first"
+    assert state.seq == 9
+}
+
+test "Dashboard credential form is disabled for pairing sessions with an explanation" {
+    let state = connected_state()
+    update(mut state, .SelectSection(.Providers))
+    let view = render(state, 1200)
+    let found = false
+    for row in view.rows {
+        if row.kind == "credential_form" {
+            found = true
+            assert !row.enabled
+            assert row.detail.contains("admin")
+        }
+    }
+    assert found
+}
+
+test "Dashboard enables Privacy Mode through the session-allowed config patch" {
+    let state = connected_state()
+    update(mut state, .EnablePrivacyMode)
+    let commands = drain_commands(mut state)
+    assert commands.len() == 1
+    assert commands[0].kind == "enable_privacy_mode"
+    assert commands[0].method == "PUT"
+    assert commands[0].path == "/api/v1/config"
+    let patch = std.json.decode<arahkan.domain.ConfigPatchRequest>(commands[0].body) catch {
+        std.json.Bad { .. } => {
+            assert false
+            return
+        }
+    }
+    assert patch.privacy_mode == .Some(true)
+    assert patch.expected_seq.is_none()
+    assert patch.default_profile.is_none()
+    assert patch.raw_retention_days.is_none()
+    assert patch.cors_allow_origins.is_none()
+    assert patch.allow_private_network.is_none()
+}
