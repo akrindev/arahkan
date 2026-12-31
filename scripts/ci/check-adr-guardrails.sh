@@ -53,6 +53,7 @@ PURE_CORE_PACKAGES = [
     pathlib.Path("pkg/router/package.blood"),
     pathlib.Path("pkg/quota/package.blood"),
     pathlib.Path("pkg/ui-shared/package.blood"),
+    pathlib.Path("pkg/desktop-shell/package.blood"),
 ]
 
 

@@ -1,0 +1,233 @@
+namespace arahkan.desktop
+
+// Control Plane HTTP/SSE client built strictly over arahkan.gateway.UpstreamTransport
+// so desktop networking honors ADR 0003 (no unaudited http.Client.* paths).
+
+priv const MAX_CONTROL_REPLY_BYTES: u64 = 2 * 1024 * 1024
+
+priv fn method_from_str(method: str) -> http.Method {
+    match method {
+        "PUT" => .Put
+        "PATCH" => .Patch
+        "POST" => .Post
+        "DELETE" => .Delete
+        "HEAD" => .Head
+        _ => .Get
+    }
+}
+
+priv fn read_control_reply(
+    base_url: str,
+    path: str,
+    method: http.Method,
+    bearer_token: str,
+    body_str: str,
+) -> Option<(u16, Vec<u8>)> needs { arahkan.gateway.UpstreamTransport } {
+    let trimmed_base = base_url.trim_view()
+    let headers: Vec<arahkan.domain.HeaderPair> = []
+    if !body_str.is_empty() {
+        headers.push(arahkan.domain.HeaderPair { name: "Content-Type", value: "application/json" })
+    }
+    let req = arahkan.gateway.UpstreamRequest {
+        method,
+        url: "$trimmed_base$path",
+        headers,
+        body: if body_str.is_empty() { [] } else { std.bytes.of_str(body_str) },
+    }
+    let auth = arahkan.gateway.UpstreamAuth.bearer(
+        arahkan.domain.SecretBytes.from_str(bearer_token),
+    )
+    let stream = (try arahkan.gateway.UpstreamTransport.open(req, move auth)).ok() ?? return .None
+    defer arahkan.gateway.UpstreamTransport.close(move stream)
+    let status = stream.head.status
+    let out: Vec<u8> = []
+    loop {
+        let chunk_opt = (try arahkan.gateway.UpstreamTransport.read_chunk(mut stream)).ok() ?? return .None
+        let .Some(chunk) = chunk_opt else { break }
+        if chunk.len() > MAX_CONTROL_REPLY_BYTES - out.len() {
+            return .None
+        }
+        for byte in chunk { out.push(byte) }
+    }
+    .Some((status, move out))
+}
+
+pub fn fetch_control_health(
+    base_url: str,
+    bearer_token: str,
+) -> bool needs { arahkan.gateway.UpstreamTransport } {
+    match read_control_reply(base_url, "/api/v1/health", .Get, bearer_token, "") {
+        .Some((status, _)) => status == 200
+        .None => false
+    }
+}
+
+pub fn fetch_snapshot(
+    base_url: str,
+    bearer_token: str,
+) -> Option<arahkan.quota.SnapshotV1> needs { arahkan.gateway.UpstreamTransport } {
+    let (status, bytes) = read_control_reply(base_url, "/api/v1/snapshot", .Get, bearer_token, "") ?? return .None
+    if status != 200 { return .None }
+    (try std.json.decode_bytes<arahkan.quota.SnapshotV1>(bytes.view_of())).ok()
+}
+
+pub fn fetch_masked_config(
+    base_url: str,
+    bearer_token: str,
+) -> Option<arahkan.domain.MaskedConfigResponse> needs { arahkan.gateway.UpstreamTransport } {
+    let (status, bytes) = read_control_reply(base_url, "/api/v1/config", .Get, bearer_token, "") ?? return .None
+    if status != 200 { return .None }
+    (try std.json.decode_bytes<arahkan.domain.MaskedConfigResponse>(bytes.view_of())).ok()
+}
+
+pub fn fetch_profile(
+    base_url: str,
+    bearer_token: str,
+) -> Option<arahkan.domain.ProfileResponse> needs { arahkan.gateway.UpstreamTransport } {
+    let (status, bytes) = read_control_reply(base_url, "/api/v1/profile", .Get, bearer_token, "") ?? return .None
+    if status != 200 { return .None }
+    (try std.json.decode_bytes<arahkan.domain.ProfileResponse>(bytes.view_of())).ok()
+}
+
+pub fn dispatch_gateway_command(
+    base_url: str,
+    bearer_token: str,
+    cmd: arahkan.ui_shared.GatewayCommand,
+) -> Option<u16> needs { arahkan.gateway.UpstreamTransport } {
+    if cmd.path.is_empty() || cmd.method.is_empty() {
+        return .None
+    }
+    let (status, _) = read_control_reply(
+        base_url, cmd.path, method_from_str(cmd.method), bearer_token, cmd.body,
+    ) ?? return .None
+    .Some(status)
+}
+
+pub fn fetch_sse_events(
+    base_url: str,
+    bearer_token: str,
+    now_ms: u64,
+) -> Vec<arahkan.ui_shared.DashboardMsg> needs { arahkan.gateway.UpstreamTransport } {
+    let trimmed_base = base_url.trim_view()
+    let req = arahkan.gateway.UpstreamRequest {
+        method: .Get,
+        url: "$trimmed_base/api/v1/events",
+        headers: [arahkan.domain.HeaderPair { name: "Accept", value: "text/event-stream" }],
+        body: [],
+    }
+    let auth = arahkan.gateway.UpstreamAuth.bearer(
+        arahkan.domain.SecretBytes.from_str(bearer_token),
+    )
+    let stream = (try arahkan.gateway.UpstreamTransport.open(req, move auth)).ok() ?? return []
+    defer arahkan.gateway.UpstreamTransport.close(move stream)
+    if stream.head.status != 200 {
+        return []
+    }
+    let raw: Vec<u8> = []
+    let text = ""
+    loop {
+        let chunk_opt = (try arahkan.gateway.UpstreamTransport.read_chunk(mut stream)).ok() ?? break
+        let .Some(chunk) = chunk_opt else { break }
+        if chunk.len() > MAX_CONTROL_REPLY_BYTES - raw.len() {
+            break
+        }
+        for byte in chunk { raw.push(byte) }
+        let decoded = std.text.from_utf8_slice(raw.view_of()) ?? ""
+        text = decoded.replace("\r\n", "\n")
+        if (try text.find("\n\n")).is_ok() {
+            break
+        }
+    }
+    if text.is_empty() {
+        return []
+    }
+    let out: Vec<arahkan.ui_shared.DashboardMsg> = []
+    for part in text.split("\n\n") {
+        let trimmed = part.trim()
+        if trimmed.is_empty() { continue }
+        if parse_sse_frame(trimmed, now_ms) is .Some(msg) {
+            out.push(move msg)
+        }
+    }
+    out
+}
+
+pub fn sync_controller_from_gateway(
+    mut ctrl: arahkan.desktop_shell.DesktopController,
+    base_url: str,
+    bearer_token: str,
+    now_ms: u64,
+    now_sec: f32,
+) -> bool needs {
+    arahkan.gateway.UpstreamTransport,
+    arahkan.desktop_shell.NotchHost,
+    arahkan.desktop_shell.TrayHost,
+} {
+    if !fetch_control_health(base_url, bearer_token) {
+        ctrl.on_dashboard_msg(.ConnectionChanged(.Reconnecting, now_ms), now_sec)
+        return false
+    }
+    ctrl.on_dashboard_msg(.ConnectionChanged(.Connected, now_ms), now_sec)
+    let sse_msgs = fetch_sse_events(base_url, bearer_token, now_ms)
+    let got_snapshot = false
+    for msg in move sse_msgs {
+        if msg is .SnapshotReceived(_, _) {
+            got_snapshot = true
+        }
+        ctrl.on_dashboard_msg(move msg, now_sec)
+    }
+    if !got_snapshot {
+        if fetch_snapshot(base_url, bearer_token) is .Some(snap) {
+            ctrl.on_dashboard_msg(.SnapshotReceived(move snap, now_ms), now_sec)
+        }
+    }
+    if fetch_masked_config(base_url, bearer_token) is .Some(cfg) {
+        ctrl.on_dashboard_msg(.ConfigReceived(move cfg, now_ms), now_sec)
+    }
+    if fetch_profile(base_url, bearer_token) is .Some(profile) {
+        ctrl.on_dashboard_msg(.ProfileReceived(move profile), now_sec)
+    }
+    ctrl.sync_requested = false
+    true
+}
+
+priv fn parse_sse_seq(id: str) -> u64 {
+    let owned = id.trim()
+    if owned.is_empty() { return 0 }
+    let parts = owned.split("-")
+    if parts.is_empty() { return 0 }
+    (try std.num.parse_u64(parts[parts.len() - 1])).ok() ?? 0
+}
+
+// Parses one complete SSE frame (without trailing blank line) into a
+// DashboardMsg. Malformed frames return .None without trapping.
+pub fn parse_sse_frame(frame: str, now_ms: u64) -> Option<arahkan.ui_shared.DashboardMsg> {
+    let id = ""
+    let event = "message"
+    let data = ""
+    for line in frame.lines() {
+        let trimmed = line.trim_view()
+        if trimmed.starts_with(":") {
+            return .None
+        }
+        if trimmed.starts_with("id:") {
+            id = trimmed[3..].trim_view().to_owned()
+        } else if trimmed.starts_with("event:") {
+            event = trimmed[6..].trim_view().to_owned()
+        } else if trimmed.starts_with("data:") {
+            if !data.is_empty() { data.push("\n") }
+            data.push(trimmed[5..].trim_view())
+        }
+    }
+    if (event == "snapshot" || event == "quota.delta" || event == "quota.exhausted"
+        || event == "config.changed" || event == "profile.changed") && !data.is_empty() {
+        if (try std.json.decode<arahkan.quota.SnapshotV1>(data)).ok() is .Some(snap) {
+            return .Some(.SnapshotReceived(move snap, now_ms))
+        }
+    }
+    let seq = parse_sse_seq(id)
+    if seq > 0 {
+        return .Some(.GatewayEvent(seq, event, now_ms))
+    }
+    .None
+}

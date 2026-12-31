@@ -1,0 +1,60 @@
+namespace arahkan.desktop_shell
+
+// Canonical visual and motion constants locked by the Notch Bar prototype (#13).
+pub const MACOS_EXPANDED_TOP_CLEARANCE_PX: u32 = 38
+pub const GLASS_LIVE_DARK_OPACITY_PCT: u32 = 74
+pub const GLASS_LIVE_LIGHT_OPACITY_PCT: u32 = 78
+pub const GLASS_LIVE_BLUR_PX: u32 = 26
+pub const GLASS_RIM_PX: u32 = 1
+pub const AUTO_HIDE_EDGE_MIN_PX: u32 = 2
+pub const AUTO_HIDE_EDGE_MAX_PX: u32 = 3
+
+@derive(Eq, Show, std.Json)
+pub struct StatusTokens {
+    pub healthy: str
+    pub warning: str
+    pub critical: str
+    pub stale: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct NotchVisualTokens {
+    pub accent: str
+    pub status: StatusTokens
+    pub glass_opacity_pct: u32
+    pub blur_px: u32
+    pub rim_px: u32
+    pub numerals: str
+}
+
+pub fn notch_visual_tokens(dark: bool) -> NotchVisualTokens {
+    if dark {
+        NotchVisualTokens {
+            accent: "#38BDF8",
+            status: StatusTokens {
+                healthy: "#34D399",
+                warning: "#FBBF24",
+                critical: "#FB7185",
+                stale: "#94A3B8",
+            },
+            glass_opacity_pct: GLASS_LIVE_DARK_OPACITY_PCT,
+            blur_px: GLASS_LIVE_BLUR_PX,
+            rim_px: GLASS_RIM_PX,
+            numerals: "tabular-nums",
+        }
+    } else {
+        NotchVisualTokens {
+            accent: "#0284C7",
+            status: StatusTokens {
+                healthy: "#047857",
+                warning: "#B45309",
+                critical: "#BE123C",
+                stale: "#475569",
+            },
+            glass_opacity_pct: GLASS_LIVE_LIGHT_OPACITY_PCT,
+            blur_px: GLASS_LIVE_BLUR_PX,
+            rim_px: GLASS_RIM_PX,
+            numerals: "tabular-nums",
+        }
+    }
+}

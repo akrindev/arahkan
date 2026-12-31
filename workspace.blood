@@ -10,8 +10,10 @@ Workspace {
         "pkg/tls-ffi"
         "pkg/platform-security-desktop"
         "pkg/ui-shared"
+        "pkg/desktop-shell"
         "pkg/platform-android"
         "apps/daemon"
+        "apps/desktop"
         "apps/web"
     ]
     grants: [

@@ -1,0 +1,163 @@
+namespace arahkan.desktop_shell
+
+// Platform-neutral Notch Bar and system tray host seams (ADR 0005).
+// Linux desktops run NotchHost.Noop for Dashboard-only degradation; macOS
+// and Windows native adapters (#34, #35) implement these services.
+
+@derive(Show)
+pub struct NotchRenderFrame {
+    pub state: NotchState
+    pub layout: NotchLayout
+    pub material: SurfaceMaterial
+    pub spring: SpringPreset
+    pub tokens: NotchVisualTokens
+    pub placements: Vec<NotchPlacement>
+    pub pose: NotchGeometry
+    pub view: NotchViewModel
+    pub screen_capture_excluded: bool
+}
+
+@derive(Eq, Show)
+pub struct TrayMenuState {
+    pub dashboard_open: bool = false
+    pub active_profile: str = ""
+    pub available_profiles: Vec<str> = []
+    pub privacy_mode: bool = false
+    pub auto_hide: bool = false
+    pub paused: bool = false
+    pub manages_local_daemon: bool = false
+}
+
+@derive(Eq, Show)
+pub enum TrayAction {
+    OpenDashboard
+    ToggleNotch
+    SwitchProfile(str)
+    TogglePrivacyMode
+    ToggleAutoHide
+    SyncQuotas
+    TogglePaused
+    Quit
+}
+
+pub shareable service NotchHost default NotchHost.Noop {
+    fn supported() -> bool
+    fn apply_frame(frame: NotchRenderFrame)
+    fn hide_all()
+}
+
+pub layer NotchHost.Noop: NotchHost {
+    fn supported() -> bool { false }
+    fn apply_frame(_frame: NotchRenderFrame) {}
+    fn hide_all() {}
+}
+
+pub shareable service TrayHost default TrayHost.Noop {
+    fn supported() -> bool
+    fn sync_menu(state: TrayMenuState)
+    fn show_notification(title: str, body: str)
+}
+
+pub layer TrayHost.Noop: TrayHost {
+    fn supported() -> bool { false }
+    fn sync_menu(_state: TrayMenuState) {}
+    fn show_notification(_title: str, _body: str) {}
+}
+
+pub shareable service NotchHostCtrl {
+    fn frame_count() -> u64
+    fn hide_count() -> u64
+    fn last_frame() -> Option<NotchRenderFrame>
+}
+
+priv struct MemoryNotchState {
+    priv frame_count: u64 = 0
+    priv hide_count: u64 = 0
+    priv last_frame: Option<NotchRenderFrame> = .None
+}
+
+priv fn release_memory_notch(move state: std.sync.Shared<std.sync.Mutex<MemoryNotchState>>) {
+    std.sync.Shared.release_mutex<MemoryNotchState>(move state)
+}
+
+pub layer NotchHost.Memory(): NotchHost, NotchHostCtrl {
+    let store: std.sync.Shared<std.sync.Mutex<MemoryNotchState>> = std.sync.Shared.new_mutex(MemoryNotchState {})
+    defer release_memory_notch(move store)
+
+    fn supported() -> bool { true }
+
+    fn apply_frame(frame: NotchRenderFrame) {
+        let copy = frame.clone()
+        std.sync.Shared.with_mutex<MemoryNotchState, ()>(store, { mut st =>
+            st.frame_count += 1
+            st.last_frame = .Some(move copy)
+        })
+    }
+
+    fn hide_all() {
+        std.sync.Shared.with_mutex<MemoryNotchState, ()>(store, { mut st =>
+            st.hide_count += 1
+        })
+    }
+
+    fn frame_count() -> u64 {
+        std.sync.Shared.with_mutex<MemoryNotchState, u64>(store, { st => st.frame_count })
+    }
+
+    fn hide_count() -> u64 {
+        std.sync.Shared.with_mutex<MemoryNotchState, u64>(store, { st => st.hide_count })
+    }
+
+    fn last_frame() -> Option<NotchRenderFrame> {
+        std.sync.Shared.with_mutex<MemoryNotchState, Option<NotchRenderFrame>>(store, { st => st.last_frame.clone() })
+    }
+}
+
+pub shareable service TrayHostCtrl {
+    fn menu_updates() -> u64
+    fn last_menu() -> Option<TrayMenuState>
+    fn notifications() -> Vec<(str, str)>
+}
+
+priv struct MemoryTrayState {
+    priv menu_updates: u64 = 0
+    priv last_menu: Option<TrayMenuState> = .None
+    priv notifications: Vec<(str, str)> = []
+}
+
+priv fn release_memory_tray(move state: std.sync.Shared<std.sync.Mutex<MemoryTrayState>>) {
+    std.sync.Shared.release_mutex<MemoryTrayState>(move state)
+}
+
+pub layer TrayHost.Memory(): TrayHost, TrayHostCtrl {
+    let store: std.sync.Shared<std.sync.Mutex<MemoryTrayState>> = std.sync.Shared.new_mutex(MemoryTrayState {})
+    defer release_memory_tray(move store)
+
+    fn supported() -> bool { true }
+
+    fn sync_menu(state: TrayMenuState) {
+        let copy = state.clone()
+        std.sync.Shared.with_mutex<MemoryTrayState, ()>(store, { mut st =>
+            st.menu_updates += 1
+            st.last_menu = .Some(move copy)
+        })
+    }
+
+    fn show_notification(title: str, body: str) {
+        std.sync.Shared.with_mutex<MemoryTrayState, ()>(store, { mut st =>
+            st.notifications.push((title.clone(), body.clone()))
+        })
+    }
+
+    fn menu_updates() -> u64 {
+        std.sync.Shared.with_mutex<MemoryTrayState, u64>(store, { st => st.menu_updates })
+    }
+
+    fn last_menu() -> Option<TrayMenuState> {
+        std.sync.Shared.with_mutex<MemoryTrayState, Option<TrayMenuState>>(store, { st => st.last_menu.clone() })
+    }
+
+    fn notifications() -> Vec<(str, str)> {
+        std.sync.Shared.with_mutex<MemoryTrayState, Vec<(str, str)>>(store, { st => st.notifications.clone() })
+    }
+}

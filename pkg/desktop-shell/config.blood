@@ -1,0 +1,497 @@
+namespace arahkan.desktop_shell
+
+// Machine-local Desktop and Notch Bar preferences persisted in desktop.toml,
+// independent of Gateway routing configuration in arahkan.toml (ADR 0005).
+
+@derive(Eq, Show)
+pub struct DesktopConfigError {
+    pub path: str
+    pub message: str
+    pub line: u64 = 0
+    pub col: u64 = 0
+}
+
+priv fn config_err(path: str, message: str) -> DesktopConfigError {
+    DesktopConfigError { path: path.clone(), message: message.clone() }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum NotchLayout {
+    DynamicIslandDock
+    TelemetrySplitWing
+    RadialRingPod
+}
+
+pub fn NotchLayout.wire_name(layout: NotchLayout) -> str {
+    match layout {
+        .DynamicIslandDock => "DynamicIslandDock"
+        .TelemetrySplitWing => "TelemetrySplitWing"
+        .RadialRingPod => "RadialRingPod"
+    }
+}
+
+pub fn parse_notch_layout(raw: str) -> Option<NotchLayout> {
+    match raw {
+        "DynamicIslandDock" => .Some(.DynamicIslandDock)
+        "TelemetrySplitWing" => .Some(.TelemetrySplitWing)
+        "RadialRingPod" => .Some(.RadialRingPod)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum NotchAnchor {
+    TopNotch
+    TopCenter
+    TopLeft
+    TopRight
+    BottomCenter
+    LeftEdge
+    RightEdge
+}
+
+pub fn NotchAnchor.wire_name(anchor: NotchAnchor) -> str {
+    match anchor {
+        .TopNotch => "TopNotch"
+        .TopCenter => "TopCenter"
+        .TopLeft => "TopLeft"
+        .TopRight => "TopRight"
+        .BottomCenter => "BottomCenter"
+        .LeftEdge => "LeftEdge"
+        .RightEdge => "RightEdge"
+    }
+}
+
+pub fn parse_notch_anchor(raw: str) -> Option<NotchAnchor> {
+    match raw {
+        "TopNotch" => .Some(.TopNotch)
+        "TopCenter" => .Some(.TopCenter)
+        "TopLeft" => .Some(.TopLeft)
+        "TopRight" => .Some(.TopRight)
+        "BottomCenter" => .Some(.BottomCenter)
+        "LeftEdge" => .Some(.LeftEdge)
+        "RightEdge" => .Some(.RightEdge)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum MonitorMode {
+    PrimaryOnly
+    FollowPointer
+    AllMonitors
+    Allowlist
+}
+
+pub fn MonitorMode.wire_name(mode: MonitorMode) -> str {
+    match mode {
+        .PrimaryOnly => "PrimaryOnly"
+        .FollowPointer => "FollowPointer"
+        .AllMonitors => "AllMonitors"
+        .Allowlist => "Allowlist"
+    }
+}
+
+pub fn parse_monitor_mode(raw: str) -> Option<MonitorMode> {
+    match raw {
+        "PrimaryOnly" => .Some(.PrimaryOnly)
+        "FollowPointer" => .Some(.FollowPointer)
+        "AllMonitors" => .Some(.AllMonitors)
+        "Allowlist" => .Some(.Allowlist)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SurfaceMaterial {
+    GlassLive
+    GlassSubtle
+    Solid
+}
+
+pub fn SurfaceMaterial.wire_name(material: SurfaceMaterial) -> str {
+    match material {
+        .GlassLive => "GlassLive"
+        .GlassSubtle => "GlassSubtle"
+        .Solid => "Solid"
+    }
+}
+
+pub fn parse_surface_material(raw: str) -> Option<SurfaceMaterial> {
+    match raw {
+        "GlassLive" => .Some(.GlassLive)
+        "GlassSubtle" => .Some(.GlassSubtle)
+        "Solid" => .Some(.Solid)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DesktopTheme {
+    System
+    Dark
+    Light
+}
+
+pub fn DesktopTheme.wire_name(theme: DesktopTheme) -> str {
+    match theme {
+        .System => "System"
+        .Dark => "Dark"
+        .Light => "Light"
+    }
+}
+
+pub fn parse_desktop_theme(raw: str) -> Option<DesktopTheme> {
+    match raw {
+        "System" => .Some(.System)
+        "Dark" => .Some(.Dark)
+        "Light" => .Some(.Light)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SpringPreset {
+    Snappy
+    Smooth
+    Gentle
+    Reduced
+}
+
+pub fn SpringPreset.wire_name(preset: SpringPreset) -> str {
+    match preset {
+        .Snappy => "snappy"
+        .Smooth => "smooth"
+        .Gentle => "gentle"
+        .Reduced => "reduced"
+    }
+}
+
+pub fn parse_spring_preset(raw: str) -> Option<SpringPreset> {
+    match raw {
+        "snappy" => .Some(.Snappy)
+        "smooth" => .Some(.Smooth)
+        "gentle" => .Some(.Gentle)
+        "reduced" => .Some(.Reduced)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum VisibilityMode {
+    AlwaysVisible
+    AutoHide
+}
+
+pub fn VisibilityMode.wire_name(mode: VisibilityMode) -> str {
+    match mode {
+        .AlwaysVisible => "AlwaysVisible"
+        .AutoHide => "AutoHide"
+    }
+}
+
+pub fn parse_visibility_mode(raw: str) -> Option<VisibilityMode> {
+    match raw {
+        "AlwaysVisible" => .Some(.AlwaysVisible)
+        "AutoHide" => .Some(.AutoHide)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ExpandTrigger {
+    HoverAndClick
+    ClickOnly
+}
+
+pub fn ExpandTrigger.wire_name(trigger: ExpandTrigger) -> str {
+    match trigger {
+        .HoverAndClick => "HoverAndClick"
+        .ClickOnly => "ClickOnly"
+    }
+}
+
+pub fn parse_expand_trigger(raw: str) -> Option<ExpandTrigger> {
+    match raw {
+        "HoverAndClick" => .Some(.HoverAndClick)
+        "ClickOnly" => .Some(.ClickOnly)
+        _ => .None
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct NotchBarConfig {
+    pub enabled: bool = true
+    pub layout: NotchLayout = .DynamicIslandDock
+    pub anchor: NotchAnchor = .TopNotch
+    pub offset_x: i32 = 0
+    pub offset_y: i32 = 0
+    pub monitor_mode: MonitorMode = .PrimaryOnly
+    pub monitor_allowlist: Vec<str> = []
+    pub material: SurfaceMaterial = .GlassLive
+    pub theme: DesktopTheme = .System
+    pub spring: SpringPreset = .Smooth
+    pub visibility: VisibilityMode = .AlwaysVisible
+    pub auto_hide_edge_px: u32 = AUTO_HIDE_EDGE_MAX_PX
+    pub trigger: ExpandTrigger = .HoverAndClick
+    pub privacy_mode: bool = false
+    pub respect_reduced_motion: bool = true
+    pub respect_reduced_transparency: bool = true
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DesktopPreferences {
+    pub autostart: bool = false
+    pub keep_local_daemon_on_quit: bool = false
+    pub auto_start_local_daemon: bool = true
+    pub active_target_id: Option<str> = .None
+    pub dashboard_width: u32 = 1200
+    pub dashboard_height: u32 = 760
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DesktopConfig {
+    pub notch_bar: NotchBarConfig = NotchBarConfig {}
+    pub desktop: DesktopPreferences = DesktopPreferences {}
+}
+
+pub fn DesktopConfig.default() -> DesktopConfig {
+    DesktopConfig {}
+}
+
+priv fn reject_unknown_keys(table: toml.Value, allowed: [str], path: str) fails { DesktopConfigError } {
+    match table {
+        .Table { entries } => {
+            for entry in entries {
+                let known = for ok in allowed {
+                    if entry.key == ok {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !known {
+                    let kpath = if path.is_empty() { entry.key.clone() } else { "$path.${entry.key}" }
+                    fail config_err(kpath, "unknown desktop.toml key '${entry.key}'")
+                }
+            }
+        }
+        _ => fail config_err(path, "expected TOML table")
+    }
+}
+
+priv fn opt_bool(table: toml.Value, key: str, fallback: bool, path: str) -> bool fails { DesktopConfigError } {
+    let .Some(val) = table.get(key) else { return fallback }
+    match val {
+        .Bool { v } => v
+        _ => fail config_err(path, "expected boolean value")
+    }
+}
+
+priv fn opt_str(table: toml.Value, key: str, path: str) -> Option<str> fails { DesktopConfigError } {
+    let .Some(val) = table.get(key) else { return .None }
+    match val {
+        .Str { v } => .Some(v)
+        _ => fail config_err(path, "expected string value")
+    }
+}
+
+priv fn opt_i64(table: toml.Value, key: str, fallback: i64, path: str) -> i64 fails { DesktopConfigError } {
+    let .Some(val) = table.get(key) else { return fallback }
+    match val {
+        .Int { v } => v
+        _ => fail config_err(path, "expected integer value")
+    }
+}
+
+priv fn opt_str_list(table: toml.Value, key: str, path: str) -> Vec<str> fails { DesktopConfigError } {
+    let .Some(val) = table.get(key) else { return [] }
+    let .Array { items } = val else { fail config_err(path, "expected array of strings") }
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+    for item in items {
+        let .Str { v } = item else { fail config_err(path, "expected string entry") }
+        if v.trim_view().is_empty() || !seen.insert(v.clone()) {
+            fail config_err(path, "entries must be non-empty and unique")
+        }
+        out.push(v.clone())
+    }
+    out
+}
+
+pub fn parse_desktop_config(text: str) -> DesktopConfig fails { DesktopConfigError } {
+    let doc = try {
+        toml.parse(text)?
+    } catch {
+        toml.Error { line, col, msg, .. } => {
+            fail DesktopConfigError { path: "desktop.toml", message: msg, line, col }
+        }
+    }
+    reject_unknown_keys(doc, ["notch_bar", "desktop"], "")?
+    let cfg = DesktopConfig.default()
+    if doc.get("notch_bar") is .Some(nb_val) {
+        reject_unknown_keys(
+            nb_val,
+            [
+                "enabled",
+                "layout",
+                "anchor",
+                "offset_x",
+                "offset_y",
+                "monitor_mode",
+                "monitor_allowlist",
+                "material",
+                "theme",
+                "spring",
+                "visibility",
+                "auto_hide_edge_px",
+                "trigger",
+                "privacy_mode",
+                "respect_reduced_motion",
+                "respect_reduced_transparency",
+            ],
+            "notch_bar",
+        )?
+        cfg.notch_bar.enabled = opt_bool(nb_val, "enabled", true, "notch_bar.enabled")?
+        if opt_str(nb_val, "layout", "notch_bar.layout")? is .Some(raw) {
+            cfg.notch_bar.layout = parse_notch_layout(raw) ?? fail config_err(
+                "notch_bar.layout", "unsupported layout '$raw'",
+            )
+        }
+        if opt_str(nb_val, "anchor", "notch_bar.anchor")? is .Some(raw) {
+            cfg.notch_bar.anchor = parse_notch_anchor(raw) ?? fail config_err(
+                "notch_bar.anchor", "unsupported anchor '$raw'",
+            )
+        }
+        let ox = opt_i64(nb_val, "offset_x", 0, "notch_bar.offset_x")?
+        let oy = opt_i64(nb_val, "offset_y", 0, "notch_bar.offset_y")?
+        if ox < -2000 || ox > 2000 {
+            fail config_err("notch_bar.offset_x", "offset_x must be between -2000 and 2000")
+        }
+        if oy < -2000 || oy > 2000 {
+            fail config_err("notch_bar.offset_y", "offset_y must be between -2000 and 2000")
+        }
+        cfg.notch_bar.offset_x = ox.to_i32()
+        cfg.notch_bar.offset_y = oy.to_i32()
+        if opt_str(nb_val, "monitor_mode", "notch_bar.monitor_mode")? is .Some(raw) {
+            cfg.notch_bar.monitor_mode = parse_monitor_mode(raw) ?? fail config_err(
+                "notch_bar.monitor_mode", "unsupported monitor_mode '$raw'",
+            )
+        }
+        cfg.notch_bar.monitor_allowlist = opt_str_list(nb_val, "monitor_allowlist", "notch_bar.monitor_allowlist")?
+        if opt_str(nb_val, "material", "notch_bar.material")? is .Some(raw) {
+            cfg.notch_bar.material = parse_surface_material(raw) ?? fail config_err(
+                "notch_bar.material", "unsupported material '$raw'",
+            )
+        }
+        if opt_str(nb_val, "theme", "notch_bar.theme")? is .Some(raw) {
+            cfg.notch_bar.theme = parse_desktop_theme(raw) ?? fail config_err(
+                "notch_bar.theme", "unsupported theme '$raw'",
+            )
+        }
+        if opt_str(nb_val, "spring", "notch_bar.spring")? is .Some(raw) {
+            cfg.notch_bar.spring = parse_spring_preset(raw) ?? fail config_err(
+                "notch_bar.spring", "unsupported spring preset '$raw'",
+            )
+        }
+        if opt_str(nb_val, "visibility", "notch_bar.visibility")? is .Some(raw) {
+            cfg.notch_bar.visibility = parse_visibility_mode(raw) ?? fail config_err(
+                "notch_bar.visibility", "unsupported visibility '$raw'",
+            )
+        }
+        let edge_px = opt_i64(nb_val, "auto_hide_edge_px", AUTO_HIDE_EDGE_MAX_PX.to_i64(), "notch_bar.auto_hide_edge_px")?
+        if edge_px < AUTO_HIDE_EDGE_MIN_PX.to_i64() || edge_px > AUTO_HIDE_EDGE_MAX_PX.to_i64() {
+            fail config_err("notch_bar.auto_hide_edge_px", "auto_hide_edge_px must be 2 or 3")
+        }
+        cfg.notch_bar.auto_hide_edge_px = edge_px.to_u32()
+        if opt_str(nb_val, "trigger", "notch_bar.trigger")? is .Some(raw) {
+            cfg.notch_bar.trigger = parse_expand_trigger(raw) ?? fail config_err(
+                "notch_bar.trigger", "unsupported trigger '$raw'",
+            )
+        }
+        cfg.notch_bar.privacy_mode = opt_bool(nb_val, "privacy_mode", false, "notch_bar.privacy_mode")?
+        cfg.notch_bar.respect_reduced_motion = opt_bool(nb_val, "respect_reduced_motion", true, "notch_bar.respect_reduced_motion")?
+        cfg.notch_bar.respect_reduced_transparency = opt_bool(nb_val, "respect_reduced_transparency", true, "notch_bar.respect_reduced_transparency")?
+    }
+    if doc.get("desktop") is .Some(dt_val) {
+        reject_unknown_keys(
+            dt_val,
+            [
+                "autostart",
+                "keep_local_daemon_on_quit",
+                "auto_start_local_daemon",
+                "active_target_id",
+                "dashboard_width",
+                "dashboard_height",
+            ],
+            "desktop",
+        )?
+        cfg.desktop.autostart = opt_bool(dt_val, "autostart", false, "desktop.autostart")?
+        cfg.desktop.keep_local_daemon_on_quit = opt_bool(dt_val, "keep_local_daemon_on_quit", false, "desktop.keep_local_daemon_on_quit")?
+        cfg.desktop.auto_start_local_daemon = opt_bool(dt_val, "auto_start_local_daemon", true, "desktop.auto_start_local_daemon")?
+        if opt_str(dt_val, "active_target_id", "desktop.active_target_id")? is .Some(target_id) {
+            if target_id.trim_view().is_empty() {
+                fail config_err("desktop.active_target_id", "active_target_id must not be empty")
+            }
+            cfg.desktop.active_target_id = .Some(target_id)
+        }
+        let w = opt_i64(dt_val, "dashboard_width", 1200, "desktop.dashboard_width")?
+        let h = opt_i64(dt_val, "dashboard_height", 760, "desktop.dashboard_height")?
+        if w < 320 || w > 7680 {
+            fail config_err("desktop.dashboard_width", "dashboard_width must be between 320 and 7680")
+        }
+        if h < 320 || h > 7680 {
+            fail config_err("desktop.dashboard_height", "dashboard_height must be between 320 and 7680")
+        }
+        cfg.desktop.dashboard_width = w.to_u32()
+        cfg.desktop.dashboard_height = h.to_u32()
+    }
+    cfg
+}
+
+pub fn serialize_desktop_config(config: DesktopConfig) -> str {
+    let nb = config.notch_bar
+    let dt = config.desktop
+    let out = std.bytes.Bytes.new()
+    out.push_str("[notch_bar]\n")
+    out.push_str("enabled = ${nb.enabled}\n")
+    out.push_str("layout = ")
+    toml.write_toml_basic_str(mut out, nb.layout.wire_name())
+    out.push_str("\nanchor = ")
+    toml.write_toml_basic_str(mut out, nb.anchor.wire_name())
+    out.push_str("\noffset_x = ${nb.offset_x}\n")
+    out.push_str("offset_y = ${nb.offset_y}\n")
+    out.push_str("monitor_mode = ")
+    toml.write_toml_basic_str(mut out, nb.monitor_mode.wire_name())
+    out.push_str("\nmonitor_allowlist = [")
+    for i in 0..nb.monitor_allowlist.len() {
+        if i > 0 { out.push_str(", ") }
+        toml.write_toml_basic_str(mut out, nb.monitor_allowlist[i])
+    }
+    out.push_str("]\nmaterial = ")
+    toml.write_toml_basic_str(mut out, nb.material.wire_name())
+    out.push_str("\ntheme = ")
+    toml.write_toml_basic_str(mut out, nb.theme.wire_name())
+    out.push_str("\nspring = ")
+    toml.write_toml_basic_str(mut out, nb.spring.wire_name())
+    out.push_str("\nvisibility = ")
+    toml.write_toml_basic_str(mut out, nb.visibility.wire_name())
+    out.push_str("\nauto_hide_edge_px = ${nb.auto_hide_edge_px}\n")
+    out.push_str("trigger = ")
+    toml.write_toml_basic_str(mut out, nb.trigger.wire_name())
+    out.push_str("\nprivacy_mode = ${nb.privacy_mode}\n")
+    out.push_str("respect_reduced_motion = ${nb.respect_reduced_motion}\n")
+    out.push_str("respect_reduced_transparency = ${nb.respect_reduced_transparency}\n")
+    out.push_str("\n[desktop]\n")
+    out.push_str("autostart = ${dt.autostart}\n")
+    out.push_str("keep_local_daemon_on_quit = ${dt.keep_local_daemon_on_quit}\n")
+    out.push_str("auto_start_local_daemon = ${dt.auto_start_local_daemon}\n")
+    if dt.active_target_id is .Some(target_id) {
+        out.push_str("active_target_id = ")
+        toml.write_toml_basic_str(mut out, target_id)
+        out.push_str("\n")
+    }
+    out.push_str("dashboard_width = ${dt.dashboard_width}\n")
+    out.push_str("dashboard_height = ${dt.dashboard_height}\n")
+    out.to_str() ?? ""
+}

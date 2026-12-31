@@ -1,0 +1,280 @@
+namespace arahkan.desktop
+
+// Process-isolated Gateway lifecycle management (ADR 0005). Attaches to an
+// already-running local Gateway (External), spawns a sibling arahkan-daemon
+// process (ManagedByDesktop), or connects to a saved remote Gateway Target
+// (RemoteTarget). Explicit Quit stops only a Desktop-managed local daemon
+// unless keep_local_daemon_on_quit is enabled.
+
+@derive(Eq, Show)
+pub enum DesktopLaunchError {
+    DaemonBinaryMissing
+    SpawnFailed { message: str }
+    StartupTimedOut
+    TargetNotFound { target_id: str }
+    SecretUnavailable { target_id: str }
+    InvalidTargetUrl
+}
+
+pub struct DesktopConnection {
+    pub base_url: str
+    pub bearer_token: str
+    pub ownership: arahkan.desktop_shell.DaemonOwnership
+}
+
+pub fn DesktopConnection.zeroize(move conn: DesktopConnection) {
+    arahkan.gateway.zeroize_oauth_text(move conn.bearer_token)
+}
+
+pub service DaemonLauncher default DaemonLauncher.Process {
+    fn find_daemon_binary() -> Option<str>
+    fn spawn_daemon(binary: str, config_path: Option<str>, runtime_path: str) -> u64 fails { DesktopLaunchError }
+    fn wait_poll_interval()
+    fn stop_daemon(pid: u64)
+}
+
+pub layer DaemonLauncher.Process: DaemonLauncher needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    fn find_daemon_binary() -> Option<str> {
+        if std.sys.Env.var("ARAHKAN_DAEMON_BIN") is .Some(explicit) {
+            let trimmed = explicit.trim()
+            if !trimmed.is_empty() && ((try std.sys.Fs.exists(trimmed)).ok() ?? false) {
+                return .Some(trimmed)
+            }
+        }
+        let exe_name = if std.os.target() is .Windows { "arahkan-daemon.exe" } else { "arahkan-daemon" }
+        let argv0 = match std.os.argv0_bytes() {
+            .Some(bytes) => bytes.to_str() ?? ""
+            .None => ""
+        }
+        let normalized = argv0.replace("\\", "/")
+        if (try normalized.find("/")).is_ok() {
+            let dir = match (try std.path.parent(normalized)).ok() {
+                .Some(parent) if !parent.is_empty() => parent
+                _ => "."
+            }
+            let sibling = std.path.normalize(std.path.join(dir, exe_name))
+            if (try std.sys.Fs.exists(sibling)).ok() ?? false {
+                return .Some(sibling)
+            }
+        }
+        .None
+    }
+
+    fn spawn_daemon(binary: str, config_path: Option<str>, runtime_path: str) -> u64 fails { DesktopLaunchError } {
+        let cmd = std.sys.command(binary)
+        if config_path is .Some(cfg) && !cfg.trim_view().is_empty() {
+            std.sys.arg(mut cmd, "--config")
+            std.sys.arg(mut cmd, cfg)
+        }
+        let trimmed_rt = runtime_path.trim_view()
+        let current_rt = std.sys.Env.var("ARAHKAN_RUNTIME_PATH") ?? ""
+        if !trimmed_rt.is_empty() && trimmed_rt != current_rt.trim_view() {
+            let entries: Vec<str> = []
+            for entry in std.sys.Env.vars_bytes() {
+                let key = entry.key.to_str() ?? ""
+                if !key.is_empty() && std.text.ascii_upper_str(key) != "ARAHKAN_RUNTIME_PATH" {
+                    let val = entry.value.to_str() ?? ""
+                    entries.push("$key=$val")
+                }
+            }
+            entries.push("ARAHKAN_RUNTIME_PATH=$trimmed_rt")
+            cmd.env = .Some(move entries)
+        }
+        let opts = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Null,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: true,
+        }
+        let child = std.sys.spawn_io(cmd, opts) catch {
+            err => fail .SpawnFailed { message: "$err" }
+        }
+        match std.sys.IoChild.detach(move child) {
+            .Ok(pid) => pid.to_u64()
+            .Err(std.sys.IoDetachError { child: failed_child, error }) => {
+                let message = "detach failed: $error"
+                std.sys.IoChild.abort(move failed_child)
+                fail .SpawnFailed { message }
+            }
+        }
+    }
+
+    fn wait_poll_interval() {
+        std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000 })
+    }
+
+    fn stop_daemon(pid: u64) {
+        if pid == 0 { return }
+        let cmd = if std.os.target() is .Windows {
+            let c = std.sys.command("taskkill")
+            std.sys.arg(mut c, "/PID")
+            std.sys.arg(mut c, "$pid")
+            std.sys.arg(mut c, "/T")
+            std.sys.arg(mut c, "/F")
+            move c
+        } else {
+            let c = std.sys.command("kill")
+            std.sys.arg(mut c, "-TERM")
+            std.sys.arg(mut c, "$pid")
+            move c
+        }
+        cmd.timeout_ns = 5_000_000_000
+        let _ = std.sys.Process.run_status(cmd) catch {
+            std.sys.IoError { .. } => return
+        }
+    }
+}
+
+pub service DaemonLauncherCtrl {
+    fn spawned_count() -> u64
+    fn stopped_pids() -> Vec<u64>
+}
+
+priv struct MemoryLauncherState {
+    priv binary: Option<str>
+    priv next_pid: u64
+    priv spawned_count: u64 = 0
+    priv stopped_pids: Vec<u64> = []
+}
+
+priv fn release_memory_launcher(move state: std.sync.Shared<std.sync.Mutex<MemoryLauncherState>>) {
+    std.sync.Shared.release_mutex<MemoryLauncherState>(move state)
+}
+
+priv fn new_memory_launcher_state(
+    binary: Option<str>,
+    start_pid: u64,
+) -> std.sync.Shared<std.sync.Mutex<MemoryLauncherState>> {
+    std.sync.Shared.new_mutex(MemoryLauncherState { binary: binary.clone(), next_pid: start_pid })
+}
+
+pub layer DaemonLauncher.Memory(binary: Option<str>, start_pid: u64): DaemonLauncher, DaemonLauncherCtrl {
+    let store: std.sync.Shared<std.sync.Mutex<MemoryLauncherState>> = new_memory_launcher_state(binary, start_pid)
+    defer release_memory_launcher(move store)
+
+    fn find_daemon_binary() -> Option<str> {
+        std.sync.Shared.with_mutex<MemoryLauncherState, Option<str>>(store, { st => st.binary.clone() })
+    }
+
+    fn spawn_daemon(_binary: str, _config_path: Option<str>, _runtime_path: str) -> u64 fails { DesktopLaunchError } {
+        std.sync.Shared.with_mutex<MemoryLauncherState, u64>(store, { mut st =>
+            let pid = st.next_pid
+            st.next_pid += 1
+            st.spawned_count += 1
+            pid
+        })
+    }
+
+    fn wait_poll_interval() {}
+
+    fn stop_daemon(pid: u64) {
+        std.sync.Shared.with_mutex<MemoryLauncherState, ()>(store, { mut st =>
+            st.stopped_pids.push(pid)
+        })
+    }
+
+    fn spawned_count() -> u64 {
+        std.sync.Shared.with_mutex<MemoryLauncherState, u64>(store, { st => st.spawned_count })
+    }
+
+    fn stopped_pids() -> Vec<u64> {
+        std.sync.Shared.with_mutex<MemoryLauncherState, Vec<u64>>(store, { st => st.stopped_pids.clone() })
+    }
+}
+
+pub fn apply_quit_action(action: arahkan.desktop_shell.QuitAction) needs { DaemonLauncher } {
+    match action {
+        .StopManagedDaemon { pid } => DaemonLauncher.stop_daemon(pid)
+        .KeepDaemonRunning => ()
+    }
+}
+
+priv fn try_attach_local(runtime_path: str) -> Option<DesktopConnection> needs {
+    std.sys.Fs,
+    arahkan.gateway.RuntimeFileAcl,
+    arahkan.gateway.UpstreamTransport,
+} {
+    let discovery = (try arahkan.gateway.load_runtime_discovery(runtime_path)).ok() ?? return .None
+    let base_url = if !discovery.control_url.trim_view().is_empty() {
+        discovery.control_url.trim_view().to_owned()
+    } else {
+        "http://127.0.0.1:${discovery.port}"
+    }
+    let healthy = fetch_control_health(base_url, discovery.admin_token)
+    if !healthy {
+        arahkan.gateway.zeroize_oauth_text(move discovery.admin_token)
+        return .None
+    }
+    .Some(DesktopConnection {
+        base_url,
+        bearer_token: move discovery.admin_token,
+        ownership: .External,
+    })
+}
+
+pub fn connect_remote_target(target_id: str) -> DesktopConnection needs {
+    arahkan.gateway.GatewayTargetStore,
+    arahkan.gateway.SecretStore,
+} fails { DesktopLaunchError } {
+    let .Some(target) = arahkan.gateway.GatewayTargetStore.get(target_id) else {
+        fail .TargetNotFound { target_id: target_id.clone() }
+    }
+    if (try arahkan.domain.GatewayTarget.validate(target)).is_err() {
+        fail .InvalidTargetUrl
+    }
+    let secret = arahkan.gateway.SecretStore.get(target.credential_secret_ref) catch {
+        _ => fail .SecretUnavailable { target_id: target_id.clone() }
+    }
+    let token = (try arahkan.domain.SecretBytes.to_str(secret)).ok() ?? ""
+    if token.is_empty() {
+        arahkan.domain.SecretBytes.zeroize(move secret)
+        fail .SecretUnavailable { target_id: target_id.clone() }
+    }
+    let owned = token.clone()
+    arahkan.domain.SecretBytes.zeroize(move secret)
+    DesktopConnection {
+        base_url: target.base_url.trim_view().to_owned(),
+        bearer_token: owned,
+        ownership: .RemoteTarget { target_id: target.id.clone() },
+    }
+}
+
+pub fn connect_local_gateway(
+    runtime_path: str,
+    config_path: Option<str>,
+    auto_start: bool,
+    max_attempts: u64,
+) -> DesktopConnection needs {
+    std.sys.Fs,
+    arahkan.gateway.RuntimeFileAcl,
+    arahkan.gateway.UpstreamTransport,
+    DaemonLauncher,
+} fails { DesktopLaunchError } {
+    if try_attach_local(runtime_path) is .Some(existing) {
+        return move existing
+    }
+    if !auto_start {
+        fail .StartupTimedOut
+    }
+    let .Some(binary) = DaemonLauncher.find_daemon_binary() else {
+        fail .DaemonBinaryMissing
+    }
+    let pid = DaemonLauncher.spawn_daemon(binary, config_path, runtime_path)?
+    let attempts = if max_attempts == 0 { 1u64 } else { max_attempts }
+    for attempt in 0..attempts {
+        if try_attach_local(runtime_path) is .Some(attached) {
+            return DesktopConnection {
+                base_url: attached.base_url,
+                bearer_token: attached.bearer_token,
+                ownership: .ManagedByDesktop { pid },
+            }
+        }
+        if attempt + 1 < attempts {
+            DaemonLauncher.wait_poll_interval()
+        }
+    }
+    DaemonLauncher.stop_daemon(pid)
+    fail .StartupTimedOut
+}
