@@ -45,25 +45,55 @@ const assert = require("node:assert");
 
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
+  let trapped = false;
   const call = (fn, payload) => {
+    if (trapped) throw new Error("surface.wasm instance is retired after a trap");
     const input = encoder.encode(JSON.stringify(payload));
-    const inPtr = instance.exports.blood_alloc(input.length, 16) >>> 0;
-    new Uint8Array(instance.exports.memory.buffer, inPtr, input.length).set(input);
+    let inPtr;
+    try {
+      inPtr = instance.exports.blood_alloc(input.length, 16) >>> 0;
+    } catch (error) {
+      trapped = true;
+      throw error;
+    }
+    if (!inPtr) throw new Error("blood_alloc failed");
     let cap = 65536;
     try {
+      new Uint8Array(instance.exports.memory.buffer, inPtr, input.length).set(input);
       for (;;) {
-        const outPtr = instance.exports.blood_alloc(cap, 16) >>> 0;
+        const allocCap = cap;
+        let outPtr;
         try {
-          const written = instance.exports[fn](inPtr, input.length, outPtr, cap) >>> 0;
-          if (written > cap) { cap = written; continue; }
+          outPtr = instance.exports.blood_alloc(allocCap, 16) >>> 0;
+        } catch (error) {
+          trapped = true;
+          throw error;
+        }
+        if (!outPtr) throw new Error("blood_alloc failed");
+        try {
+          let written;
+          try {
+            written = instance.exports[fn](inPtr, input.length, outPtr, allocCap) >>> 0;
+          } catch (error) {
+            trapped = true;
+            throw error;
+          }
+          if (written > allocCap) { cap = written; continue; }
           return JSON.parse(decoder.decode(
             new Uint8Array(instance.exports.memory.buffer, outPtr, written)));
         } finally {
-          instance.exports.blood_free(outPtr, cap);
+          if (!trapped) {
+            try {
+              instance.exports.blood_free(outPtr, allocCap);
+            } catch (error) {
+              trapped = true;
+              throw error;
+            }
+          }
         }
       }
     } finally {
-      instance.exports.blood_free(inPtr, input.length);
+      if (!trapped) instance.exports.blood_free(inPtr, input.length);
     }
   };
 
