@@ -1,5 +1,48 @@
 # Changelog
 
+## [0.1.0](https://github.com/akrindev/arahkan/compare/v0.1.0-alpha.0...v0.1.0) (2026-12-31)
+
+
+### Features
+
+* **config:** switches starter model to gpt-6-luna ([#48](https://github.com/akrindev/arahkan/issues/48)) ([f9b3fec](https://github.com/akrindev/arahkan/commit/f9b3fec9550ccdb638a8d280493a0c4cd84c98b6))
+* **dashboard:** adds the shared Dashboard and Web WASM host ([#51](https://github.com/akrindev/arahkan/issues/51)) ([0e06bd8](https://github.com/akrindev/arahkan/commit/0e06bd8bd878c35337b6df2ccf5259ed9590e5de))
+* **desktop:** adds process-isolated Desktop shell, desktop.toml, and Dashboard ([#54](https://github.com/akrindev/arahkan/issues/54)) ([05e4b16](https://github.com/akrindev/arahkan/commit/05e4b165b3d400ea19adc4575d99056f6e305b08))
+* **gateway:** adds arahkan.toml config loader and OpenAI streaming pass-through ([#38](https://github.com/akrindev/arahkan/issues/38)) ([2c3389d](https://github.com/akrindev/arahkan/commit/2c3389de607f9a21383ca167d11cadbf4e394635))
+* **gateway:** adds Canonical IR translation, routing strategies, and pre-first-byte failover ([#39](https://github.com/akrindev/arahkan/issues/39)) ([40093d2](https://github.com/akrindev/arahkan/commit/40093d2a7ca51551c1508c52ee2c84b8f544398c)), closes [#27](https://github.com/akrindev/arahkan/issues/27)
+* **gateway:** adds capability-filtered Tier Pools ([#44](https://github.com/akrindev/arahkan/issues/44)) ([2a57f39](https://github.com/akrindev/arahkan/commit/2a57f396d08c99759934a0662f1714f8a9a6823a))
+* **gateway:** adds headless deployment with inbound TLS ([#52](https://github.com/akrindev/arahkan/issues/52)) ([29ae3f4](https://github.com/akrindev/arahkan/commit/29ae3f4b86342e4f60817277ad185b745404619c))
+* **gateway:** adds Provider catalog and OAuth lifecycle ([#42](https://github.com/akrindev/arahkan/issues/42)) ([479739c](https://github.com/akrindev/arahkan/commit/479739cfcd2f4f330380a6f00b82d47f7e871805))
+* **gateway:** adds static rustls-ffi TLS transport and per-OS SecretStore adapters ([#40](https://github.com/akrindev/arahkan/issues/40)) ([9af6310](https://github.com/akrindev/arahkan/commit/9af63100db5eda54d6004fdfb37a3b4e9924be1b))
+* **gateway:** adds the HTTP/SSE Control Plane ([#49](https://github.com/akrindev/arahkan/issues/49)) ([f3e13d6](https://github.com/akrindev/arahkan/commit/f3e13d6a54f78482a88c48e921a7ad7668034eee))
+* **gateway:** bootstraps Blood workspace, CI merge gate, ADR guardrails, and health daemon ([#37](https://github.com/akrindev/arahkan/issues/37)) ([0d3df28](https://github.com/akrindev/arahkan/commit/0d3df28c3197ca4a1624186259b33fd0483c0734))
+* **macos:** adds native Notch Bar glass compositor, tray shim, and smoke test ([#55](https://github.com/akrindev/arahkan/issues/55)) ([66e8fd0](https://github.com/akrindev/arahkan/commit/66e8fd09e533c4151771aefbec4e8946d1239498))
+* **quota:** adds Hybrid Quota Engine, SQLite Usage Ledger, and snapshot fan-out ([#41](https://github.com/akrindev/arahkan/issues/41)) ([e84482f](https://github.com/akrindev/arahkan/commit/e84482fb8259599511ba290f96cf79ac0b95bd6a))
+* **release:** bundles Desktop binaries and configures release-please for v0.1.0 ([#57](https://github.com/akrindev/arahkan/issues/57)) ([00b0cb7](https://github.com/akrindev/arahkan/commit/00b0cb791a9439cbb794a2739a2593d3b66958e5))
+* **release:** ships versioned Gateway previews from main ([#46](https://github.com/akrindev/arahkan/issues/46)) ([a007d6d](https://github.com/akrindev/arahkan/commit/a007d6d03632ca6ce277dfa652be20bce0362a72))
+* **windows:** adds native Notch Bar glass compositor, tray shim, and prefer_warp smoke test ([#56](https://github.com/akrindev/arahkan/issues/56)) ([e22f273](https://github.com/akrindev/arahkan/commit/e22f2739d047052a3c1b2241c88652334121d732))
+
+
+### Bug Fixes
+
+* **ci:** runs Gateway preview release jobs on pushes to main ([#47](https://github.com/akrindev/arahkan/issues/47)) ([fea3295](https://github.com/akrindev/arahkan/commit/fea3295370e11b5c4b39c1d26918b24b0dc8c594))
+* **gateway:** addresses OAuth and quota review findings ([#43](https://github.com/akrindev/arahkan/issues/43)) ([a37e2aa](https://github.com/akrindev/arahkan/commit/a37e2aafc1880a49463b79327c23f4d1e5a0ca98))
+
+
+### Documentation
+
+* adds ADR 0003 for audited native TLS transport and SecretStore architecture ([#15](https://github.com/akrindev/arahkan/issues/15)) ([83a5f23](https://github.com/akrindev/arahkan/commit/83a5f237edce3ffb7f873841024b69b6b9976834))
+* adds Control Plane glossary term and ADR 0006 ([#19](https://github.com/akrindev/arahkan/issues/19)) ([58ae2bb](https://github.com/akrindev/arahkan/commit/58ae2bb2e68c09c343208947439e3f86826b2a45))
+* adds Core Gateway domain glossary terms and ADRs 0001-0002 ([#14](https://github.com/akrindev/arahkan/issues/14)) ([f16c7bb](https://github.com/akrindev/arahkan/commit/f16c7bb161a09dfdd98159636cf87a972ab11952))
+* adds Dashboard glossary term and ADR 0005 ([#18](https://github.com/akrindev/arahkan/issues/18)) ([3af5837](https://github.com/akrindev/arahkan/commit/3af5837c79bc99959c8ce889c6097aa422e3657e))
+* adds Gateway Target glossary term and ADR 0007 ([#20](https://github.com/akrindev/arahkan/issues/20)) ([67784a9](https://github.com/akrindev/arahkan/commit/67784a922a631fd4888b5621f1b93947ca2dcf8d))
+* adds project README and Arahkan brand mark ([#45](https://github.com/akrindev/arahkan/issues/45)) ([3400e0a](https://github.com/akrindev/arahkan/commit/3400e0aaef9ec7b6698c60adcc377abb95332efd))
+* adds Quota Engine glossary terms and ADR 0004 ([#17](https://github.com/akrindev/arahkan/issues/17)) ([20e25dc](https://github.com/akrindev/arahkan/commit/20e25dcaaad133c31dfd7d72ad4752f3d33e52c4))
+* adds Tier Pool glossary term and ADR 0009 ([#22](https://github.com/akrindev/arahkan/issues/22)) ([898c4f1](https://github.com/akrindev/arahkan/commit/898c4f112257568073b1bfa279ccf2a6b69dc407))
+* **adr:** adds ADR 0008 for GitHub Actions CI/CD and staged auto-release ([#21](https://github.com/akrindev/arahkan/issues/21)) ([984b79d](https://github.com/akrindev/arahkan/commit/984b79d13298e0243cc2afc01ee1bde28ae2071a))
+
+## Changelog
+
 All notable changes to Arahkan are documented in this file. Release entries
 are generated by release-please from Conventional Commit history; entries use
 the third-person voice required for commits and pull requests.
