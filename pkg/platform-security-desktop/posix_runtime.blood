@@ -7,13 +7,14 @@ pub shareable extern service MacosRuntimeAclFfi {
 
 // POSIX runtime discovery is path-based rather than descriptor-relative:
 // the std.os DirFd-relative calls (open_dir_at_nofollow, mkdir_at_bytes,
-// fstatat, open_at_bytes, rename_at_bytes, unlink_at) transitively need
-// std.os.FdAtSys, whose wiring is refused on Windows (service_wiring) even
-// at main/test roots, which made every provide of RuntimeFileAcl.Platform
-// fail the Windows check. Each parent component is opened with
-// O_NOFOLLOW and must be owned by the current user or root, and the final
-// directory must be owner-only 0o700, so no other user can swap a
-// component between verification and use.
+// fstatat, open_at_bytes, rename_at_bytes, unlink_at), std.os.physical_path
+// (via std.os.stat_bytes -> fstatat_slice_raw), and std.os.write_all (via
+// write_posix_all) transitively reach std.os.FdAtSys, whose wiring is refused
+// on Windows (service_wiring) even at main/test roots, which made every
+// provide of RuntimeFileAcl.Platform fail the Windows check. Each parent
+// component is opened with O_NOFOLLOW and must be owned by the current user
+// or root, and the final directory must be owner-only 0o700, so no other user
+// can swap a component between verification and use.
 
 priv fn check_runtime_acl(fd: i32) needs { MacosRuntimeAclFfi } fails { arahkan.gateway.RuntimeFileError } {
     if std.os.target() is .MacOs && MacosRuntimeAclFfi.has_no_acl(fd) != 1 {
@@ -30,14 +31,14 @@ priv fn current_runtime_uid() -> u32 fails { arahkan.gateway.RuntimeFileError } 
     std.os.current_euid() ?? fail .InsecurePermissions
 }
 
-priv fn runtime_parent(path: str) -> str needs { std.os.Libc } {
+priv fn runtime_parent(path: str) -> str needs { std.sys.Fs } {
     let base = std.path.parent(path) ?? ""
     let parent = if base.is_empty() { "." } else { std.path.normalize(base) }
     if std.os.target() is .MacOs {
         // Resolve the system aliases before walking the canonical directory components.
         for alias in ["/var", "/tmp"] {
             if (parent == alias || parent.starts_with("$alias/"))
-                && (std.os.physical_path(alias) ?? "") == "/private$alias" {
+                && (std.sys.Fs.resolve(alias) ?? "") == "/private$alias" {
                 return "/private$parent"
             }
         }
@@ -147,6 +148,25 @@ priv fn unlink_runtime_inode(parent: str, name: str, fd: std.os.Fd) needs { std.
     }
 }
 
+priv fn write_posix_bytes(raw_fd: i32, content: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    let written: u64 = 0
+    while written < content.len() {
+        let tail = content[written..content.len()]
+        let n = try {
+            std.os.Libc.write(raw_fd, tail)?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                fail std.os.Errno { code }
+            }
+        }
+        if n <= 0 {
+            fail std.os.Errno { code: std.os.EPIPE }
+        }
+        written += std.num.min(n.to_u64(), tail.len())
+    }
+}
+
 priv fn write_posix_runtime(path: str, content: [u8])
 needs { std.sys.Fs, std.os.Libc, MacosRuntimeAclFfi }
 fails { arahkan.gateway.RuntimeFileError, std.os.Errno, std.sys.IoError } {
@@ -180,7 +200,7 @@ fails { arahkan.gateway.RuntimeFileError, std.os.Errno, std.sys.IoError } {
     std.os.fchmod(fd.borrow().raw_fd(), 0o600u32)?
     check_runtime_file(fd.fstat()?, uid)?
     check_runtime_acl(fd.borrow().raw_fd())?
-    std.os.write_all(fd, content)?
+    write_posix_bytes(fd.borrow().raw_fd(), content)?
     let _ = std.os.Libc.fsync(fd.borrow().raw_fd())?
     std.sys.Fs.rename(temp_path, join_runtime(parent, leaf))?
     published = true

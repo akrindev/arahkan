@@ -9,7 +9,7 @@
 <p align="center">
   <a href="https://github.com/akrindev/arahkan/releases"><img alt="Latest Gateway preview" src="https://img.shields.io/github/v/release/akrindev/arahkan?include_prereleases&label=Gateway&color=dc2638"></a>
   <a href="https://github.com/akrindev/arahkan/actions/workflows/ci.yml"><img alt="CI on main" src="https://github.com/akrindev/arahkan/actions/workflows/ci.yml/badge.svg?branch=main"></a>
-  <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.25"><img alt="Blood 0.0.25" src="https://img.shields.io/badge/Blood-0.0.25-dc2638"></a>
+  <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.28"><img alt="Blood 0.0.28" src="https://img.shields.io/badge/Blood-0.0.28-dc2638"></a>
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-64748b"></a>
 </p>
 

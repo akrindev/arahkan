@@ -64,23 +64,46 @@ async function instantiate() {
       `ABI_VERSION mismatch: host ${ABI_VERSION}, wasm ${instance.exports.abi_version()}`,
     );
   }
-  wasm = { instance, exports: instance.exports };
+  wasm = { instance, exports: instance.exports, trapped: false };
 }
 
 function callBridge(fnName, payload) {
+  const current = wasm;
+  if (!current || current.trapped) {
+    throw new Error("surface.wasm instance is retired after a trap");
+  }
   const input = encoder.encode(JSON.stringify(payload));
-  const { exports } = wasm;
-  const inPtr = exports.blood_alloc(input.length, 16) >>> 0;
+  const { exports } = current;
+  let inPtr;
+  try {
+    inPtr = exports.blood_alloc(input.length, 16) >>> 0;
+  } catch (error) {
+    current.trapped = true;
+    throw error;
+  }
   if (!inPtr) throw new Error("blood_alloc failed");
   let outCap = 64 * 1024;
   try {
     new Uint8Array(exports.memory.buffer, inPtr, input.length).set(input);
     for (;;) {
-      const outPtr = exports.blood_alloc(outCap, 16) >>> 0;
+      const allocCap = outCap;
+      let outPtr;
+      try {
+        outPtr = exports.blood_alloc(allocCap, 16) >>> 0;
+      } catch (error) {
+        current.trapped = true;
+        throw error;
+      }
       if (!outPtr) throw new Error("blood_alloc failed");
       try {
-        const written = exports[fnName](inPtr, input.length, outPtr, outCap) >>> 0;
-        if (written > outCap) {
+        let written;
+        try {
+          written = exports[fnName](inPtr, input.length, outPtr, allocCap) >>> 0;
+        } catch (error) {
+          current.trapped = true;
+          throw error;
+        }
+        if (written > allocCap) {
           outCap = written;
           continue;
         }
@@ -91,11 +114,18 @@ function callBridge(fnName, payload) {
         if (reply.error) throw new Error(`bridge: ${reply.error}`);
         return reply;
       } finally {
-        exports.blood_free(outPtr, outCap);
+        if (!current.trapped) {
+          try {
+            exports.blood_free(outPtr, allocCap);
+          } catch (error) {
+            current.trapped = true;
+            throw error;
+          }
+        }
       }
     }
   } finally {
-    exports.blood_free(inPtr, input.length);
+    if (!current.trapped) exports.blood_free(inPtr, input.length);
   }
 }
 

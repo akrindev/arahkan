@@ -38,8 +38,8 @@ pub fn desktop_shell_pass(state: DesktopAppState, mut sh: ui.app.Shell<DesktopWi
     let dt = state.controller.config.desktop
     let spec = ui.app.WindowSpec {
         kind: .Standard {
-            initial_size: ui.app.Size.new(dt.dashboard_width.to_f32(), dt.dashboard_height.to_f32()),
-            min: .Some(ui.app.Size.new(640.0, 480.0)),
+            initial_size: ui.Size.new(dt.dashboard_width.to_f32(), dt.dashboard_height.to_f32()),
+            min: .Some(ui.Size.new(640.0, 480.0)),
             close: .Ask,
             visible: true,
         },
