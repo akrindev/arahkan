@@ -6,6 +6,7 @@
 #include <psapi.h>
 #include <shellapi.h>
 #include <shellscalingapi.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
