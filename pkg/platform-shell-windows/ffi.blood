@@ -1,0 +1,140 @@
+namespace arahkan.platform_shell_windows
+
+// C ABI structs matching c/notch_panel_windows.c (4-byte aligned, <= 64 bytes).
+
+@derive(Copy)
+@repr(C)
+pub struct WinNotchFrameC {
+    pub pose_w: f32 = 0.0
+    pub pose_h: f32 = 0.0
+    pub pose_radius: f32 = 0.0
+    pub pose_opacity: f32 = 1.0
+    pub packed_meta: u32 = 0
+    pub bottleneck_pct: u32 = 0
+    pub reserved: u32 = 0
+}
+
+@derive(Copy)
+@repr(C)
+pub struct WinPlacementC {
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub edge_x: i32 = 0
+    pub edge_y: i32 = 0
+    pub edge_w: u32 = 0
+    pub edge_h: u32 = 0
+    pub top_clearance_px: u32 = 0
+    pub flags: u32 = 0
+}
+
+@derive(Copy)
+@repr(C)
+pub struct WinNotchAccountC {
+    pub remaining_pct: u32 = 0
+    pub health: u32 = 3
+    pub provider_off: u32 = 0
+    pub provider_len: u32 = 0
+    pub account_off: u32 = 0
+    pub account_len: u32 = 0
+}
+
+@derive(Copy)
+@repr(C)
+pub struct WinMonitorC {
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub work_x: i32 = 0
+    pub work_y: i32 = 0
+    pub work_w: u32 = 0
+    pub work_h: u32 = 0
+    pub scale_pct: u32 = 100
+    pub flags: u32 = 0
+    pub notch_width: u32 = 0
+    pub notch_height: u32 = 0
+    pub id_off: u32 = 0
+    pub id_len: u32 = 0
+    pub name_off: u32 = 0
+    pub name_len: u32 = 0
+}
+
+@derive(Copy)
+@repr(C)
+pub struct WinOsStateC {
+    pub dark_mode: u32 = 1
+    pub reduced_motion: u32 = 0
+    pub reduced_transparency: u32 = 0
+    pub fullscreen_active: u32 = 0
+    pub pointer_x: i32 = 0
+    pub pointer_y: i32 = 0
+    pub screen_gen: u32 = 0
+}
+
+@derive(Copy)
+@repr(C)
+pub struct WinTrayMenuC {
+    pub flags: u32 = 0
+    pub active_profile_off: u32 = 0
+    pub active_profile_len: u32 = 0
+    pub profile_count: u32 = 0
+}
+
+@derive(Copy)
+@repr(C)
+pub struct WinEventC {
+    pub kind: u32 = 0
+    pub value: u32 = 0
+    pub text_len: u32 = 0
+}
+
+@derive(Copy)
+@repr(C)
+pub struct WinSmokeReportC {
+    pub flags: u32 = 0
+    pub menu_items_count: u32 = 0
+    pub layout_count: u32 = 0
+    pub glass_tier: u32 = 2
+    pub autostart_enabled: u32 = 0
+    pub rss_kib: u32 = 0
+}
+
+pub shareable extern service WinShellFfi {
+    fn is_supported() -> u32 = "arahkan_win_shell_is_supported"
+    fn create() -> u64 = "arahkan_win_shell_create"
+    fn destroy(handle: u64) = "arahkan_win_shell_destroy"
+    fn apply_frame(
+        handle: u64,
+        mut frame: WinNotchFrameC,
+        placements: [WinPlacementC],
+        accounts: [WinNotchAccountC],
+        text: [u8],
+        profile: [u8],
+    ) -> i32 = "arahkan_win_shell_apply_frame"
+    fn hide_all(handle: u64) = "arahkan_win_shell_hide_all"
+    fn sync_tray(
+        handle: u64,
+        mut menu: WinTrayMenuC,
+        profiles: [u8],
+    ) -> i32 = "arahkan_win_shell_sync_tray"
+    fn show_notification(
+        handle: u64,
+        title: [u8],
+        body: [u8],
+    ) = "arahkan_win_shell_show_notification"
+    fn poll_event(
+        handle: u64,
+        mut out_event: WinEventC,
+        mut text_out: [u8],
+    ) -> u32 = "arahkan_win_shell_poll_event"
+    fn enumerate_monitors(
+        mut out_monitors: [WinMonitorC],
+        mut text_out: [u8],
+    ) -> u32 = "arahkan_win_shell_enumerate_monitors"
+    fn query_os_state(mut out_state: WinOsStateC) = "arahkan_win_shell_query_os_state"
+    fn get_autostart() -> i32 = "arahkan_win_shell_get_autostart"
+    fn set_autostart(enabled: u32, exe_path: [u8]) -> i32 = "arahkan_win_shell_set_autostart"
+    fn smoke_test(mut out_report: WinSmokeReportC) -> i32 = "arahkan_win_shell_smoke_test"
+}

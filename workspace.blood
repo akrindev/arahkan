@@ -12,6 +12,7 @@ Workspace {
         "pkg/ui-shared"
         "pkg/desktop-shell"
         "pkg/platform-shell-macos"
+        "pkg/platform-shell-windows"
         "pkg/platform-android"
         "apps/daemon"
         "apps/desktop"
