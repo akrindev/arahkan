@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.1](https://github.com/akrindev/arahkan/compare/v0.1.0...v0.1.1) (2026-12-31)
+
+
+### Bug Fixes
+
+* **release:** keeps release-please job green on workflow_dispatch dry-runs ([#61](https://github.com/akrindev/arahkan/issues/61)) ([5663bd7](https://github.com/akrindev/arahkan/commit/5663bd704948fbd37f7d05d770567513c6cbae5d))
+* **release:** stages Alpine musl sysroot with static libgcc ([#59](https://github.com/akrindev/arahkan/issues/59)) ([ad237a4](https://github.com/akrindev/arahkan/commit/ad237a40b733177838dca23c053c66537dd5e63f))
+
 ## [0.1.0](https://github.com/akrindev/arahkan/compare/v0.1.0-alpha.0...v0.1.0) (2026-12-31)
 
 

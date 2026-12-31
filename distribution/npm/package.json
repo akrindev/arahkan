@@ -1,6 +1,6 @@
 {
   "name": "arahkan",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "A native AI Gateway that routes requests across accounts and tracks live quota",
   "license": "MIT",
   "repository": {
