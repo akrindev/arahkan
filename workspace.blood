@@ -11,6 +11,7 @@ Workspace {
         "pkg/platform-security-desktop"
         "pkg/ui-shared"
         "pkg/desktop-shell"
+        "pkg/platform-shell-macos"
         "pkg/platform-android"
         "apps/daemon"
         "apps/desktop"

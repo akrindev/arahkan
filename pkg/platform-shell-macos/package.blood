@@ -1,0 +1,18 @@
+Package {
+    name: "arahkan.platform_shell_macos"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Stdio]
+    ffi: Ffi {
+        symbols: ["arahkan_macos_shell_*"]
+        macos: Link {
+            c_sources: ["objc/notch_panel_macos.m"]
+            c_flags: ["-std=c23", "-fobjc-arc"]
+            frameworks: ["AppKit", "Foundation", "QuartzCore", "CoreGraphics", "ServiceManagement"]
+        }
+    }
+    deps: [
+        Dep { name: "arahkan.domain", caps: [] }
+        Dep { name: "arahkan.desktop_shell", caps: [] }
+    ]
+}

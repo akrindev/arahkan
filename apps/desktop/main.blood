@@ -178,6 +178,7 @@ priv fn run_desktop_live(
     opts: DesktopCliOptions,
     config: arahkan.desktop_shell.DesktopConfig,
     cfg_path: str,
+    mac_handle: u64,
 ) -> u8 needs {
     std.sys.Env,
     std.sys.Fs,
@@ -189,6 +190,7 @@ priv fn run_desktop_live(
     DaemonLauncher,
     arahkan.desktop_shell.NotchHost,
     arahkan.desktop_shell.TrayHost,
+    arahkan.platform_shell_macos.MacosShellFfi,
     ui.WindowHost,
 } {
     let runtime_path = match opts.runtime_path {
@@ -225,9 +227,26 @@ priv fn run_desktop_live(
             }
         }
     }
+    let monitors = if mac_handle != 0u64 {
+        let found = arahkan.platform_shell_macos.query_macos_monitors()
+        if found.is_empty() { default_monitors() } else { found }
+    } else {
+        default_monitors()
+    }
     let ctrl = arahkan.desktop_shell.DesktopController.new(
-        config, default_monitors(), ownership, 0.0,
+        config, monitors, ownership, 0.0,
     )
+    if mac_handle != 0u64 {
+        let os_state = arahkan.platform_shell_macos.query_macos_os_state()
+        ctrl.os_dark_mode = os_state.dark_mode
+        ctrl.os_reduced_motion = os_state.reduced_motion
+        ctrl.os_reduced_transparency = os_state.reduced_transparency
+        ctrl.pointer_x = os_state.pointer_x
+        ctrl.pointer_y = os_state.pointer_y
+        if os_state.fullscreen_active {
+            ctrl.handle_notch_event(.FullscreenChanged(true), 0.0)
+        }
+    }
     if connection is .Some(conn) {
         let _ = sync_controller_from_gateway(mut ctrl, conn.base_url, conn.bearer_token, 0, 0.0)
     }
@@ -238,6 +257,33 @@ priv fn run_desktop_live(
     runner.set_quit_policy(.Explicit)
     defer runner.close()
     while runner.next(mut state, desktop_shell_pass, draw_desktop, update_desktop) {
+        if mac_handle != 0u64 {
+            let os_state = arahkan.platform_shell_macos.query_macos_os_state()
+            state.controller.os_dark_mode = os_state.dark_mode
+            state.controller.os_reduced_motion = os_state.reduced_motion
+            state.controller.os_reduced_transparency = os_state.reduced_transparency
+            state.controller.pointer_x = os_state.pointer_x
+            state.controller.pointer_y = os_state.pointer_y
+            if os_state.fullscreen_active != state.controller.notch.fullscreen_active {
+                state.controller.handle_notch_event(.FullscreenChanged(os_state.fullscreen_active), state.now_sec)
+            }
+            while arahkan.platform_shell_macos.poll_macos_shell_event(mac_handle) is .Some(ev) {
+                match move ev {
+                    .Notch(notch_ev) => {
+                        state.controller.handle_notch_event(notch_ev, state.now_sec)
+                    }
+                    .Tray(tray_act) => {
+                        if tray_act is .TogglePrivacyMode || tray_act is .ToggleAutoHide {
+                            state.config_dirty = true
+                        }
+                        if state.controller.handle_tray_action(tray_act, state.now_sec) is .Some(action) {
+                            state.pending_quit = .Some(action)
+                            runner.request_quit()
+                        }
+                    }
+                }
+            }
+        }
         if state.config_dirty && !cfg_path.trim_view().is_empty() {
             if (try save_desktop_config(cfg_path, state.controller.config)) is .Err(err) {
                 std.sys.Stdio.eprintln("arahkan-desktop: failed to save desktop.toml: $err")
@@ -278,6 +324,7 @@ priv fn run_desktop_file_store(
     config: arahkan.desktop_shell.DesktopConfig,
     cfg_path: str,
     targets_path: str,
+    mac_handle: u64,
 ) -> u8 needs {
     std.sys.Env,
     std.sys.Fs,
@@ -288,10 +335,45 @@ priv fn run_desktop_file_store(
     DaemonLauncher,
     arahkan.desktop_shell.NotchHost,
     arahkan.desktop_shell.TrayHost,
+    arahkan.platform_shell_macos.MacosShellFfi,
     ui.WindowHost,
 } fails { arahkan.gateway.TargetStoreError } {
     provide { arahkan.gateway.GatewayTargetStore.File(targets_path) } {
-        run_desktop_live(opts, config, cfg_path)
+        run_desktop_live(opts, config, cfg_path, mac_handle)
+    }
+}
+
+priv fn dispatch_desktop_store(
+    opts: DesktopCliOptions,
+    config: arahkan.desktop_shell.DesktopConfig,
+    cfg_path: str,
+    targets_path: str,
+    mac_handle: u64,
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    arahkan.gateway.RuntimeFileAcl,
+    arahkan.gateway.UpstreamTransport,
+    arahkan.gateway.SecretStore,
+    DaemonLauncher,
+    arahkan.desktop_shell.NotchHost,
+    arahkan.desktop_shell.TrayHost,
+    arahkan.platform_shell_macos.MacosShellFfi,
+    ui.WindowHost,
+} {
+    if !targets_path.is_empty() {
+        match try run_desktop_file_store(opts, config, cfg_path, targets_path, mac_handle) {
+            .Ok(code) => code
+            .Err(err) => {
+                std.sys.Stdio.eprintln("arahkan-desktop: failed to open target store '$targets_path': $err")
+                1u8
+            }
+        }
+    } else {
+        provide { arahkan.gateway.GatewayTargetStore.Memory() } {
+            run_desktop_live(opts, config, cfg_path, mac_handle)
+        }
     }
 }
 
@@ -337,22 +419,28 @@ pub fn main() -> u8 needs { std.sys.Host } {
         arahkan.platform_security_desktop.SecretStore.Platform(move secret_cfg),
         arahkan.tls_ffi.TlsTransport.Rustls(tls_cfg.clone()),
         arahkan.gateway.UpstreamTransport.Live(tls_cfg),
-        arahkan.desktop_shell.NotchHost.Noop,
-        arahkan.desktop_shell.TrayHost.Noop,
+        arahkan.platform_shell_macos.MacosShellFfi,
         DaemonLauncher.Process,
         ui.WindowHost,
     } {
-        if !targets_path.is_empty() {
-            match try run_desktop_file_store(opts, config, cfg_path, targets_path) {
-                .Ok(code) => code
-                .Err(err) => {
-                    std.sys.Stdio.eprintln("arahkan-desktop: failed to open target store '$targets_path': $err")
-                    1u8
-                }
+        if std.os.target() is .MacOs {
+            let mac_handle = arahkan.platform_shell_macos.open_macos_shell()
+            defer arahkan.platform_shell_macos.close_macos_shell(mac_handle)
+            if config.desktop.autostart {
+                let _ = arahkan.platform_shell_macos.set_macos_autostart(true)
+            }
+            provide {
+                arahkan.platform_shell_macos.NotchHost.MacOs(mac_handle),
+                arahkan.platform_shell_macos.TrayHost.MacOs(mac_handle),
+            } {
+                dispatch_desktop_store(opts, config, cfg_path, targets_path, mac_handle)
             }
         } else {
-            provide { arahkan.gateway.GatewayTargetStore.Memory() } {
-                run_desktop_live(opts, config, cfg_path)
+            provide {
+                arahkan.desktop_shell.NotchHost.Noop,
+                arahkan.desktop_shell.TrayHost.Noop,
+            } {
+                dispatch_desktop_store(opts, config, cfg_path, targets_path, 0u64)
             }
         }
     }
