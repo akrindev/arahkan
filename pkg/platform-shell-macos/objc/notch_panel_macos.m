@@ -400,7 +400,6 @@ static NSVisualEffectView *make_visual_effect_fallback(NSRect frame) {
 @property (nonatomic, assign) BOOL queueLockInit;
 @property (nonatomic, assign) uint32_t qHead;
 @property (nonatomic, assign) uint32_t qCount;
-@property (nonatomic, assign) QueuedEvent queueBuf[ARAHKAN_EVENT_CAP];
 @property (nonatomic, assign) bool lastPointerInEdge;
 - (void)pushEventKind:(uint32_t)kind value:(uint32_t)value text:(const char *)text;
 - (uint32_t)popEvent:(ArahkanEventC *)outEvent textPtr:(uint8_t *)textPtr textCap:(size_t)textCap;
@@ -477,7 +476,9 @@ static NSVisualEffectView *make_visual_effect_fallback(NSRect frame) {
 
 @end
 
-@implementation ArahkanShellObj
+@implementation ArahkanShellObj {
+    QueuedEvent _queueBuf[ARAHKAN_EVENT_CAP];
+}
 
 - (instancetype)init {
     self = [super init];
