@@ -19,7 +19,7 @@ pub fn NotchState.wire_name(state: NotchState) -> str {
     }
 }
 
-@derive(Copy)
+@derive(Copy, Eq, Show)
 pub enum NotchEvent {
     HoverEnter
     HoverLeave

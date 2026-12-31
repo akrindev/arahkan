@@ -1,0 +1,414 @@
+namespace arahkan.platform_shell_macos
+
+// macOS native Notch Bar glass compositor (NSGlassEffectView on macOS 26+ with
+// behind-window NSVisualEffectView fallback on macOS 15), NSStatusItem tray
+// shim, NSMenu secondary-click menus, and opt-in SMAppService login autostart.
+
+pub const PLACE_SEATED_OVER_NOTCH: u32 = 1u32 << 0
+pub const PLACE_HAS_EDGE_SENSOR: u32 = 1u32 << 1
+
+pub const META_DARK: u32 = 1u32 << 16
+pub const META_SCREEN_CAPTURE_EXCLUDED: u32 = 1u32 << 18
+pub const META_PRIVACY_REDACTED: u32 = 1u32 << 19
+pub const META_STALE: u32 = 1u32 << 20
+pub const META_PAUSED: u32 = 1u32 << 21
+
+pub const TRAY_DASHBOARD_OPEN: u32 = 1u32 << 0
+pub const TRAY_PRIVACY_MODE: u32 = 1u32 << 1
+pub const TRAY_AUTO_HIDE: u32 = 1u32 << 2
+pub const TRAY_PAUSED: u32 = 1u32 << 3
+pub const TRAY_MANAGES_DAEMON: u32 = 1u32 << 4
+
+pub const MON_PRIMARY: u32 = 1u32 << 0
+pub const MON_HAS_NOTCH: u32 = 1u32 << 1
+
+pub const EV_HOVER_ENTER: u32 = 1u32
+pub const EV_HOVER_LEAVE: u32 = 2u32
+pub const EV_EDGE_REVEAL_ENTER: u32 = 3u32
+pub const EV_CLICK_TOGGLE: u32 = 4u32
+pub const EV_OUTSIDE_CLICK: u32 = 5u32
+pub const EV_TRAY_OPEN_DASHBOARD: u32 = 10u32
+pub const EV_TRAY_TOGGLE_NOTCH: u32 = 11u32
+pub const EV_TRAY_SWITCH_PROFILE: u32 = 12u32
+pub const EV_TRAY_TOGGLE_PRIVACY: u32 = 13u32
+pub const EV_TRAY_TOGGLE_AUTO_HIDE: u32 = 14u32
+pub const EV_TRAY_SYNC_QUOTAS: u32 = 15u32
+pub const EV_TRAY_TOGGLE_PAUSED: u32 = 16u32
+pub const EV_TRAY_QUIT: u32 = 17u32
+
+pub const SMOKE_PANEL_CREATED: u32 = 1u32 << 0
+pub const SMOKE_NON_ACTIVATING_OK: u32 = 1u32 << 1
+pub const SMOKE_GLASS_VIEW_CREATED: u32 = 1u32 << 2
+pub const SMOKE_USED_GLASS_EFFECT_VIEW: u32 = 1u32 << 3
+pub const SMOKE_VISUAL_EFFECT_FALLBACK_OK: u32 = 1u32 << 4
+pub const SMOKE_TRACKING_AREA_ATTACHED: u32 = 1u32 << 5
+pub const SMOKE_CLICK_THROUGH_OK: u32 = 1u32 << 6
+pub const SMOKE_SHARING_NONE_OK: u32 = 1u32 << 7
+pub const SMOKE_ALL_LAYOUTS_OK: u32 = 1u32 << 8
+pub const SMOKE_CLEARANCE_38PX_OK: u32 = 1u32 << 9
+pub const SMOKE_AUTOSTART_QUERIED: u32 = 1u32 << 10
+
+@derive(Eq, Show)
+pub enum MacosShellEvent {
+    Notch(arahkan.desktop_shell.NotchEvent)
+    Tray(arahkan.desktop_shell.TrayAction)
+}
+
+@derive(Copy, Eq, Show)
+pub struct MacosOsSnapshot {
+    pub dark_mode: bool = true
+    pub reduced_motion: bool = false
+    pub reduced_transparency: bool = false
+    pub fullscreen_active: bool = false
+    pub pointer_x: i32 = 0
+    pub pointer_y: i32 = 0
+    pub screen_gen: u32 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct MacosSmokeReport {
+    pub panel_created: bool = false
+    pub non_activating_ok: bool = false
+    pub glass_view_created: bool = false
+    pub used_glass_effect_view: bool = false
+    pub visual_effect_fallback_ok: bool = false
+    pub tracking_area_attached: bool = false
+    pub click_through_ok: bool = false
+    pub sharing_none_ok: bool = false
+    pub all_layouts_ok: bool = false
+    pub clearance_38px_ok: bool = false
+    pub autostart_queried: bool = false
+    pub menu_items_count: u32 = 0
+    pub layout_count: u32 = 0
+    pub autostart_enabled: bool = false
+}
+
+priv fn state_code(state: arahkan.desktop_shell.NotchState) -> u32 {
+    match state {
+        .Collapsed => 0u32
+        .Expanded => 1u32
+        .AutoHidden => 2u32
+        .HiddenFullscreen => 3u32
+    }
+}
+
+priv fn layout_code(layout: arahkan.desktop_shell.NotchLayout) -> u32 {
+    match layout {
+        .DynamicIslandDock => 0u32
+        .TelemetrySplitWing => 1u32
+        .RadialRingPod => 2u32
+    }
+}
+
+priv fn material_code(material: arahkan.desktop_shell.SurfaceMaterial) -> u32 {
+    match material {
+        .GlassLive => 0u32
+        .GlassSubtle => 1u32
+        .Solid => 2u32
+    }
+}
+
+priv fn health_code(health: arahkan.desktop_shell.NotchHealth) -> u32 {
+    match health {
+        .Healthy => 0u32
+        .Warning => 1u32
+        .Critical => 2u32
+        .Stale => 3u32
+    }
+}
+
+priv fn append_str_bytes(mut out: Vec<u8>, text: str) -> (u32, u32) {
+    let off = out.len().to_u32()
+    let raw: [u8] = text
+    for b in raw {
+        out.push(b)
+    }
+    (off, raw.len().to_u32())
+}
+
+pub fn encode_notch_frame(
+    frame: arahkan.desktop_shell.NotchRenderFrame,
+) -> (MacosNotchFrameC, Vec<MacosPlacementC>, Vec<MacosNotchAccountC>, Vec<u8>) {
+    let dark = frame.tokens.accent == "#38BDF8"
+    let meta = state_code(frame.state)
+        | (layout_code(frame.layout) << 4)
+        | (material_code(frame.material) << 8)
+        | (health_code(frame.view.health) << 12)
+        | (if dark { META_DARK } else { 0u32 })
+        | (if frame.screen_capture_excluded { META_SCREEN_CAPTURE_EXCLUDED } else { 0u32 })
+        | (if frame.view.privacy_redacted { META_PRIVACY_REDACTED } else { 0u32 })
+        | (if frame.view.stale { META_STALE } else { 0u32 })
+        | (if frame.view.paused { META_PAUSED } else { 0u32 })
+
+    let placements: Vec<MacosPlacementC> = []
+    for p in frame.placements {
+        let p_flags = if p.seated_over_notch { PLACE_SEATED_OVER_NOTCH } else { 0u32 }
+        let edge_x: i32 = 0
+        let edge_y: i32 = 0
+        let edge_w: u32 = 0u32
+        let edge_h: u32 = 0u32
+        if p.edge_sensor is .Some(edge) {
+            p_flags = p_flags | PLACE_HAS_EDGE_SENSOR
+            edge_x = edge.x
+            edge_y = edge.y
+            edge_w = edge.width
+            edge_h = edge.height
+        }
+        placements.push(MacosPlacementC {
+            x: p.frame.x,
+            y: p.frame.y,
+            width: p.frame.width,
+            height: p.frame.height,
+            edge_x,
+            edge_y,
+            edge_w,
+            edge_h,
+            top_clearance_px: p.top_content_clearance_px,
+            flags: p_flags,
+        })
+    }
+
+    let text: Vec<u8> = []
+    let accounts: Vec<MacosNotchAccountC> = []
+    for item in frame.view.accounts {
+        if accounts.len() >= 4 { break }
+        let (p_off, p_len) = append_str_bytes(mut text, item.provider_label)
+        let (a_off, a_len) = append_str_bytes(mut text, item.account_label)
+        accounts.push(MacosNotchAccountC {
+            remaining_pct: item.remaining_pct,
+            health: health_code(item.health),
+            provider_off: p_off,
+            provider_len: p_len,
+            account_off: a_off,
+            account_len: a_len,
+        })
+    }
+
+    let out_frame = MacosNotchFrameC {
+        pose_w: frame.pose.w,
+        pose_h: frame.pose.h,
+        pose_radius: frame.pose.radius,
+        pose_opacity: frame.pose.opacity,
+        packed_meta: meta,
+        bottleneck_pct: frame.view.bottleneck_pct,
+        reserved: 0u32,
+    }
+    (out_frame, move placements, move accounts, move text)
+}
+
+pub fn encode_tray_menu(
+    state: arahkan.desktop_shell.TrayMenuState,
+) -> (MacosTrayMenuC, Vec<u8>) {
+    let flags = (if state.dashboard_open { TRAY_DASHBOARD_OPEN } else { 0u32 })
+        | (if state.privacy_mode { TRAY_PRIVACY_MODE } else { 0u32 })
+        | (if state.auto_hide { TRAY_AUTO_HIDE } else { 0u32 })
+        | (if state.paused { TRAY_PAUSED } else { 0u32 })
+        | (if state.manages_local_daemon { TRAY_MANAGES_DAEMON } else { 0u32 })
+
+    let profiles_buf: Vec<u8> = []
+    let active_off: u32 = 0u32
+    let active_len: u32 = 0u32
+    let found_active = false
+    let count: u32 = 0u32
+    for name in state.available_profiles {
+        if count > 0u32 { profiles_buf.push(0u8) }
+        let (off, len) = append_str_bytes(mut profiles_buf, name)
+        if name == state.active_profile {
+            active_off = off
+            active_len = len
+            found_active = true
+        }
+        count += 1u32
+    }
+    if !found_active && !state.active_profile.is_empty() {
+        if count > 0u32 { profiles_buf.push(0u8) }
+        let (off, len) = append_str_bytes(mut profiles_buf, state.active_profile)
+        active_off = off
+        active_len = len
+        count += 1u32
+    }
+    (
+        MacosTrayMenuC {
+            flags,
+            active_profile_off: active_off,
+            active_profile_len: active_len,
+            profile_count: count,
+        },
+        move profiles_buf,
+    )
+}
+
+pub fn decode_shell_event(raw: MacosEventC, text: str) -> Option<MacosShellEvent> {
+    match raw.kind {
+        EV_HOVER_ENTER => .Some(.Notch(.HoverEnter))
+        EV_HOVER_LEAVE => .Some(.Notch(.HoverLeave))
+        EV_EDGE_REVEAL_ENTER => .Some(.Notch(.EdgeRevealEnter))
+        EV_CLICK_TOGGLE => .Some(.Notch(.ClickToggle))
+        EV_OUTSIDE_CLICK => .Some(.Notch(.OutsideClick))
+        EV_TRAY_OPEN_DASHBOARD => .Some(.Tray(.OpenDashboard))
+        EV_TRAY_TOGGLE_NOTCH => .Some(.Tray(.ToggleNotch))
+        EV_TRAY_SWITCH_PROFILE => {
+            if text.is_empty() { .None } else { .Some(.Tray(.SwitchProfile(text.clone()))) }
+        }
+        EV_TRAY_TOGGLE_PRIVACY => .Some(.Tray(.TogglePrivacyMode))
+        EV_TRAY_TOGGLE_AUTO_HIDE => .Some(.Tray(.ToggleAutoHide))
+        EV_TRAY_SYNC_QUOTAS => .Some(.Tray(.SyncQuotas))
+        EV_TRAY_TOGGLE_PAUSED => .Some(.Tray(.TogglePaused))
+        EV_TRAY_QUIT => .Some(.Tray(.Quit))
+        _ => .None
+    }
+}
+
+pub fn open_macos_shell() -> u64 needs { MacosShellFfi } {
+    if !(std.os.target() is .MacOs) { return 0u64 }
+    MacosShellFfi.create()
+}
+
+pub fn close_macos_shell(handle: u64) needs { MacosShellFfi } {
+    if !(std.os.target() is .MacOs) || handle == 0u64 { return }
+    MacosShellFfi.destroy(handle)
+}
+
+pub fn poll_macos_shell_event(handle: u64) -> Option<MacosShellEvent> needs { MacosShellFfi } {
+    if !(std.os.target() is .MacOs) || handle == 0u64 { return .None }
+    let raw = MacosEventC {}
+    let buf: Vec<u8> = Vec.filled(128, 0u8)
+    let slice = buf.items.slice_mut(0, 128)
+    if MacosShellFfi.poll_event(handle, mut raw, mut slice) == 0u32 {
+        return .None
+    }
+    let len = if raw.text_len.to_u64() > 128u64 { 128u64 } else { raw.text_len.to_u64() }
+    let text = std.text.from_utf8_slice(buf.view_of()[0..len]) ?? ""
+    decode_shell_event(raw, text)
+}
+
+priv fn slice_text(buf: [u8], off: u32, len: u32) -> str {
+    let start = off.to_u64()
+    let end = start + len.to_u64()
+    if len == 0u32 || end > buf.len() { return "" }
+    std.text.from_utf8_slice(buf[start..end]) ?? ""
+}
+
+pub fn query_macos_monitors() -> Vec<arahkan.desktop_shell.MonitorInfo> needs { MacosShellFfi } {
+    if !(std.os.target() is .MacOs) { return [] }
+    let cap: u64 = 16
+    let mons: Vec<MacosMonitorC> = Vec.filled(cap, MacosMonitorC {})
+    let text_buf: Vec<u8> = Vec.filled(2048, 0u8)
+    let mon_slice = mons.items.slice_mut(0, cap)
+    let text_slice = text_buf.items.slice_mut(0, 2048)
+    let count = MacosShellFfi.enumerate_monitors(mut mon_slice, mut text_slice)
+    let n = if count.to_u64() > cap { cap } else { count.to_u64() }
+    let out: Vec<arahkan.desktop_shell.MonitorInfo> = []
+    for i in 0..n {
+        let m = mons[i]
+        let id = slice_text(text_buf.view_of(), m.id_off, m.id_len)
+        let name = slice_text(text_buf.view_of(), m.name_off, m.name_len)
+        out.push(arahkan.desktop_shell.MonitorInfo {
+            id: if id.is_empty() { "macos-$i" } else { id },
+            name,
+            x: m.x,
+            y: m.y,
+            width: m.width,
+            height: m.height,
+            work_x: m.work_x,
+            work_y: m.work_y,
+            work_w: m.work_w,
+            work_h: m.work_h,
+            scale_pct: m.scale_pct,
+            is_primary: (m.flags & MON_PRIMARY) != 0u32,
+            has_notch: (m.flags & MON_HAS_NOTCH) != 0u32,
+            notch_width: m.notch_width,
+            notch_height: m.notch_height,
+        })
+    }
+    out
+}
+
+pub fn query_macos_os_state() -> MacosOsSnapshot needs { MacosShellFfi } {
+    if !(std.os.target() is .MacOs) { return MacosOsSnapshot {} }
+    let raw = MacosOsStateC {}
+    MacosShellFfi.query_os_state(mut raw)
+    MacosOsSnapshot {
+        dark_mode: raw.dark_mode != 0u32,
+        reduced_motion: raw.reduced_motion != 0u32,
+        reduced_transparency: raw.reduced_transparency != 0u32,
+        fullscreen_active: raw.fullscreen_active != 0u32,
+        pointer_x: raw.pointer_x,
+        pointer_y: raw.pointer_y,
+        screen_gen: raw.screen_gen,
+    }
+}
+
+pub fn get_macos_autostart() -> bool needs { MacosShellFfi } {
+    if !(std.os.target() is .MacOs) { return false }
+    MacosShellFfi.get_autostart() > 0
+}
+
+pub fn set_macos_autostart(enabled: bool) -> bool needs { MacosShellFfi } {
+    if !(std.os.target() is .MacOs) { return false }
+    MacosShellFfi.set_autostart(if enabled { 1u32 } else { 0u32 }) == 0
+}
+
+pub fn run_macos_compositor_smoke() -> Option<MacosSmokeReport> needs { MacosShellFfi } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let raw = MacosSmokeReportC {}
+    if MacosShellFfi.smoke_test(mut raw) != 0 {
+        return .None
+    }
+    let f = raw.flags
+    .Some(MacosSmokeReport {
+        panel_created: (f & SMOKE_PANEL_CREATED) != 0u32,
+        non_activating_ok: (f & SMOKE_NON_ACTIVATING_OK) != 0u32,
+        glass_view_created: (f & SMOKE_GLASS_VIEW_CREATED) != 0u32,
+        used_glass_effect_view: (f & SMOKE_USED_GLASS_EFFECT_VIEW) != 0u32,
+        visual_effect_fallback_ok: (f & SMOKE_VISUAL_EFFECT_FALLBACK_OK) != 0u32,
+        tracking_area_attached: (f & SMOKE_TRACKING_AREA_ATTACHED) != 0u32,
+        click_through_ok: (f & SMOKE_CLICK_THROUGH_OK) != 0u32,
+        sharing_none_ok: (f & SMOKE_SHARING_NONE_OK) != 0u32,
+        all_layouts_ok: (f & SMOKE_ALL_LAYOUTS_OK) != 0u32,
+        clearance_38px_ok: (f & SMOKE_CLEARANCE_38PX_OK) != 0u32,
+        autostart_queried: (f & SMOKE_AUTOSTART_QUERIED) != 0u32,
+        menu_items_count: raw.menu_items_count,
+        layout_count: raw.layout_count,
+        autostart_enabled: raw.autostart_enabled != 0u32,
+    })
+}
+
+pub layer NotchHost.MacOs(handle: u64): arahkan.desktop_shell.NotchHost needs { MacosShellFfi } {
+    fn supported() -> bool {
+        if !(std.os.target() is .MacOs) || handle == 0u64 { return false }
+        MacosShellFfi.is_supported() != 0u32
+    }
+
+    fn apply_frame(frame: arahkan.desktop_shell.NotchRenderFrame) {
+        if !(std.os.target() is .MacOs) || handle == 0u64 { return }
+        let profile = frame.view.active_profile.clone()
+        let (raw_frame, placements, accounts, text) = encode_notch_frame(frame)
+        let _ = MacosShellFfi.apply_frame(
+            handle, mut raw_frame, placements.view_of(), accounts.view_of(), text.view_of(), std.bytes.of_str(profile),
+        )
+    }
+
+    fn hide_all() {
+        if !(std.os.target() is .MacOs) || handle == 0u64 { return }
+        MacosShellFfi.hide_all(handle)
+    }
+}
+
+pub layer TrayHost.MacOs(handle: u64): arahkan.desktop_shell.TrayHost needs { MacosShellFfi } {
+    fn supported() -> bool {
+        if !(std.os.target() is .MacOs) || handle == 0u64 { return false }
+        MacosShellFfi.is_supported() != 0u32
+    }
+
+    fn sync_menu(state: arahkan.desktop_shell.TrayMenuState) {
+        if !(std.os.target() is .MacOs) || handle == 0u64 { return }
+        let (raw_menu, profiles) = encode_tray_menu(state)
+        let _ = MacosShellFfi.sync_tray(handle, mut raw_menu, profiles.view_of())
+    }
+
+    fn show_notification(title: str, body: str) {
+        if !(std.os.target() is .MacOs) || handle == 0u64 { return }
+        MacosShellFfi.show_notification(handle, std.bytes.of_str(title), std.bytes.of_str(body))
+    }
+}

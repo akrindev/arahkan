@@ -249,6 +249,15 @@ pub fn DesktopController.set_spring(mut ctrl: DesktopController, spring: SpringP
     ctrl.sync_hosts(now_sec)
 }
 
+pub fn DesktopController.set_monitors(mut ctrl: DesktopController, monitors: Vec<MonitorInfo>, now_sec: f32) needs { NotchHost, TrayHost } {
+    if ctrl.monitors == monitors {
+        return
+    }
+    ctrl.monitors = monitors.clone()
+    retarget_notch(mut ctrl, ctrl.notch.state is .Expanded, now_sec)
+    ctrl.sync_hosts(now_sec)
+}
+
 pub fn DesktopController.on_dashboard_msg(
     mut ctrl: DesktopController,
     move msg: arahkan.ui_shared.DashboardMsg,
