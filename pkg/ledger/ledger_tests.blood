@@ -75,7 +75,7 @@ priv struct TableInfoRow {
 
 @tag("native")
 test "usage_events schema stores strictly metadata without body columns" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_schema()?
         let cols: Vec<TableInfoRow> = sql"PRAGMA table_info(usage_events)".query_as<TableInfoRow>()?
         assert cols.len() > 0
@@ -108,7 +108,7 @@ test "Usage Ledger preserves exact fractional costs in permanent rollups" {
 
 @tag("native")
 test "QuotaStore.Sqlite memory writer micro-batches 64 events, preserves exact decimal rollups, and prunes 30-day raw rows" {
-    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, sql.sqlite.Memory } {
         init_schema_store()?
         let cmd_ch: std.sync.Channel<Cmd> = std.sync.Channel.new(DEFAULT_WRITER_CHANNEL_CAP)
         let body_sink = cmd_ch.sink()
