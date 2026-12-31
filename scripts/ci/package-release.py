@@ -128,23 +128,36 @@ def web_bundle_files() -> list[tuple[str, Path, int]]:
     ]
 
 
-def daemon_files(binary: Path, windows: bool) -> list[tuple[str, Path, int]]:
-    return [
+def daemon_files(binary: Path, windows: bool, desktop: Path | None = None) -> list[tuple[str, Path, int]]:
+    files = [
         ("arahkan-daemon.exe" if windows else "arahkan-daemon", require_file(binary, "Gateway binary"), 0o755),
+    ]
+    if desktop is not None:
+        files.append(
+            ("arahkan-desktop.exe" if windows else "arahkan-desktop", require_file(desktop, "Desktop binary"), 0o755)
+        )
+    files.extend([
         ("arahkan.toml.example", ROOT / "docs/examples/arahkan.toml", 0o644),
         ("LICENSE", ROOT / "LICENSE", 0o644),
         *web_bundle_files(),
-    ]
+    ])
+    return files
 
 
-def package_binary(version: str, platform: str, binary: Path, output: Path) -> Path:
+def package_binary(
+    version: str,
+    platform: str,
+    binary: Path,
+    output: Path,
+    desktop: Path | None = None,
+) -> Path:
     check_version(version)
     if platform not in PLATFORMS:
         raise ValueError(f"unknown release platform {platform!r}")
     windows = platform == "windows-x64"
     suffix = "zip" if windows else "tar.gz"
     archive = output / f"arahkan-{version}-{platform}.{suffix}"
-    files = daemon_files(binary, windows)
+    files = daemon_files(binary, windows, desktop=desktop)
     if windows:
         write_zip(archive, files)
     else:
@@ -153,15 +166,24 @@ def package_binary(version: str, platform: str, binary: Path, output: Path) -> P
     return archive
 
 
-def package_macos_app(version: str, binary: Path, output: Path, work: Path) -> list[Path]:
+def package_macos_app(
+    version: str,
+    binary: Path,
+    output: Path,
+    work: Path,
+    desktop: Path,
+) -> list[Path]:
     """Builds Arahkan.app (ad-hoc signed), a .dmg, and the CLI tarball."""
     check_version(version)
     require_file(binary, "Gateway binary")
+    require_file(desktop, "Desktop binary")
     app = work / "Arahkan.app"
     macos_dir = app / "Contents" / "MacOS"
     macos_dir.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(binary, macos_dir / "arahkan-daemon")
     (macos_dir / "arahkan-daemon").chmod(0o755)
+    shutil.copyfile(desktop, macos_dir / "arahkan-desktop")
+    (macos_dir / "arahkan-desktop").chmod(0o755)
     resources_web = app / "Contents" / "Resources" / "web"
     resources_web.mkdir(parents=True)
     for _name, source, _mode in web_bundle_files():
@@ -185,7 +207,7 @@ def package_macos_app(version: str, binary: Path, output: Path, work: Path) -> l
         check=True,
     )
     write_sidecar(dmg)
-    cli = package_binary(version, "macos-arm64", binary, output)
+    cli = package_binary(version, "macos-arm64", binary, output, desktop=desktop)
     print(dmg.name)
     return [dmg, cli]
 
@@ -241,12 +263,14 @@ def main() -> int:
     binary_parser.add_argument("platform", choices=sorted(PLATFORMS))
     binary_parser.add_argument("binary", type=Path)
     binary_parser.add_argument("output", type=Path)
+    binary_parser.add_argument("--desktop", type=Path, default=None)
 
     macos_parser = commands.add_parser("macos")
     macos_parser.add_argument("version")
     macos_parser.add_argument("binary", type=Path)
     macos_parser.add_argument("output", type=Path)
     macos_parser.add_argument("work", type=Path)
+    macos_parser.add_argument("--desktop", type=Path, required=True)
 
     web_parser = commands.add_parser("web")
     web_parser.add_argument("version")
@@ -263,9 +287,9 @@ def main() -> int:
     args = parser.parse_args()
     try:
         if args.command == "binary":
-            package_binary(args.version, args.platform, args.binary, args.output)
+            package_binary(args.version, args.platform, args.binary, args.output, desktop=args.desktop)
         elif args.command == "macos":
-            package_macos_app(args.version, args.binary, args.output, args.work)
+            package_macos_app(args.version, args.binary, args.output, args.work, desktop=args.desktop)
         elif args.command == "sidecar":
             write_sidecar(require_file(args.archive, "release artifact"))
             print(f"{args.archive.name}.sha256")
