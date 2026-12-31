@@ -5,21 +5,28 @@ namespace arahkan.platform_shell_macos
 @derive(Copy)
 @repr(C)
 pub struct MacosNotchFrameC {
-    pub x: i32 = 0
-    pub y: i32 = 0
-    pub width: u32 = 0
-    pub height: u32 = 0
     pub pose_w: f32 = 0.0
     pub pose_h: f32 = 0.0
     pub pose_radius: f32 = 0.0
     pub pose_opacity: f32 = 1.0
     pub packed_meta: u32 = 0
-    pub top_clearance_px: u32 = 0
     pub bottleneck_pct: u32 = 0
+    pub reserved: u32 = 0
+}
+
+@derive(Copy)
+@repr(C)
+pub struct MacosPlacementC {
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
     pub edge_x: i32 = 0
     pub edge_y: i32 = 0
     pub edge_w: u32 = 0
     pub edge_h: u32 = 0
+    pub top_clearance_px: u32 = 0
+    pub flags: u32 = 0
 }
 
 @derive(Copy)
@@ -63,6 +70,7 @@ pub struct MacosOsStateC {
     pub fullscreen_active: u32 = 0
     pub pointer_x: i32 = 0
     pub pointer_y: i32 = 0
+    pub screen_gen: u32 = 0
 }
 
 @derive(Copy)
@@ -98,6 +106,7 @@ pub shareable extern service MacosShellFfi {
     fn apply_frame(
         handle: u64,
         mut frame: MacosNotchFrameC,
+        placements: [MacosPlacementC],
         accounts: [MacosNotchAccountC],
         text: [u8],
         profile: [u8],

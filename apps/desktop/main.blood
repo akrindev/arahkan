@@ -180,6 +180,7 @@ priv fn run_desktop_live(
     cfg_path: str,
     mac_handle: u64,
 ) -> u8 needs {
+    std.sys.Clock,
     std.sys.Env,
     std.sys.Fs,
     std.sys.Stdio,
@@ -233,11 +234,14 @@ priv fn run_desktop_live(
     } else {
         default_monitors()
     }
+    let start_ns = std.sys.Clock.now()
+    let last_screen_gen: u32 = 0u32
     let ctrl = arahkan.desktop_shell.DesktopController.new(
         config, monitors, ownership, 0.0,
     )
     if mac_handle != 0u64 {
         let os_state = arahkan.platform_shell_macos.query_macos_os_state()
+        last_screen_gen = os_state.screen_gen
         ctrl.os_dark_mode = os_state.dark_mode
         ctrl.os_reduced_motion = os_state.reduced_motion
         ctrl.os_reduced_transparency = os_state.reduced_transparency
@@ -257,13 +261,38 @@ priv fn run_desktop_live(
     runner.set_quit_policy(.Explicit)
     defer runner.close()
     while runner.next(mut state, desktop_shell_pass, draw_desktop, update_desktop) {
+        let now_ns = std.sys.Clock.now()
+        let elapsed_ns = if now_ns > start_ns { now_ns - start_ns } else { 0u64 }
+        state.now_sec = (elapsed_ns.to_f64() / 1_000_000_000.0).to_f32()
         if mac_handle != 0u64 {
+            let needs_sync = false
             let os_state = arahkan.platform_shell_macos.query_macos_os_state()
-            state.controller.os_dark_mode = os_state.dark_mode
-            state.controller.os_reduced_motion = os_state.reduced_motion
-            state.controller.os_reduced_transparency = os_state.reduced_transparency
+            if os_state.screen_gen != last_screen_gen {
+                last_screen_gen = os_state.screen_gen
+                let refreshed = arahkan.platform_shell_macos.query_macos_monitors()
+                if !refreshed.is_empty() {
+                    state.controller.set_monitors(refreshed, state.now_sec)
+                }
+            }
+            if state.controller.os_dark_mode != os_state.dark_mode {
+                state.controller.os_dark_mode = os_state.dark_mode
+                needs_sync = true
+            }
+            if state.controller.os_reduced_motion != os_state.reduced_motion {
+                state.controller.os_reduced_motion = os_state.reduced_motion
+                needs_sync = true
+            }
+            if state.controller.os_reduced_transparency != os_state.reduced_transparency {
+                state.controller.os_reduced_transparency = os_state.reduced_transparency
+                needs_sync = true
+            }
+            let ptr_changed = state.controller.pointer_x != os_state.pointer_x
+                || state.controller.pointer_y != os_state.pointer_y
             state.controller.pointer_x = os_state.pointer_x
             state.controller.pointer_y = os_state.pointer_y
+            if ptr_changed && state.controller.config.notch_bar.monitor_mode is .FollowPointer {
+                needs_sync = true
+            }
             if os_state.fullscreen_active != state.controller.notch.fullscreen_active {
                 state.controller.handle_notch_event(.FullscreenChanged(os_state.fullscreen_active), state.now_sec)
             }
@@ -282,6 +311,13 @@ priv fn run_desktop_live(
                         }
                     }
                 }
+            }
+            let unsettled = !state.controller.kinematics.is_settled(state.now_sec)
+            if needs_sync || unsettled {
+                state.controller.sync_hosts(state.now_sec)
+            }
+            if unsettled {
+                runner.wake_now()
             }
         }
         if state.config_dirty && !cfg_path.trim_view().is_empty() {
@@ -326,6 +362,7 @@ priv fn run_desktop_file_store(
     targets_path: str,
     mac_handle: u64,
 ) -> u8 needs {
+    std.sys.Clock,
     std.sys.Env,
     std.sys.Fs,
     std.sys.Stdio,
@@ -350,6 +387,7 @@ priv fn dispatch_desktop_store(
     targets_path: str,
     mac_handle: u64,
 ) -> u8 needs {
+    std.sys.Clock,
     std.sys.Env,
     std.sys.Fs,
     std.sys.Stdio,
@@ -426,8 +464,11 @@ pub fn main() -> u8 needs { std.sys.Host } {
         if std.os.target() is .MacOs {
             let mac_handle = arahkan.platform_shell_macos.open_macos_shell()
             defer arahkan.platform_shell_macos.close_macos_shell(mac_handle)
-            if config.desktop.autostart {
-                let _ = arahkan.platform_shell_macos.set_macos_autostart(true)
+            let current_autostart = arahkan.platform_shell_macos.get_macos_autostart()
+            if config.desktop.autostart != current_autostart {
+                if !arahkan.platform_shell_macos.set_macos_autostart(config.desktop.autostart) {
+                    std.sys.Stdio.eprintln("arahkan-desktop: failed to update macOS login autostart preference")
+                }
             }
             provide {
                 arahkan.platform_shell_macos.NotchHost.MacOs(mac_handle),

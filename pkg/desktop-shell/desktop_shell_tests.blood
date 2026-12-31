@@ -212,6 +212,28 @@ test "MonitorAnchorSolver handles all modes, notch clearance, offsets, and 2-3px
     assert p_clamped[0].frame.y >= m_ext.y
     assert p_clamped[0].frame.x.to_i64() + p_clamped[0].frame.width.to_i64() <= m_ext.x.to_i64() + m_ext.width.to_i64()
     assert p_clamped[0].frame.y.to_i64() + p_clamped[0].frame.height.to_i64() <= m_ext.y.to_i64() + m_ext.height.to_i64()
+
+    // Non-notched macOS display places TopCenter pill below the 25px menu bar; TopNotch seats at y = 0.
+    let ext_menubar = MonitorInfo {
+        id: "ext-menubar",
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        work_x: 0,
+        work_y: 25,
+        work_w: 1920,
+        work_h: 1055,
+        is_primary: true,
+        has_notch: false,
+    }
+    let std_cfg = NotchBarConfig {}
+    let p_std = solve_placement(ext_menubar, std_cfg, .Collapsed)
+    assert !p_std.seated_over_notch
+    assert p_std.frame.y >= 25
+    let p_notch = solve_placement(mac_notched(), std_cfg, .Collapsed)
+    assert p_notch.seated_over_notch
+    assert p_notch.frame.y == 0
 }
 
 test "NotchStateMachine enforces fullscreen yield, auto-hide reveal, and trigger rules" {

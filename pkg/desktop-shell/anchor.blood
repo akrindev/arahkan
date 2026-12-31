@@ -163,35 +163,41 @@ pub fn solve_placement(
         0u32
     }
 
-    let mx = m.x.to_i64()
-    let my = m.y.to_i64()
-    let mw = m.width.to_i64()
-    let mh = m.height.to_i64()
+    let use_work_area = !seated_over_notch && m.work_w > 0u32 && m.work_h > 0u32
+    let ax = if use_work_area { m.work_x.to_i64() } else { m.x.to_i64() }
+    let ay = if use_work_area { m.work_y.to_i64() } else { m.y.to_i64() }
+    let aw = if use_work_area { m.work_w.to_i64() } else { m.width.to_i64() }
+    let ah = if use_work_area { m.work_h.to_i64() } else { m.height.to_i64() }
     let fw = clamped_w.to_i64()
     let fh = clamped_h.to_i64()
-    let center_x = mx + (mw - fw) / 2
-    let center_y = my + (mh - fh) / 2
+    let center_x = ax + (aw - fw) / 2
+    let center_y = ay + (ah - fh) / 2
     let margin: i64 = 12
+    let my = m.y.to_i64()
 
     let (base_x, base_y) = match effective_anchor {
         .TopNotch => (center_x, my)
-        .TopCenter => (center_x, my + geo.y.to_i64())
-        .TopLeft => (mx + margin, my + margin)
-        .TopRight => (mx + mw - fw - margin, my + margin)
-        .BottomCenter => (center_x, my + mh - fh - margin)
-        .LeftEdge => (mx + margin, center_y)
-        .RightEdge => (mx + mw - fw - margin, center_y)
+        .TopCenter => (center_x, ay + (if use_work_area { margin } else { geo.y.to_i64() }))
+        .TopLeft => (ax + margin, ay + margin)
+        .TopRight => (ax + aw - fw - margin, ay + margin)
+        .BottomCenter => (center_x, ay + ah - fh - margin)
+        .LeftEdge => (ax + margin, center_y)
+        .RightEdge => (ax + aw - fw - margin, center_y)
     }
 
+    let min_x = ax
+    let max_x = if aw > fw { ax + aw - fw } else { ax }
+    let min_y = if seated_over_notch { my } else { ay }
+    let max_y = if ah > fh { ay + ah - fh } else { min_y }
     let final_x = if state is .AutoHidden || state is .HiddenFullscreen {
         base_x
     } else {
-        clamp_i64(base_x + config.offset_x.to_i64(), mx, mx + mw - fw)
+        clamp_i64(base_x + config.offset_x.to_i64(), min_x, max_x)
     }
     let final_y = if state is .AutoHidden || state is .HiddenFullscreen {
         my + geo.y.to_i64()
     } else {
-        clamp_i64(base_y + config.offset_y.to_i64(), my, my + mh - fh)
+        clamp_i64(base_y + config.offset_y.to_i64(), min_y, max_y)
     }
 
     let edge_sensor: Option<Rect> = if config.visibility is .AutoHide {

@@ -5,6 +5,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <ServiceManagement/ServiceManagement.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -13,22 +14,27 @@
 
 // Canonical C ABI structs (all 4-byte aligned, <= 64 bytes).
 typedef struct {
-    int32_t x;
-    int32_t y;
-    uint32_t width;
-    uint32_t height;
     float pose_w;
     float pose_h;
     float pose_radius;
     float pose_opacity;
     uint32_t packed_meta;
-    uint32_t top_clearance_px;
     uint32_t bottleneck_pct;
+    uint32_t reserved;
+} ArahkanNotchFrameC;
+
+typedef struct {
+    int32_t x;
+    int32_t y;
+    uint32_t width;
+    uint32_t height;
     int32_t edge_x;
     int32_t edge_y;
     uint32_t edge_w;
     uint32_t edge_h;
-} ArahkanNotchFrameC;
+    uint32_t top_clearance_px;
+    uint32_t flags;
+} ArahkanPlacementC;
 
 typedef struct {
     uint32_t remaining_pct;
@@ -65,6 +71,7 @@ typedef struct {
     uint32_t fullscreen_active;
     int32_t pointer_x;
     int32_t pointer_y;
+    uint32_t screen_gen;
 } ArahkanOsStateC;
 
 typedef struct {
@@ -123,13 +130,16 @@ enum {
 };
 
 enum {
+    ARAHKAN_PLACE_SEATED_OVER_NOTCH = (1u << 0),
+    ARAHKAN_PLACE_HAS_EDGE_SENSOR = (1u << 1),
+};
+
+enum {
     ARAHKAN_META_DARK = (1u << 16),
-    ARAHKAN_META_SEATED_OVER_NOTCH = (1u << 17),
     ARAHKAN_META_SCREEN_CAPTURE_EXCLUDED = (1u << 18),
     ARAHKAN_META_PRIVACY_REDACTED = (1u << 19),
     ARAHKAN_META_STALE = (1u << 20),
     ARAHKAN_META_PAUSED = (1u << 21),
-    ARAHKAN_META_HAS_EDGE_SENSOR = (1u << 22),
 };
 
 enum {
@@ -164,26 +174,13 @@ enum {
 #define ARAHKAN_ENVELOPE_W 640.0
 #define ARAHKAN_ENVELOPE_H 340.0
 
+static _Atomic uint32_t g_screen_gen = 0;
+
 typedef struct {
     uint32_t kind;
     uint32_t value;
     char text[128];
 } QueuedEvent;
-
-typedef struct {
-    uint32_t remaining_pct;
-    uint32_t health;
-    char provider[64];
-    char account[64];
-} AccountSnapshot;
-
-static void copy_bytes_to_buf(char *dst, size_t dst_cap, const uint8_t *src, size_t src_len) {
-    if (!dst || dst_cap == 0) return;
-    size_t n = (src && src_len > 0) ? src_len : 0;
-    if (n >= dst_cap) n = dst_cap - 1;
-    if (n > 0) memcpy(dst, src, n);
-    dst[n] = '\0';
-}
 
 static NSString *ns_from_bytes(const uint8_t *ptr, size_t len) {
     if (!ptr || len == 0) return @"";
@@ -283,7 +280,11 @@ static NSVisualEffectView *make_visual_effect_fallback(NSRect frame) {
     if (bounds.size.width < 8.0 || bounds.size.height < 8.0) return;
 
     NSColor *accent = color_hex(self.dark ? 0x38BDF8u : 0x0284C7u, 1.0);
-    NSColor *stColor = status_color(self.health, self.dark);
+    // Redact status color, percentages, and active profile names in Privacy Mode so
+    // captures never leak quota telemetry even if OS capture exclusion is unavailable.
+    NSColor *stColor = self.privacyRedacted
+        ? color_hex(self.dark ? 0x94A3B8u : 0x475569u, 1.0)
+        : status_color(self.health, self.dark);
     NSColor *fg = self.dark ? [NSColor colorWithWhite:0.96 alpha:0.95] : [NSColor colorWithWhite:0.08 alpha:0.95];
     NSColor *muted = self.dark ? [NSColor colorWithWhite:0.74 alpha:0.80] : [NSColor colorWithWhite:0.32 alpha:0.85];
     NSFont *numFont = [NSFont monospacedDigitSystemFontOfSize:12.0 weight:NSFontWeightSemibold];
@@ -291,15 +292,17 @@ static NSVisualEffectView *make_visual_effect_fallback(NSRect frame) {
     NSFont *smallFont = [NSFont systemFontOfSize:10.0 weight:NSFontWeightRegular];
 
     CGFloat topY = (self.state == ARAHKAN_STATE_EXPANDED) ? (CGFloat)self.topClearancePx : 0.0;
-    NSString *pctText = self.stale ? @"--" : [NSString stringWithFormat:@"%u%%", self.bottleneckPct];
-    NSString *profile = self.activeProfile.length > 0 ? self.activeProfile : @"balanced";
+    NSString *pctText = (self.stale || self.privacyRedacted)
+        ? @"--"
+        : [NSString stringWithFormat:@"%u%%", self.bottleneckPct];
+    NSString *rawProfile = self.activeProfile.length > 0 ? self.activeProfile : @"balanced";
+    NSString *profile = self.privacyRedacted ? @"Private" : rawProfile;
 
     NSDictionary *numAttrs = @{ NSFontAttributeName: numFont, NSForegroundColorAttributeName: fg };
     NSDictionary *labelAttrs = @{ NSFontAttributeName: labelFont, NSForegroundColorAttributeName: fg };
     NSDictionary *mutedAttrs = @{ NSFontAttributeName: smallFont, NSForegroundColorAttributeName: muted };
 
     if (self.state != ARAHKAN_STATE_EXPANDED) {
-        // Collapsed pill rendering for all 3 layout presets.
         if (self.layout == ARAHKAN_LAYOUT_RADIAL_POD) {
             CGFloat ringSize = 16.0;
             NSRect ringRect = NSMakeRect(12.0, (bounds.size.height - ringSize) * 0.5, ringSize, ringSize);
@@ -309,7 +312,9 @@ static NSVisualEffectView *make_visual_effect_fallback(NSRect frame) {
             [track stroke];
             NSBezierPath *arc = [NSBezierPath bezierPath];
             CGPoint center = CGPointMake(NSMidX(ringRect), NSMidY(ringRect));
-            CGFloat frac = self.stale ? 0.0 : fmin(1.0, fmax(0.0, (CGFloat)self.bottleneckPct / 100.0));
+            CGFloat frac = (self.stale || self.privacyRedacted)
+                ? 0.0
+                : fmin(1.0, fmax(0.0, (CGFloat)self.bottleneckPct / 100.0));
             [arc appendBezierPathWithArcWithCenter:center radius:ringSize * 0.5 startAngle:90.0 endAngle:(90.0 - 360.0 * frac) clockwise:YES];
             arc.lineWidth = 2.0;
             [stColor setStroke];
@@ -323,11 +328,10 @@ static NSVisualEffectView *make_visual_effect_fallback(NSRect frame) {
             [profile drawAtPoint:NSMakePoint(26.0, (bounds.size.height - 13.0) * 0.5) withAttributes:mutedAttrs];
             [pctText drawAtPoint:NSMakePoint(bounds.size.width - 44.0, (bounds.size.height - 15.0) * 0.5) withAttributes:numAttrs];
         } else {
-            // DynamicIslandDock (default).
             NSBezierPath *dot = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(12.0, (bounds.size.height - 8.0) * 0.5, 8.0, 8.0)];
             [stColor setFill];
             [dot fill];
-            NSString *summary = self.paused ? @"Paused" : (self.privacyRedacted ? @"Private" : profile);
+            NSString *summary = self.paused ? @"Paused" : profile;
             [summary drawAtPoint:NSMakePoint(26.0, (bounds.size.height - 14.0) * 0.5) withAttributes:labelAttrs];
             [pctText drawAtPoint:NSMakePoint(bounds.size.width - 44.0, (bounds.size.height - 15.0) * 0.5) withAttributes:numAttrs];
         }
@@ -341,14 +345,18 @@ static NSVisualEffectView *make_visual_effect_fallback(NSRect frame) {
         ? @"Telemetry Split Wing"
         : ((self.layout == ARAHKAN_LAYOUT_RADIAL_POD) ? @"Radial Ring Pod" : @"Arahkan Notch");
     [title drawAtPoint:NSMakePoint(padX, headerY) withAttributes:labelAttrs];
-    NSString *badge = self.paused ? @"PAUSED" : (self.stale ? @"STALE" : pctText);
-    [badge drawAtPoint:NSMakePoint(bounds.size.width - padX - 48.0, headerY) withAttributes:numAttrs];
+    NSString *badge = self.privacyRedacted
+        ? @"PRIVATE"
+        : (self.paused ? @"PAUSED" : (self.stale ? @"STALE" : pctText));
+    [badge drawAtPoint:NSMakePoint(bounds.size.width - padX - 58.0, headerY) withAttributes:numAttrs];
 
     CGFloat barY = headerY + 24.0;
     NSRect barTrack = NSMakeRect(padX, barY, bounds.size.width - padX * 2.0, 5.0);
     [[accent colorWithAlphaComponent:0.20] setFill];
     [[NSBezierPath bezierPathWithRoundedRect:barTrack xRadius:2.5 yRadius:2.5] fill];
-    CGFloat frac = self.stale ? 0.0 : fmin(1.0, fmax(0.0, (CGFloat)self.bottleneckPct / 100.0));
+    CGFloat frac = (self.stale || self.privacyRedacted)
+        ? 0.0
+        : fmin(1.0, fmax(0.0, (CGFloat)self.bottleneckPct / 100.0));
     NSRect barFill = NSMakeRect(padX, barY, barTrack.size.width * frac, 5.0);
     [stColor setFill];
     [[NSBezierPath bezierPathWithRoundedRect:barFill xRadius:2.5 yRadius:2.5] fill];
@@ -357,22 +365,26 @@ static NSVisualEffectView *make_visual_effect_fallback(NSRect frame) {
     NSArray<NSDictionary *> *items = self.accounts ?: @[];
     for (NSDictionary *item in items) {
         if (rowY + 24.0 > bounds.size.height - 14.0) break;
-        NSString *prov = item[@"provider"] ?: @"Provider";
-        NSString *acct = item[@"account"] ?: @"Account";
+        NSString *prov = self.privacyRedacted ? @"Provider" : (item[@"provider"] ?: @"Provider");
+        NSString *acct = self.privacyRedacted ? @"Upstream Account" : (item[@"account"] ?: @"Account");
         uint32_t pct = [item[@"pct"] unsignedIntValue];
         uint32_t h = [item[@"health"] unsignedIntValue];
-        NSColor *itemColor = status_color(h, self.dark);
+        NSColor *itemColor = self.privacyRedacted
+            ? color_hex(self.dark ? 0x94A3B8u : 0x475569u, 1.0)
+            : status_color(h, self.dark);
         NSBezierPath *dot = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(padX, rowY + 4.0, 6.0, 6.0)];
         [itemColor setFill];
         [dot fill];
         NSString *line = [NSString stringWithFormat:@"%@ · %@", prov, acct];
         [line drawAtPoint:NSMakePoint(padX + 12.0, rowY) withAttributes:mutedAttrs];
-        NSString *rp = [NSString stringWithFormat:@"%u%%", pct];
+        NSString *rp = self.privacyRedacted ? @"--" : [NSString stringWithFormat:@"%u%%", pct];
         [rp drawAtPoint:NSMakePoint(bounds.size.width - padX - 38.0, rowY) withAttributes:numAttrs];
         rowY += 22.0;
     }
 
-    NSString *footer = [NSString stringWithFormat:@"Profile: %@", profile];
+    NSString *footer = self.privacyRedacted
+        ? @"Profile: Redacted"
+        : [NSString stringWithFormat:@"Profile: %@", profile];
     [footer drawAtPoint:NSMakePoint(padX, bounds.size.height - 22.0) withAttributes:mutedAttrs];
 }
 
@@ -380,32 +392,49 @@ static NSVisualEffectView *make_visual_effect_fallback(NSRect frame) {
 
 @interface ArahkanNotchRootView : NSView
 @property (nonatomic, assign) NSRect pillRect;
-@property (nonatomic, assign) NSRect edgeSensorRect;
-@property (nonatomic, assign) bool hasEdgeSensor;
 @property (nonatomic, strong) NSTrackingArea *trackingAreaRef;
 @property (nonatomic, weak) ArahkanShellObj *shellOwner;
-- (void)installAlwaysTracking;
+- (void)installPillTracking;
 @end
 
-@interface ArahkanShellObj : NSObject
+@interface ArahkanEdgeSensorView : NSView
+@property (nonatomic, strong) NSTrackingArea *trackingAreaRef;
+@property (nonatomic, weak) ArahkanShellObj *shellOwner;
+- (void)installEdgeTracking;
+@end
+
+@interface ArahkanPanelSlot : NSObject
 @property (nonatomic, strong) ArahkanNotchPanel *panel;
 @property (nonatomic, strong) ArahkanNotchRootView *rootView;
 @property (nonatomic, strong) NSView *pillContainer;
 @property (nonatomic, strong) NSView *glassView;
 @property (nonatomic, assign) bool glassIsNative;
 @property (nonatomic, strong) ArahkanNotchContentView *contentView;
+@property (nonatomic, strong) ArahkanNotchPanel *edgePanel;
+@property (nonatomic, strong) ArahkanEdgeSensorView *edgeRootView;
+- (void)updateMousePassthroughForScreenPoint:(NSPoint)screenPt;
+- (void)hideAll;
+- (void)destroy;
+@end
+
+@interface ArahkanShellObj : NSObject
+@property (nonatomic, strong) NSMutableArray<ArahkanPanelSlot *> *slots;
 @property (nonatomic, strong) NSStatusItem *statusItem;
 @property (nonatomic, strong) NSMenu *trayMenu;
+@property (nonatomic, strong) id screenObserver;
+@property (nonatomic, strong) id globalMoveMonitor;
+@property (nonatomic, strong) id localMoveMonitor;
 @property (nonatomic, assign) pthread_mutex_t queueLock;
 @property (nonatomic, assign) BOOL queueLockInit;
 @property (nonatomic, assign) uint32_t qHead;
 @property (nonatomic, assign) uint32_t qCount;
-@property (nonatomic, assign) bool lastPointerInEdge;
 - (void)pushEventKind:(uint32_t)kind value:(uint32_t)value text:(const char *)text;
 - (uint32_t)popEvent:(ArahkanEventC *)outEvent textPtr:(uint8_t *)textPtr textCap:(size_t)textCap;
 - (NSMenu *)buildMenuWithFlags:(uint32_t)flags activeProfile:(NSString *)activeProfile profiles:(NSArray<NSString *> *)profiles;
+- (ArahkanPanelSlot *)ensureSlotAtIndex:(size_t)index;
+- (void)installObservers;
 - (void)ensureStatusItem;
-- (void)popupContextMenuAtEvent:(NSEvent *)event;
+- (void)popupContextMenuAtEvent:(NSEvent *)event forView:(NSView *)view;
 - (void)destroyResources;
 @end
 
@@ -418,44 +447,33 @@ static NSVisualEffectView *make_visual_effect_fallback(NSRect frame) {
     if (NSPointInRect(local, self.pillRect)) {
         return [super hitTest:point] ?: self;
     }
-    if (self.hasEdgeSensor && NSPointInRect(local, self.edgeSensorRect)) {
-        return self;
-    }
     return nil;
 }
 
-- (void)installAlwaysTracking {
+- (void)installPillTracking {
     if (self.trackingAreaRef) {
         [self removeTrackingArea:self.trackingAreaRef];
         self.trackingAreaRef = nil;
     }
-    NSTrackingAreaOptions opts = NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved | NSTrackingActiveAlways | NSTrackingInVisibleRect;
-    NSTrackingArea *area = [[NSTrackingArea alloc] initWithRect:self.bounds options:opts owner:self userInfo:nil];
+    // Track strictly the visible pill bounds (no NSTrackingInVisibleRect) so hover
+    // transitions fire at the pill boundary rather than the 640x340 envelope.
+    NSTrackingAreaOptions opts = NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways;
+    NSTrackingArea *area = [[NSTrackingArea alloc] initWithRect:self.pillRect
+                                                        options:opts
+                                                          owner:self
+                                                       userInfo:@{ @"zone": @"pill" }];
     [self addTrackingArea:area];
     self.trackingAreaRef = area;
 }
 
 - (void)mouseEntered:(NSEvent *)event {
-    NSPoint local = [self convertPoint:event.locationInWindow fromView:nil];
-    if (self.hasEdgeSensor && NSPointInRect(local, self.edgeSensorRect) && !NSPointInRect(local, self.pillRect)) {
-        [self.shellOwner pushEventKind:ARAHKAN_EV_EDGE_REVEAL_ENTER value:0 text:NULL];
-    } else if (NSPointInRect(local, self.pillRect)) {
-        [self.shellOwner pushEventKind:ARAHKAN_EV_HOVER_ENTER value:0 text:NULL];
-    }
+    (void)event;
+    [self.shellOwner pushEventKind:ARAHKAN_EV_HOVER_ENTER value:0 text:NULL];
 }
 
 - (void)mouseExited:(NSEvent *)event {
     (void)event;
     [self.shellOwner pushEventKind:ARAHKAN_EV_HOVER_LEAVE value:0 text:NULL];
-}
-
-- (void)mouseMoved:(NSEvent *)event {
-    NSPoint local = [self convertPoint:event.locationInWindow fromView:nil];
-    bool inEdge = self.hasEdgeSensor && NSPointInRect(local, self.edgeSensorRect);
-    if (inEdge && !self.shellOwner.lastPointerInEdge) {
-        [self.shellOwner pushEventKind:ARAHKAN_EV_EDGE_REVEAL_ENTER value:0 text:NULL];
-    }
-    self.shellOwner.lastPointerInEdge = inEdge;
 }
 
 - (void)mouseDown:(NSEvent *)event {
@@ -470,8 +488,76 @@ static NSVisualEffectView *make_visual_effect_fallback(NSRect frame) {
 - (void)rightMouseDown:(NSEvent *)event {
     NSPoint local = [self convertPoint:event.locationInWindow fromView:nil];
     if (NSPointInRect(local, self.pillRect)) {
-        [self.shellOwner popupContextMenuAtEvent:event];
+        [self.shellOwner popupContextMenuAtEvent:event forView:self];
     }
+}
+
+@end
+
+@implementation ArahkanEdgeSensorView
+
+- (BOOL)isFlipped { return YES; }
+
+- (void)installEdgeTracking {
+    if (self.trackingAreaRef) {
+        [self removeTrackingArea:self.trackingAreaRef];
+        self.trackingAreaRef = nil;
+    }
+    NSTrackingAreaOptions opts = NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect;
+    NSTrackingArea *area = [[NSTrackingArea alloc] initWithRect:self.bounds
+                                                        options:opts
+                                                          owner:self
+                                                       userInfo:@{ @"zone": @"edge" }];
+    [self addTrackingArea:area];
+    self.trackingAreaRef = area;
+}
+
+- (void)mouseEntered:(NSEvent *)event {
+    (void)event;
+    [self.shellOwner pushEventKind:ARAHKAN_EV_EDGE_REVEAL_ENTER value:0 text:NULL];
+}
+
+@end
+
+@implementation ArahkanPanelSlot
+
+- (void)updateMousePassthroughForScreenPoint:(NSPoint)screenPt {
+    if (!self.panel || !self.rootView) return;
+    NSPoint winPt = [self.panel convertPointFromScreen:screenPt];
+    NSPoint local = [self.rootView convertPoint:winPt fromView:nil];
+    BOOL inside = NSPointInRect(local, self.rootView.pillRect);
+    self.panel.ignoresMouseEvents = !inside;
+}
+
+- (void)hideAll {
+    if (self.panel) [self.panel orderOut:nil];
+    if (self.edgePanel) [self.edgePanel orderOut:nil];
+}
+
+- (void)destroy {
+    if (self.edgePanel) {
+        @try {
+            [self.edgePanel orderOut:nil];
+            [self.edgePanel close];
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
+        self.edgePanel = nil;
+    }
+    self.edgeRootView = nil;
+    if (self.panel) {
+        @try {
+            [self.panel orderOut:nil];
+            [self.panel close];
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
+        self.panel = nil;
+    }
+    self.rootView = nil;
+    self.pillContainer = nil;
+    self.glassView = nil;
+    self.contentView = nil;
 }
 
 @end
@@ -483,6 +569,7 @@ static NSVisualEffectView *make_visual_effect_fallback(NSRect frame) {
 - (instancetype)init {
     self = [super init];
     if (self) {
+        _slots = [NSMutableArray array];
         if (pthread_mutex_init(&_queueLock, NULL) == 0) {
             _queueLockInit = YES;
         }
@@ -594,7 +681,8 @@ static NSVisualEffectView *make_visual_effect_fallback(NSRect frame) {
     syncItem.target = self;
     [menu addItem:syncItem];
 
-    NSString *pauseTitle = (flags & ARAHKAN_TRAY_PAUSED) ? @"Resume Routing" : @"Pause Routing";
+    // Toggle pauses Desktop live UI updates without affecting Gateway request routing.
+    NSString *pauseTitle = (flags & ARAHKAN_TRAY_PAUSED) ? @"Resume Live Updates" : @"Pause Live Updates";
     NSMenuItem *pauseItem = [[NSMenuItem alloc] initWithTitle:pauseTitle action:@selector(onMenuTogglePaused:) keyEquivalent:@""];
     pauseItem.target = self;
     [menu addItem:pauseItem];
@@ -609,8 +697,57 @@ static NSVisualEffectView *make_visual_effect_fallback(NSRect frame) {
     return menu;
 }
 
-- (bool)ensurePanel {
-    if (self.panel) return true;
+- (void)installObservers {
+    if (!self.screenObserver) {
+        self.screenObserver = [[NSNotificationCenter defaultCenter]
+            addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(NSNotification *note) {
+                        (void)note;
+                        atomic_fetch_add(&g_screen_gen, 1u);
+                    }];
+    }
+    __weak ArahkanShellObj *weakSelf = self;
+    if (!self.globalMoveMonitor) {
+        @try {
+            self.globalMoveMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskMouseMoved
+                                                                            handler:^(NSEvent *ev) {
+                                                                                (void)ev;
+                                                                                ArahkanShellObj *strong = weakSelf;
+                                                                                if (!strong) return;
+                                                                                NSPoint pt = [NSEvent mouseLocation];
+                                                                                for (ArahkanPanelSlot *s in strong.slots) {
+                                                                                    [s updateMousePassthroughForScreenPoint:pt];
+                                                                                }
+                                                                            }];
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
+    }
+    if (!self.localMoveMonitor) {
+        @try {
+            self.localMoveMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskMouseMoved
+                                                                          handler:^NSEvent *(NSEvent *ev) {
+                                                                              ArahkanShellObj *strong = weakSelf;
+                                                                              if (strong) {
+                                                                                  NSPoint pt = [NSEvent mouseLocation];
+                                                                                  for (ArahkanPanelSlot *s in strong.slots) {
+                                                                                      [s updateMousePassthroughForScreenPoint:pt];
+                                                                                  }
+                                                                              }
+                                                                              return ev;
+                                                                          }];
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
+    }
+}
+
+- (ArahkanPanelSlot *)ensureSlotAtIndex:(size_t)index {
+    if (index < self.slots.count) {
+        return self.slots[index];
+    }
     @try {
         (void)[NSApplication sharedApplication];
         NSRect envRect = NSMakeRect(0.0, 0.0, ARAHKAN_ENVELOPE_W, ARAHKAN_ENVELOPE_H);
@@ -619,7 +756,7 @@ static NSVisualEffectView *make_visual_effect_fallback(NSRect frame) {
                                                                        styleMask:style
                                                                          backing:NSBackingStoreBuffered
                                                                            defer:NO];
-        if (!panel) return false;
+        if (!panel) return nil;
         panel.opaque = NO;
         panel.backgroundColor = [NSColor clearColor];
         panel.hasShadow = NO;
@@ -630,15 +767,16 @@ static NSVisualEffectView *make_visual_effect_fallback(NSRect frame) {
         panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces
             | NSWindowCollectionBehaviorStationary
             | NSWindowCollectionBehaviorIgnoresCycle;
-        panel.ignoresMouseEvents = NO;
+        panel.ignoresMouseEvents = YES;
         panel.acceptsMouseMovedEvents = YES;
 
         ArahkanNotchRootView *root = [[ArahkanNotchRootView alloc] initWithFrame:envRect];
         root.wantsLayer = YES;
         root.layer.backgroundColor = [NSColor clearColor].CGColor;
+        root.pillRect = NSMakeRect((ARAHKAN_ENVELOPE_W - 236.0) * 0.5, 0.0, 236.0, 34.0);
         root.shellOwner = self;
 
-        NSView *pill = [[NSView alloc] initWithFrame:NSMakeRect(0.0, 0.0, 236.0, 34.0)];
+        NSView *pill = [[NSView alloc] initWithFrame:root.pillRect];
         pill.wantsLayer = YES;
         pill.layer.cornerCurve = kCACornerCurveContinuous;
         pill.layer.masksToBounds = YES;
@@ -653,19 +791,47 @@ static NSVisualEffectView *make_visual_effect_fallback(NSRect frame) {
         [pill addSubview:content];
 
         [root addSubview:pill];
-        [root installAlwaysTracking];
+        [root installPillTracking];
         panel.contentView = root;
 
-        self.panel = panel;
-        self.rootView = root;
-        self.pillContainer = pill;
-        self.glassView = glass;
-        self.glassIsNative = usedNative;
-        self.contentView = content;
-        return true;
+        // Separate transparent edge-sensor panel spanning the full display edge for AutoHide.
+        ArahkanNotchPanel *edgePanel = [[ArahkanNotchPanel alloc] initWithContentRect:NSMakeRect(0.0, 0.0, 236.0, 2.0)
+                                                                            styleMask:style
+                                                                              backing:NSBackingStoreBuffered
+                                                                                defer:NO];
+        ArahkanEdgeSensorView *edgeRoot = nil;
+        if (edgePanel) {
+            edgePanel.opaque = NO;
+            edgePanel.backgroundColor = [NSColor clearColor];
+            edgePanel.hasShadow = NO;
+            edgePanel.hidesOnDeactivate = NO;
+            edgePanel.floatingPanel = YES;
+            edgePanel.level = NSStatusWindowLevel + 1;
+            edgePanel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces
+                | NSWindowCollectionBehaviorStationary
+                | NSWindowCollectionBehaviorIgnoresCycle;
+            edgePanel.ignoresMouseEvents = YES;
+            edgePanel.acceptsMouseMovedEvents = YES;
+            edgeRoot = [[ArahkanEdgeSensorView alloc] initWithFrame:NSMakeRect(0.0, 0.0, 236.0, 2.0)];
+            edgeRoot.shellOwner = self;
+            [edgeRoot installEdgeTracking];
+            edgePanel.contentView = edgeRoot;
+        }
+
+        ArahkanPanelSlot *slot = [[ArahkanPanelSlot alloc] init];
+        slot.panel = panel;
+        slot.rootView = root;
+        slot.pillContainer = pill;
+        slot.glassView = glass;
+        slot.glassIsNative = usedNative;
+        slot.contentView = content;
+        slot.edgePanel = edgePanel;
+        slot.edgeRootView = edgeRoot;
+        [self.slots addObject:slot];
+        return slot;
     } @catch (NSException *ex) {
         (void)ex;
-        return false;
+        return nil;
     }
 }
 
@@ -684,16 +850,28 @@ static NSVisualEffectView *make_visual_effect_fallback(NSRect frame) {
     }
 }
 
-- (void)popupContextMenuAtEvent:(NSEvent *)event {
+- (void)popupContextMenuAtEvent:(NSEvent *)event forView:(NSView *)view {
     if (!self.trayMenu) {
         self.trayMenu = [self buildMenuWithFlags:0 activeProfile:@"balanced" profiles:@[@"balanced"]];
     }
-    if (self.rootView && self.trayMenu) {
-        [NSMenu popUpContextMenu:self.trayMenu withEvent:event forView:self.rootView];
+    if (view && self.trayMenu) {
+        [NSMenu popUpContextMenu:self.trayMenu withEvent:event forView:view];
     }
 }
 
 - (void)destroyResources {
+    if (self.screenObserver) {
+        [[NSNotificationCenter defaultCenter] removeObserver:self.screenObserver];
+        self.screenObserver = nil;
+    }
+    if (self.globalMoveMonitor) {
+        [NSEvent removeMonitor:self.globalMoveMonitor];
+        self.globalMoveMonitor = nil;
+    }
+    if (self.localMoveMonitor) {
+        [NSEvent removeMonitor:self.localMoveMonitor];
+        self.localMoveMonitor = nil;
+    }
     if (self.statusItem) {
         @try {
             [[NSStatusBar systemStatusBar] removeStatusItem:self.statusItem];
@@ -702,19 +880,10 @@ static NSVisualEffectView *make_visual_effect_fallback(NSRect frame) {
         }
         self.statusItem = nil;
     }
-    if (self.panel) {
-        @try {
-            [self.panel orderOut:nil];
-            [self.panel close];
-        } @catch (NSException *ex) {
-            (void)ex;
-        }
-        self.panel = nil;
+    for (ArahkanPanelSlot *slot in self.slots) {
+        [slot destroy];
     }
-    self.rootView = nil;
-    self.pillContainer = nil;
-    self.glassView = nil;
-    self.contentView = nil;
+    [self.slots removeAllObjects];
     self.trayMenu = nil;
 }
 
@@ -750,6 +919,7 @@ uint64_t arahkan_macos_shell_create(void) {
     @autoreleasepool {
         ArahkanShellObj *obj = [[ArahkanShellObj alloc] init];
         if (!obj) return 0;
+        [obj installObservers];
         return (uint64_t)(uintptr_t)(__bridge_retained void *)obj;
     }
 }
@@ -766,6 +936,8 @@ void arahkan_macos_shell_destroy(uint64_t handle) {
 int32_t arahkan_macos_shell_apply_frame(
     uint64_t handle,
     const ArahkanNotchFrameC *frame,
+    const ArahkanPlacementC *placements,
+    size_t placements_len,
     const ArahkanNotchAccountC *accounts,
     size_t accounts_len,
     const uint8_t *text_ptr,
@@ -776,7 +948,7 @@ int32_t arahkan_macos_shell_apply_frame(
     if (handle == 0 || !frame) return -1;
     @autoreleasepool {
         ArahkanShellObj *obj = (__bridge ArahkanShellObj *)(void *)(uintptr_t)handle;
-        if (![obj ensurePanel]) return -1;
+        [obj installObservers];
 
         uint32_t meta = frame->packed_meta;
         uint32_t state = meta & 0xFu;
@@ -784,89 +956,15 @@ int32_t arahkan_macos_shell_apply_frame(
         uint32_t material = (meta >> 8) & 0xFu;
         uint32_t health = (meta >> 12) & 0xFu;
         bool dark = (meta & ARAHKAN_META_DARK) != 0;
-        bool seatedOverNotch = (meta & ARAHKAN_META_SEATED_OVER_NOTCH) != 0;
         bool screenCaptureExcluded = (meta & ARAHKAN_META_SCREEN_CAPTURE_EXCLUDED) != 0;
         bool privacyRedacted = (meta & ARAHKAN_META_PRIVACY_REDACTED) != 0;
         bool stale = (meta & ARAHKAN_META_STALE) != 0;
         bool paused = (meta & ARAHKAN_META_PAUSED) != 0;
-        bool hasEdgeSensor = (meta & ARAHKAN_META_HAS_EDGE_SENSOR) != 0;
 
-        ArahkanNotchPanel *panel = obj.panel;
-        panel.level = seatedOverNotch ? (NSStatusWindowLevel + 1) : NSStatusWindowLevel;
-        [panel setSharingType:screenCaptureExcluded ? NSWindowSharingNone : NSWindowSharingReadOnly];
-
-        CGFloat envW = fmax((CGFloat)frame->width, ARAHKAN_ENVELOPE_W);
-        CGFloat envH = fmax((CGFloat)frame->height, ARAHKAN_ENVELOPE_H);
-        CGFloat pillW = fmax(2.0, (CGFloat)(frame->pose_w > 0.0f ? frame->pose_w : (float)frame->width));
-        CGFloat pillH = fmax(2.0, (CGFloat)(frame->pose_h > 0.0f ? frame->pose_h : (float)frame->height));
-        CGFloat radius = fmax(0.0, (CGFloat)frame->pose_radius);
-        CGFloat opacity = fmin(1.0, fmax(0.0, (CGFloat)frame->pose_opacity));
-
-        CGFloat topH = primary_screen_top_height();
-        CGFloat centerX = (CGFloat)frame->x + (CGFloat)frame->width * 0.5;
-        CGFloat envOriginX = centerX - envW * 0.5;
-        CGFloat envTopY = (CGFloat)frame->y;
-        CGFloat appKitY = topH - (envTopY + envH);
-        [panel setFrame:NSMakeRect(envOriginX, appKitY, envW, envH) display:NO];
-
-        NSRect pillRect = NSMakeRect((envW - pillW) * 0.5, 0.0, pillW, pillH);
-        obj.rootView.frame = NSMakeRect(0.0, 0.0, envW, envH);
-        obj.rootView.pillRect = pillRect;
-        obj.rootView.hasEdgeSensor = hasEdgeSensor;
-        if (hasEdgeSensor) {
-            obj.rootView.edgeSensorRect = NSMakeRect(
-                (CGFloat)frame->edge_x - envOriginX,
-                (CGFloat)frame->edge_y - envTopY,
-                (CGFloat)frame->edge_w,
-                (CGFloat)frame->edge_h
-            );
-        } else {
-            obj.rootView.edgeSensorRect = NSZeroRect;
-        }
-        [obj.rootView installAlwaysTracking];
-
-        obj.pillContainer.frame = pillRect;
-        obj.pillContainer.alphaValue = opacity;
-        obj.pillContainer.layer.cornerRadius = radius;
-        obj.pillContainer.layer.cornerCurve = kCACornerCurveContinuous;
-        obj.pillContainer.layer.borderWidth = 1.0;
-        NSColor *rimColor = dark ? [NSColor colorWithWhite:1.0 alpha:0.20] : [NSColor colorWithWhite:0.0 alpha:0.14];
-        obj.pillContainer.layer.borderColor = rimColor.CGColor;
-
-        CGFloat tintAlpha = (material == ARAHKAN_MATERIAL_GLASS_SUBTLE) ? 0.52 : (dark ? 0.74 : 0.78);
-        NSColor *tint = color_hex(dark ? 0x0B1120u : 0xF8FAFCu, (material == ARAHKAN_MATERIAL_SOLID) ? 1.0 : tintAlpha);
-
-        if (material == ARAHKAN_MATERIAL_SOLID) {
-            obj.glassView.hidden = YES;
-            obj.pillContainer.layer.backgroundColor = tint.CGColor;
-        } else {
-            obj.glassView.hidden = NO;
-            obj.pillContainer.layer.backgroundColor = [NSColor clearColor].CGColor;
-            if (obj.glassIsNative) {
-                set_glass_kvc_safe(obj.glassView, @(radius), @"cornerRadius", @"setCornerRadius:");
-                set_glass_kvc_safe(obj.glassView, tint, @"tintColor", @"setTintColor:");
-            } else {
-                obj.glassView.wantsLayer = YES;
-                obj.glassView.layer.backgroundColor = tint.CGColor;
-                NSAppearanceName apName = dark ? NSAppearanceNameVibrantDark : NSAppearanceNameVibrantLight;
-                obj.glassView.appearance = [NSAppearance appearanceNamed:apName];
-            }
-        }
-
-        obj.contentView.state = state;
-        obj.contentView.layout = layout;
-        obj.contentView.dark = dark;
-        obj.contentView.stale = stale;
-        obj.contentView.paused = paused;
-        obj.contentView.privacyRedacted = privacyRedacted;
-        obj.contentView.health = health;
-        obj.contentView.bottleneckPct = frame->bottleneck_pct;
-        obj.contentView.topClearancePx = frame->top_clearance_px;
-        obj.contentView.activeProfile = ns_from_bytes(profile_ptr, profile_len);
-
+        NSString *activeProfile = ns_from_bytes(profile_ptr, profile_len);
         NSMutableArray<NSDictionary *> *acctItems = [NSMutableArray array];
-        size_t count = accounts_len > ARAHKAN_MAX_ACCOUNTS ? ARAHKAN_MAX_ACCOUNTS : accounts_len;
-        for (size_t i = 0; i < count; i++) {
+        size_t acctCount = accounts_len > ARAHKAN_MAX_ACCOUNTS ? ARAHKAN_MAX_ACCOUNTS : accounts_len;
+        for (size_t i = 0; i < acctCount; i++) {
             const ArahkanNotchAccountC *a = &accounts[i];
             NSString *prov = @"Provider";
             NSString *acct = @"Account";
@@ -883,13 +981,107 @@ int32_t arahkan_macos_shell_apply_frame(
                 @"health": @(a->health),
             }];
         }
-        obj.contentView.accounts = acctItems;
-        [obj.contentView setNeedsDisplay:YES];
 
-        if (state == ARAHKAN_STATE_HIDDEN_FULLSCREEN || (state == ARAHKAN_STATE_AUTO_HIDDEN && !hasEdgeSensor)) {
-            [panel orderOut:nil];
-        } else {
-            [panel orderFrontRegardless];
+        CGFloat topH = primary_screen_top_height();
+        NSPoint mouseScreen = [NSEvent mouseLocation];
+        NSColor *rimColor = dark ? [NSColor colorWithWhite:1.0 alpha:0.20] : [NSColor colorWithWhite:0.0 alpha:0.14];
+        CGFloat tintAlpha = (material == ARAHKAN_MATERIAL_GLASS_SUBTLE) ? 0.52 : (dark ? 0.74 : 0.78);
+        NSColor *tint = color_hex(dark ? 0x0B1120u : 0xF8FAFCu, (material == ARAHKAN_MATERIAL_SOLID) ? 1.0 : tintAlpha);
+
+        for (size_t i = 0; i < placements_len; i++) {
+            const ArahkanPlacementC *p = &placements[i];
+            ArahkanPanelSlot *slot = [obj ensureSlotAtIndex:i];
+            if (!slot) return -1;
+
+            bool seatedOverNotch = (p->flags & ARAHKAN_PLACE_SEATED_OVER_NOTCH) != 0;
+            bool hasEdgeSensor = (p->flags & ARAHKAN_PLACE_HAS_EDGE_SENSOR) != 0;
+
+            ArahkanNotchPanel *panel = slot.panel;
+            panel.level = seatedOverNotch ? (NSStatusWindowLevel + 1) : NSStatusWindowLevel;
+            // Sets legacy NSWindowSharingNone per Issue #34. Capture exclusion is not guaranteed
+            // on macOS 15.4+ ScreenCaptureKit, so Privacy Mode also redacts rendered content.
+            [panel setSharingType:screenCaptureExcluded ? NSWindowSharingNone : NSWindowSharingReadOnly];
+
+            CGFloat envW = fmax((CGFloat)p->width, ARAHKAN_ENVELOPE_W);
+            CGFloat envH = fmax((CGFloat)p->height, ARAHKAN_ENVELOPE_H);
+            CGFloat pillW = fmax(2.0, (CGFloat)(frame->pose_w > 0.0f ? frame->pose_w : (float)p->width));
+            CGFloat pillH = fmax(2.0, (CGFloat)(frame->pose_h > 0.0f ? frame->pose_h : (float)p->height));
+            CGFloat radius = fmax(0.0, (CGFloat)frame->pose_radius);
+            CGFloat opacity = fmin(1.0, fmax(0.0, (CGFloat)frame->pose_opacity));
+
+            CGFloat centerX = (CGFloat)p->x + (CGFloat)p->width * 0.5;
+            CGFloat envOriginX = centerX - envW * 0.5;
+            CGFloat envTopY = (CGFloat)p->y;
+            CGFloat appKitY = topH - (envTopY + envH);
+            [panel setFrame:NSMakeRect(envOriginX, appKitY, envW, envH) display:NO];
+
+            NSRect pillRect = NSMakeRect((envW - pillW) * 0.5, 0.0, pillW, pillH);
+            slot.rootView.frame = NSMakeRect(0.0, 0.0, envW, envH);
+            slot.rootView.pillRect = pillRect;
+            [slot.rootView installPillTracking];
+
+            slot.pillContainer.frame = pillRect;
+            slot.pillContainer.alphaValue = opacity;
+            slot.pillContainer.layer.cornerRadius = radius;
+            slot.pillContainer.layer.cornerCurve = kCACornerCurveContinuous;
+            slot.pillContainer.layer.borderWidth = 1.0;
+            slot.pillContainer.layer.borderColor = rimColor.CGColor;
+
+            if (material == ARAHKAN_MATERIAL_SOLID) {
+                slot.glassView.hidden = YES;
+                slot.pillContainer.layer.backgroundColor = tint.CGColor;
+            } else {
+                slot.glassView.hidden = NO;
+                slot.pillContainer.layer.backgroundColor = [NSColor clearColor].CGColor;
+                if (slot.glassIsNative) {
+                    set_glass_kvc_safe(slot.glassView, @(radius), @"cornerRadius", @"setCornerRadius:");
+                    set_glass_kvc_safe(slot.glassView, tint, @"tintColor", @"setTintColor:");
+                } else {
+                    slot.glassView.wantsLayer = YES;
+                    slot.glassView.layer.backgroundColor = tint.CGColor;
+                    NSAppearanceName apName = dark ? NSAppearanceNameVibrantDark : NSAppearanceNameVibrantLight;
+                    slot.glassView.appearance = [NSAppearance appearanceNamed:apName];
+                }
+            }
+
+            slot.contentView.state = state;
+            slot.contentView.layout = layout;
+            slot.contentView.dark = dark;
+            slot.contentView.stale = stale;
+            slot.contentView.paused = paused;
+            slot.contentView.privacyRedacted = privacyRedacted;
+            slot.contentView.health = health;
+            slot.contentView.bottleneckPct = frame->bottleneck_pct;
+            slot.contentView.topClearancePx = p->top_clearance_px;
+            slot.contentView.activeProfile = activeProfile;
+            slot.contentView.accounts = acctItems;
+            [slot.contentView setNeedsDisplay:YES];
+
+            [slot updateMousePassthroughForScreenPoint:mouseScreen];
+
+            if (state == ARAHKAN_STATE_HIDDEN_FULLSCREEN || state == ARAHKAN_STATE_AUTO_HIDDEN) {
+                [panel orderOut:nil];
+            } else {
+                [panel orderFrontRegardless];
+            }
+
+            // Dedicated full-display-edge sensor panel for AutoHide reveal.
+            if (slot.edgePanel && slot.edgeRootView) {
+                if (hasEdgeSensor && state == ARAHKAN_STATE_AUTO_HIDDEN && p->edge_w > 0 && p->edge_h > 0) {
+                    CGFloat edgeAppKitY = topH - ((CGFloat)p->edge_y + (CGFloat)p->edge_h);
+                    [slot.edgePanel setFrame:NSMakeRect((CGFloat)p->edge_x, edgeAppKitY, (CGFloat)p->edge_w, (CGFloat)p->edge_h) display:NO];
+                    slot.edgeRootView.frame = NSMakeRect(0.0, 0.0, (CGFloat)p->edge_w, (CGFloat)p->edge_h);
+                    [slot.edgeRootView installEdgeTracking];
+                    [slot.edgePanel orderFrontRegardless];
+                } else {
+                    [slot.edgePanel orderOut:nil];
+                }
+            }
+        }
+
+        // Hide any extra panel slots beyond current placement count.
+        for (size_t i = placements_len; i < obj.slots.count; i++) {
+            [obj.slots[i] hideAll];
         }
         return 0;
     }
@@ -899,8 +1091,8 @@ void arahkan_macos_shell_hide_all(uint64_t handle) {
     if (handle == 0) return;
     @autoreleasepool {
         ArahkanShellObj *obj = (__bridge ArahkanShellObj *)(void *)(uintptr_t)handle;
-        if (obj.panel) {
-            [obj.panel orderOut:nil];
+        for (ArahkanPanelSlot *slot in obj.slots) {
+            [slot hideAll];
         }
     }
 }
@@ -1033,6 +1225,7 @@ void arahkan_macos_shell_query_os_state(ArahkanOsStateC *out_state) {
     if (!out_state) return;
     memset(out_state, 0, sizeof(*out_state));
     out_state->dark_mode = 1u;
+    out_state->screen_gen = atomic_load(&g_screen_gen);
     @autoreleasepool {
         @try {
             NSAppearance *ap = [NSApp effectiveAppearance] ?: [NSAppearance currentDrawingAppearance];
@@ -1049,10 +1242,11 @@ void arahkan_macos_shell_query_os_state(ArahkanOsStateC *out_state) {
             CGFloat topH = primary_screen_top_height();
             out_state->pointer_x = (int32_t)mouse.x;
             out_state->pointer_y = (int32_t)(topH - mouse.y);
-            // Detect fullscreen Space on main screen safely (returns 0 on headless CI).
+
+            // Match each frontmost layer-0 window to its containing display in top-left global coords,
+            // accounting for macOS notched safeAreaInsets.top without treating maximized windows as fullscreen.
             NSArray<NSScreen *> *screens = [NSScreen screens];
             if (screens.count > 0) {
-                NSRect frame = screens[0].frame;
                 NSRunningApplication *front = ws.frontmostApplication;
                 pid_t frontPid = front ? front.processIdentifier : 0;
                 if (frontPid > 0) {
@@ -1072,12 +1266,36 @@ void arahkan_macos_shell_query_os_state(ArahkanOsStateC *out_state) {
                             CFDictionaryRef boundsRef = (CFDictionaryRef)CFDictionaryGetValue(dict, kCGWindowBounds);
                             if (!boundsRef) continue;
                             CGRect b = CGRectZero;
-                            if (CGRectMakeWithDictionaryRepresentation(boundsRef, &b)) {
-                                if (b.size.width >= frame.size.width - 1.0 && b.size.height >= frame.size.height - 1.0) {
-                                    out_state->fullscreen_active = 1u;
-                                    break;
+                            if (!CGRectMakeWithDictionaryRepresentation(boundsRef, &b)) continue;
+                            CGFloat cx = b.origin.x + b.size.width * 0.5;
+                            CGFloat cy = b.origin.y + b.size.height * 0.5;
+                            for (NSScreen *scr in screens) {
+                                NSRect fr = scr.frame;
+                                NSRect vf = scr.visibleFrame;
+                                CGFloat sx = fr.origin.x;
+                                CGFloat sy = topH - (fr.origin.y + fr.size.height);
+                                CGFloat sw = fr.size.width;
+                                CGFloat sh = fr.size.height;
+                                if (cx < sx || cx >= sx + sw || cy < sy || cy >= sy + sh) continue;
+                                CGFloat safeTop = 0.0;
+                                if (@available(macOS 12.0, *)) {
+                                    safeTop = scr.safeAreaInsets.top;
                                 }
+                                CGFloat visTop = topH - (vf.origin.y + vf.size.height);
+                                CGFloat visH = vf.size.height;
+                                CGFloat expectedH = (safeTop > 0.0) ? (sh - safeTop) : sh;
+                                BOOL alignedX = fabs(b.origin.x - sx) <= 2.0;
+                                BOOL alignedY = (fabs(b.origin.y - sy) <= 2.0)
+                                    || (safeTop > 0.0 && fabs(b.origin.y - (sy + safeTop)) <= 2.0);
+                                BOOL fullW = b.size.width >= sw - 2.0;
+                                BOOL fullH = b.size.height >= expectedH - 2.0;
+                                BOOL beyondWorkArea = (b.size.height > visH + 1.0) || (b.origin.y < visTop - 1.0);
+                                if (alignedX && alignedY && fullW && fullH && beyondWorkArea) {
+                                    out_state->fullscreen_active = 1u;
+                                }
+                                break;
                             }
+                            if (out_state->fullscreen_active) break;
                         }
                         CFRelease(winList);
                     }
@@ -1128,37 +1346,34 @@ int32_t arahkan_macos_shell_smoke_test(ArahkanSmokeReportC *out_report) {
     @autoreleasepool {
         uint32_t flags = 0u;
         ArahkanShellObj *obj = [[ArahkanShellObj alloc] init];
-        if (!obj || ![obj ensurePanel]) {
-            return -1;
-        }
+        if (!obj) return -1;
+        ArahkanPanelSlot *slot = [obj ensureSlotAtIndex:0];
+        if (!slot || !slot.panel) return -1;
+
         flags |= ARAHKAN_SMOKE_PANEL_CREATED;
-        ArahkanNotchPanel *panel = obj.panel;
+        ArahkanNotchPanel *panel = slot.panel;
         if ((panel.styleMask & NSWindowStyleMaskNonactivatingPanel) != 0
             && ![panel canBecomeKeyWindow]
             && ![panel canBecomeMainWindow]) {
             flags |= ARAHKAN_SMOKE_NON_ACTIVATING_OK;
         }
-        if (obj.glassView) {
+        if (slot.glassView) {
             flags |= ARAHKAN_SMOKE_GLASS_VIEW_CREATED;
         }
-        if (obj.glassIsNative) {
+        if (slot.glassIsNative) {
             flags |= ARAHKAN_SMOKE_USED_GLASS_EFFECT_VIEW;
         }
-        // Explicitly verify behind-window NSVisualEffectView fallback (macOS 15 contract).
         NSVisualEffectView *fallback = make_visual_effect_fallback(NSMakeRect(0.0, 0.0, 236.0, 34.0));
         if (fallback && fallback.blendingMode == NSVisualEffectBlendingModeBehindWindow) {
             flags |= ARAHKAN_SMOKE_VISUAL_EFFECT_FALLBACK_OK;
         }
-        if (obj.rootView.trackingAreaRef && (obj.rootView.trackingAreaRef.options & NSTrackingActiveAlways) != 0) {
-            flags |= ARAHKAN_SMOKE_TRACKING_AREA_ATTACHED;
-        }
 
-        // Exercise all 3 layouts in Collapsed and Expanded (38 px clearance).
         uint32_t layouts[3] = { ARAHKAN_LAYOUT_DYNAMIC_ISLAND, ARAHKAN_LAYOUT_SPLIT_WING, ARAHKAN_LAYOUT_RADIAL_POD };
         uint32_t layoutOkCount = 0u;
         bool clearanceOk = true;
         bool clickThroughOk = true;
         bool sharingNoneOk = true;
+        bool trackingOk = true;
         uint64_t handle = (uint64_t)(uintptr_t)(__bridge void *)obj;
         const char *profile = "balanced";
         const char *text = "openaiPrimary";
@@ -1168,43 +1383,71 @@ int32_t arahkan_macos_shell_smoke_test(ArahkanSmokeReportC *out_report) {
             for (uint32_t st = 0; st < 2; st++) {
                 ArahkanNotchFrameC f;
                 memset(&f, 0, sizeof(f));
-                f.x = 400;
-                f.y = 0;
-                f.width = (st == ARAHKAN_STATE_EXPANDED) ? 444u : 332u;
-                f.height = (st == ARAHKAN_STATE_EXPANDED) ? 302u : 34u;
-                f.pose_w = (float)f.width;
-                f.pose_h = (float)f.height;
+                f.pose_w = (st == ARAHKAN_STATE_EXPANDED) ? 444.0f : 332.0f;
+                f.pose_h = (st == ARAHKAN_STATE_EXPANDED) ? 302.0f : 34.0f;
                 f.pose_radius = (st == ARAHKAN_STATE_EXPANDED) ? 22.0f : 15.0f;
                 f.pose_opacity = 1.0f;
                 f.packed_meta = st | (layouts[li] << 4) | (ARAHKAN_MATERIAL_GLASS_LIVE << 8)
-                    | ARAHKAN_META_DARK | ARAHKAN_META_SEATED_OVER_NOTCH | ARAHKAN_META_SCREEN_CAPTURE_EXCLUDED;
-                f.top_clearance_px = (st == ARAHKAN_STATE_EXPANDED) ? 38u : 0u;
+                    | ARAHKAN_META_DARK | ARAHKAN_META_SCREEN_CAPTURE_EXCLUDED;
                 f.bottleneck_pct = 74u;
+
+                ArahkanPlacementC places[2];
+                memset(places, 0, sizeof(places));
+                places[0].x = 400;
+                places[0].y = 0;
+                places[0].width = (uint32_t)f.pose_w;
+                places[0].height = (uint32_t)f.pose_h;
+                places[0].top_clearance_px = (st == ARAHKAN_STATE_EXPANDED) ? 38u : 0u;
+                places[0].flags = ARAHKAN_PLACE_SEATED_OVER_NOTCH;
+
+                places[1].x = 1920;
+                places[1].y = 25;
+                places[1].width = (uint32_t)f.pose_w;
+                places[1].height = (uint32_t)f.pose_h;
+                places[1].top_clearance_px = 0u;
+                places[1].flags = 0u;
+
                 int32_t rc = arahkan_macos_shell_apply_frame(
-                    handle, &f, &acct, 1u, (const uint8_t *)text, strlen(text),
+                    handle, &f, places, 2u, &acct, 1u, (const uint8_t *)text, strlen(text),
                     (const uint8_t *)profile, strlen(profile)
                 );
-                if (rc != 0) {
+                if (rc != 0 || obj.slots.count < 2) {
                     layoutOkCount = 0u;
                     break;
                 }
-                if (st == ARAHKAN_STATE_EXPANDED && obj.contentView.topClearancePx != 38u) {
+                if (st == ARAHKAN_STATE_EXPANDED && slot.contentView.topClearancePx != 38u) {
                     clearanceOk = false;
                 }
                 if (panel.sharingType != NSWindowSharingNone) {
                     sharingNoneOk = false;
                 }
-                // Click outside visible pill must pass through (hitTest takes superview coordinates).
+                // Tracking area must match the visible pill bounds, not the full envelope.
+                if (!slot.rootView.trackingAreaRef
+                    || (slot.rootView.trackingAreaRef.options & NSTrackingActiveAlways) == 0
+                    || !NSEqualRects(slot.rootView.trackingAreaRef.rect, slot.rootView.pillRect)) {
+                    trackingOk = false;
+                }
+                // Verify both view-level hitTest: (in superview coordinates) and window-level
+                // ignoresMouseEvents passthrough outside vs inside the pill.
                 NSPoint outsideLocal = NSMakePoint(4.0, ARAHKAN_ENVELOPE_H - 4.0);
-                NSPoint insideLocal = NSMakePoint(NSMidX(obj.rootView.pillRect), NSMidY(obj.rootView.pillRect));
-                NSPoint outside = [obj.rootView convertPoint:outsideLocal toView:obj.rootView.superview];
-                NSPoint inside = [obj.rootView convertPoint:insideLocal toView:obj.rootView.superview];
-                if ([obj.rootView hitTest:outside] != nil || [obj.rootView hitTest:inside] == nil) {
+                NSPoint insideLocal = NSMakePoint(NSMidX(slot.rootView.pillRect), NSMidY(slot.rootView.pillRect));
+                NSPoint outsideSuper = [slot.rootView convertPoint:outsideLocal toView:slot.rootView.superview];
+                NSPoint insideSuper = [slot.rootView convertPoint:insideLocal toView:slot.rootView.superview];
+                if ([slot.rootView hitTest:outsideSuper] != nil || [slot.rootView hitTest:insideSuper] == nil) {
                     clickThroughOk = false;
                 }
+                NSPoint outsideWin = [slot.rootView convertPoint:outsideLocal toView:nil];
+                NSPoint insideWin = [slot.rootView convertPoint:insideLocal toView:nil];
+                NSPoint outsideScreen = [panel convertRectToScreen:NSMakeRect(outsideWin.x, outsideWin.y, 1.0, 1.0)].origin;
+                NSPoint insideScreen = [panel convertRectToScreen:NSMakeRect(insideWin.x, insideWin.y, 1.0, 1.0)].origin;
+                [slot updateMousePassthroughForScreenPoint:outsideScreen];
+                if (!panel.ignoresMouseEvents) clickThroughOk = false;
+                [slot updateMousePassthroughForScreenPoint:insideScreen];
+                if (panel.ignoresMouseEvents) clickThroughOk = false;
             }
             layoutOkCount++;
         }
+        if (trackingOk) flags |= ARAHKAN_SMOKE_TRACKING_AREA_ATTACHED;
         if (layoutOkCount == 3u) flags |= ARAHKAN_SMOKE_ALL_LAYOUTS_OK;
         if (clearanceOk) flags |= ARAHKAN_SMOKE_CLEARANCE_38PX_OK;
         if (clickThroughOk) flags |= ARAHKAN_SMOKE_CLICK_THROUGH_OK;
@@ -1220,7 +1463,6 @@ int32_t arahkan_macos_shell_smoke_test(ArahkanSmokeReportC *out_report) {
         out_report->flags = flags;
 
         [obj destroyResources];
-        (void)copy_bytes_to_buf;
         return 0;
     }
 }

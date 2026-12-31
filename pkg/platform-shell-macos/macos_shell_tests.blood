@@ -40,29 +40,40 @@ priv fn sample_frame(
     }
 }
 
-test "encode_notch_frame packs all three layouts, 38px clearance, materials, and privacy flags" {
-    let (f0, a0, t0) = encode_notch_frame(sample_frame(.DynamicIslandDock, .Expanded, .GlassLive, true))
+test "encode_notch_frame packs all three layouts, multiple placements, 38px clearance, materials, and privacy flags" {
+    let (f0, p0, a0, t0) = encode_notch_frame(sample_frame(.DynamicIslandDock, .Expanded, .GlassLive, true))
     assert (f0.packed_meta & 0xFu32) == 1u32
     assert ((f0.packed_meta >> 4) & 0xFu32) == 0u32
     assert ((f0.packed_meta >> 8) & 0xFu32) == 0u32
     assert (f0.packed_meta & META_DARK) != 0u32
-    assert (f0.packed_meta & META_SEATED_OVER_NOTCH) != 0u32
     assert (f0.packed_meta & META_SCREEN_CAPTURE_EXCLUDED) != 0u32
     assert (f0.packed_meta & META_PRIVACY_REDACTED) != 0u32
-    assert (f0.packed_meta & META_HAS_EDGE_SENSOR) != 0u32
-    assert f0.top_clearance_px == 38u32
-    assert f0.edge_h == 2u32
+    assert p0.len() == 1
+    assert (p0[0].flags & PLACE_SEATED_OVER_NOTCH) != 0u32
+    assert (p0[0].flags & PLACE_HAS_EDGE_SENSOR) != 0u32
+    assert p0[0].top_clearance_px == 38u32
+    assert p0[0].edge_h == 2u32
     assert a0.len() == 1
     assert t0.len() == 24
 
-    let (f1, _, _) = encode_notch_frame(sample_frame(.TelemetrySplitWing, .Collapsed, .GlassSubtle, false))
+    // Distinct layout and material values ensure bit-shift swaps fail loudly.
+    let (f1, _, _, _) = encode_notch_frame(sample_frame(.TelemetrySplitWing, .Collapsed, .Solid, false))
     assert ((f1.packed_meta >> 4) & 0xFu32) == 1u32
-    assert ((f1.packed_meta >> 8) & 0xFu32) == 1u32
+    assert ((f1.packed_meta >> 8) & 0xFu32) == 2u32
     assert (f1.packed_meta & META_SCREEN_CAPTURE_EXCLUDED) == 0u32
 
-    let (f2, _, _) = encode_notch_frame(sample_frame(.RadialRingPod, .Collapsed, .Solid, false))
+    let multi = sample_frame(.RadialRingPod, .Collapsed, .GlassSubtle, false)
+    multi.placements.push(arahkan.desktop_shell.NotchPlacement {
+        monitor_id: "ext-4k",
+        frame: arahkan.desktop_shell.Rect { x: 1920, y: 25, width: 316, height: 30 },
+        top_content_clearance_px: 0u32,
+        seated_over_notch: false,
+    })
+    let (f2, p2, _, _) = encode_notch_frame(multi)
     assert ((f2.packed_meta >> 4) & 0xFu32) == 2u32
-    assert ((f2.packed_meta >> 8) & 0xFu32) == 2u32
+    assert ((f2.packed_meta >> 8) & 0xFu32) == 1u32
+    assert p2.len() == 2
+    assert (p2[1].flags & PLACE_SEATED_OVER_NOTCH) == 0u32
 }
 
 test "encode_tray_menu and decode_shell_event round-trip tray actions and notch events" {

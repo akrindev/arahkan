@@ -4,13 +4,14 @@ namespace arahkan.platform_shell_macos
 // behind-window NSVisualEffectView fallback on macOS 15), NSStatusItem tray
 // shim, NSMenu secondary-click menus, and opt-in SMAppService login autostart.
 
+pub const PLACE_SEATED_OVER_NOTCH: u32 = 1u32 << 0
+pub const PLACE_HAS_EDGE_SENSOR: u32 = 1u32 << 1
+
 pub const META_DARK: u32 = 1u32 << 16
-pub const META_SEATED_OVER_NOTCH: u32 = 1u32 << 17
 pub const META_SCREEN_CAPTURE_EXCLUDED: u32 = 1u32 << 18
 pub const META_PRIVACY_REDACTED: u32 = 1u32 << 19
 pub const META_STALE: u32 = 1u32 << 20
 pub const META_PAUSED: u32 = 1u32 << 21
-pub const META_HAS_EDGE_SENSOR: u32 = 1u32 << 22
 
 pub const TRAY_DASHBOARD_OPEN: u32 = 1u32 << 0
 pub const TRAY_PRIVACY_MODE: u32 = 1u32 << 1
@@ -61,6 +62,7 @@ pub struct MacosOsSnapshot {
     pub fullscreen_active: bool = false
     pub pointer_x: i32 = 0
     pub pointer_y: i32 = 0
+    pub screen_gen: u32 = 0
 }
 
 @derive(Copy, Eq, Show)
@@ -126,7 +128,7 @@ priv fn append_str_bytes(mut out: Vec<u8>, text: str) -> (u32, u32) {
 
 pub fn encode_notch_frame(
     frame: arahkan.desktop_shell.NotchRenderFrame,
-) -> (MacosNotchFrameC, Vec<MacosNotchAccountC>, Vec<u8>) {
+) -> (MacosNotchFrameC, Vec<MacosPlacementC>, Vec<MacosNotchAccountC>, Vec<u8>) {
     let dark = frame.tokens.accent == "#38BDF8"
     let meta = state_code(frame.state)
         | (layout_code(frame.layout) << 4)
@@ -138,32 +140,32 @@ pub fn encode_notch_frame(
         | (if frame.view.stale { META_STALE } else { 0u32 })
         | (if frame.view.paused { META_PAUSED } else { 0u32 })
 
-    let x: i32 = 0
-    let y: i32 = 0
-    let width: u32 = frame.pose.w.to_u32()
-    let height: u32 = frame.pose.h.to_u32()
-    let top_clearance_px: u32 = 0u32
-    let edge_x: i32 = 0
-    let edge_y: i32 = 0
-    let edge_w: u32 = 0u32
-    let edge_h: u32 = 0u32
-    if !frame.placements.is_empty() {
-        let p = frame.placements[0]
-        x = p.frame.x
-        y = p.frame.y
-        width = p.frame.width
-        height = p.frame.height
-        top_clearance_px = p.top_content_clearance_px
-        if p.seated_over_notch {
-            meta = meta | META_SEATED_OVER_NOTCH
-        }
+    let placements: Vec<MacosPlacementC> = []
+    for p in frame.placements {
+        let p_flags = if p.seated_over_notch { PLACE_SEATED_OVER_NOTCH } else { 0u32 }
+        let edge_x: i32 = 0
+        let edge_y: i32 = 0
+        let edge_w: u32 = 0u32
+        let edge_h: u32 = 0u32
         if p.edge_sensor is .Some(edge) {
-            meta = meta | META_HAS_EDGE_SENSOR
+            p_flags = p_flags | PLACE_HAS_EDGE_SENSOR
             edge_x = edge.x
             edge_y = edge.y
             edge_w = edge.width
             edge_h = edge.height
         }
+        placements.push(MacosPlacementC {
+            x: p.frame.x,
+            y: p.frame.y,
+            width: p.frame.width,
+            height: p.frame.height,
+            edge_x,
+            edge_y,
+            edge_w,
+            edge_h,
+            top_clearance_px: p.top_content_clearance_px,
+            flags: p_flags,
+        })
     }
 
     let text: Vec<u8> = []
@@ -183,23 +185,15 @@ pub fn encode_notch_frame(
     }
 
     let out_frame = MacosNotchFrameC {
-        x,
-        y,
-        width,
-        height,
         pose_w: frame.pose.w,
         pose_h: frame.pose.h,
         pose_radius: frame.pose.radius,
         pose_opacity: frame.pose.opacity,
         packed_meta: meta,
-        top_clearance_px,
         bottleneck_pct: frame.view.bottleneck_pct,
-        edge_x,
-        edge_y,
-        edge_w,
-        edge_h,
+        reserved: 0u32,
     }
-    (out_frame, move accounts, move text)
+    (out_frame, move placements, move accounts, move text)
 }
 
 pub fn encode_tray_menu(
@@ -341,6 +335,7 @@ pub fn query_macos_os_state() -> MacosOsSnapshot needs { MacosShellFfi } {
         fullscreen_active: raw.fullscreen_active != 0u32,
         pointer_x: raw.pointer_x,
         pointer_y: raw.pointer_y,
+        screen_gen: raw.screen_gen,
     }
 }
 
@@ -388,9 +383,9 @@ pub layer NotchHost.MacOs(handle: u64): arahkan.desktop_shell.NotchHost needs { 
     fn apply_frame(frame: arahkan.desktop_shell.NotchRenderFrame) {
         if !(std.os.target() is .MacOs) || handle == 0u64 { return }
         let profile = frame.view.active_profile.clone()
-        let (raw_frame, accounts, text) = encode_notch_frame(frame)
+        let (raw_frame, placements, accounts, text) = encode_notch_frame(frame)
         let _ = MacosShellFfi.apply_frame(
-            handle, mut raw_frame, accounts.view_of(), text.view_of(), std.bytes.of_str(profile),
+            handle, mut raw_frame, placements.view_of(), accounts.view_of(), text.view_of(), std.bytes.of_str(profile),
         )
     }
 
