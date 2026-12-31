@@ -79,6 +79,36 @@ def main() -> int:
                 assert win_names[:3] == ["arahkan-daemon.exe", "arahkan.toml.example", "LICENSE"]
                 assert "web/index.html" in win_names and "web/surface.wasm" in win_names
 
+            desktop = tmp / "arahkan-desktop"
+            desktop.write_bytes(b"fake-desktop-binary")
+            linux_desktop = packaging.package_binary(
+                "0.1.0", "linux-x64", binary, tmp / "out-desktop", desktop=desktop
+            )
+            with tarfile.open(linux_desktop, "r:gz") as bundle:
+                linux_desktop_names = bundle.getnames()
+            assert linux_desktop_names[:4] == [
+                "arahkan-daemon",
+                "arahkan-desktop",
+                "arahkan.toml.example",
+                "LICENSE",
+            ], linux_desktop_names
+            linux_desktop_again = packaging.package_binary(
+                "0.1.0", "linux-x64", binary, tmp / "out-desktop2", desktop=desktop
+            )
+            assert linux_desktop.read_bytes() == linux_desktop_again.read_bytes()
+
+            win_desktop = packaging.package_binary(
+                "0.1.0", "windows-x64", binary, tmp / "out-desktop", desktop=desktop
+            )
+            with zipfile.ZipFile(win_desktop) as bundle:
+                win_desktop_names = bundle.namelist()
+            assert win_desktop_names[:4] == [
+                "arahkan-daemon.exe",
+                "arahkan-desktop.exe",
+                "arahkan.toml.example",
+                "LICENSE",
+            ], win_desktop_names
+
             packaging.verify(out, [archive.name, windows.name])
             sums = (out / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()
             assert len(sums) == 2 and all("  arahkan-" in line for line in sums)
@@ -104,6 +134,7 @@ def main() -> int:
             assert packaging.core_version("0.1.0-alpha.0") == "0.1.0"
             assert packaging.core_version("1.2.3") == "1.2.3"
             plist = (ROOT / "distribution/macos/Info.plist").read_text(encoding="utf-8")
+            assert "<key>CFBundleExecutable</key>\n\t<string>arahkan-desktop</string>" in plist
             stamped = packaging.stamp_plist(plist, "9.8.7-alpha.1")
             assert stamped.count("<string>9.8.7</string>") == 2, stamped
             assert "alpha" not in stamped

@@ -127,10 +127,14 @@ jobs:
           mkdir -p target dist
           blood build arahkan.daemon.main -o target/arahkan-daemon
           [[ "$(target/arahkan-daemon --version)" == "arahkan-daemon $RELEASE_VERSION" ]]
-          python3 scripts/ci/package-release.py binary "$RELEASE_VERSION" linux-x64 target/arahkan-daemon dist
+          blood build arahkan.desktop.main -o target/arahkan-desktop
+          [[ "$(target/arahkan-desktop --version)" == "arahkan-desktop $RELEASE_VERSION" ]]
+          python3 scripts/ci/package-release.py binary "$RELEASE_VERSION" linux-x64 target/arahkan-daemon dist --desktop target/arahkan-desktop
           BLOOD_CPU=generic blood build arahkan.daemon.main -o target/arahkan-daemon-baseline
           [[ "$(target/arahkan-daemon-baseline --version)" == "arahkan-daemon $RELEASE_VERSION" ]]
-          python3 scripts/ci/package-release.py binary "$RELEASE_VERSION" linux-x64-baseline target/arahkan-daemon-baseline dist
+          BLOOD_CPU=generic blood build arahkan.desktop.main -o target/arahkan-desktop-baseline
+          [[ "$(target/arahkan-desktop-baseline --version)" == "arahkan-desktop $RELEASE_VERSION" ]]
+          python3 scripts/ci/package-release.py binary "$RELEASE_VERSION" linux-x64-baseline target/arahkan-daemon-baseline dist --desktop target/arahkan-desktop-baseline
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-linux-x64
@@ -170,7 +174,9 @@ jobs:
           mkdir -p target dist
           blood build arahkan.daemon.main -o target/arahkan-daemon
           [[ "$(target/arahkan-daemon --version)" == "arahkan-daemon $RELEASE_VERSION" ]]
-          python3 scripts/ci/package-release.py binary "$RELEASE_VERSION" linux-arm64 target/arahkan-daemon dist
+          blood build arahkan.desktop.main -o target/arahkan-desktop
+          [[ "$(target/arahkan-desktop --version)" == "arahkan-desktop $RELEASE_VERSION" ]]
+          python3 scripts/ci/package-release.py binary "$RELEASE_VERSION" linux-arm64 target/arahkan-daemon dist --desktop target/arahkan-desktop
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-linux-arm64
@@ -286,13 +292,15 @@ jobs:
           digest-mismatch: error
       - name: Build arahkan-tls-ffi static archive
         run: bash scripts/build-tls-ffi.sh
-      - name: Build daemon and package ad-hoc signed app bundle
+      - name: Build daemon and desktop and package ad-hoc signed app bundle
         run: |
           set -euo pipefail
           mkdir -p target dist
           blood build arahkan.daemon.main -o target/arahkan-daemon
           [[ "$(target/arahkan-daemon --version)" == "arahkan-daemon $RELEASE_VERSION" ]]
-          python3 scripts/ci/package-release.py macos "$RELEASE_VERSION" target/arahkan-daemon dist "$RUNNER_TEMP/macos-package"
+          blood build arahkan.desktop.main -o target/arahkan-desktop
+          [[ "$(target/arahkan-desktop --version)" == "arahkan-desktop $RELEASE_VERSION" ]]
+          python3 scripts/ci/package-release.py macos "$RELEASE_VERSION" target/arahkan-daemon dist "$RUNNER_TEMP/macos-package" --desktop target/arahkan-desktop
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-macos-arm64
@@ -371,7 +379,7 @@ jobs:
           name: dashboard-wasm
           path: apps/web/web
           digest-mismatch: error
-      - name: Build daemon and package portable zip
+      - name: Build daemon and desktop and package portable zip
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force -Path "target", "dist" | Out-Null
@@ -381,7 +389,13 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $version -ne "arahkan-daemon $env:RELEASE_VERSION") {
             throw "Unexpected daemon version: $version"
           }
-          python scripts/ci/package-release.py binary $env:RELEASE_VERSION windows-x64 target/arahkan-daemon.exe dist
+          blood build arahkan.desktop.main -o target/arahkan-desktop.exe
+          if ($LASTEXITCODE -ne 0) { throw "blood build desktop failed ($LASTEXITCODE)" }
+          $desktopVersion = & target/arahkan-desktop.exe --version
+          if ($LASTEXITCODE -ne 0 -or $desktopVersion -ne "arahkan-desktop $env:RELEASE_VERSION") {
+            throw "Unexpected desktop version: $desktopVersion"
+          }
+          python scripts/ci/package-release.py binary $env:RELEASE_VERSION windows-x64 target/arahkan-daemon.exe dist --desktop target/arahkan-desktop.exe
           if ($LASTEXITCODE -ne 0) { throw "portable zip packaging failed ($LASTEXITCODE)" }
       - name: Build WiX installer
         run: |
@@ -394,6 +408,7 @@ jobs:
           wix build distribution/windows/arahkan.wxs `
             -d "Version=$coreVersion" `
             -d "BinaryPath=$((Resolve-Path target/arahkan-daemon.exe).Path)" `
+            -d "DesktopBinaryPath=$((Resolve-Path target/arahkan-desktop.exe).Path)" `
             -d "ExampleConfigPath=$((Resolve-Path docs/examples/arahkan.toml).Path)" `
             -d "LicensePath=$((Resolve-Path LICENSE).Path)" `
             -d "WebBundlePath=$((Resolve-Path apps/web/web).Path)" `
@@ -433,7 +448,6 @@ jobs:
           bash scripts/ci/check-web-wasm.sh
           python3 scripts/ci/package-release.py web "$RELEASE_VERSION" apps/web/web dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: hashFiles('dist/*') != ''
         with:
           name: release-web
           path: dist/*
@@ -482,12 +496,8 @@ jobs:
             "arahkan-$RELEASE_VERSION-macos-arm64.dmg"
             "arahkan-$RELEASE_VERSION-windows-x64.zip"
             "arahkan-$RELEASE_VERSION-windows-x64.msi"
+            "arahkan-$RELEASE_VERSION-web.tar.gz"
           )
-          if [ -f "dist/arahkan-$RELEASE_VERSION-web.tar.gz" ]; then
-            expected+=("arahkan-$RELEASE_VERSION-web.tar.gz")
-          else
-            echo "::warning::Web bundle absent from this release (issue #32)."
-          fi
           python3 scripts/ci/package-release.py verify dist "${expected[@]}"
           ls -la dist
           cat dist/SHA256SUMS.txt
@@ -533,10 +543,8 @@ jobs:
             "arahkan-$RELEASE_VERSION-macos-arm64.dmg"
             "arahkan-$RELEASE_VERSION-windows-x64.zip"
             "arahkan-$RELEASE_VERSION-windows-x64.msi"
+            "arahkan-$RELEASE_VERSION-web.tar.gz"
           )
-          if [ -f "dist/arahkan-$RELEASE_VERSION-web.tar.gz" ]; then
-            expected+=("arahkan-$RELEASE_VERSION-web.tar.gz")
-          fi
           python3 scripts/ci/package-release.py verify dist "${expected[@]}"
       - name: Attest release assets
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2

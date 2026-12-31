@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- Stage 0 unsigned WiX installer for the Arahkan Gateway daemon.
+<!-- Stage 0 unsigned WiX installer for Arahkan Desktop and Gateway.
      MSI ProductVersion accepts numeric x.y.z only, so the release
      workflow passes the core version via -d Version=<x.y.z> derived
      from RELEASE_VERSION; the default below only serves local builds.
@@ -20,6 +20,7 @@
       <Directory Id="INSTALLFOLDER" Name="Arahkan">
         <Component Id="DaemonComponent" Guid="1b9e4f72-3a6d-4e8c-b5a1-7c2d9e0f6a83">
           <File Id="DaemonExe" Source="$(var.BinaryPath)" Name="arahkan-daemon.exe" KeyPath="yes" />
+          <File Id="DesktopExe" Source="$(var.DesktopBinaryPath)" Name="arahkan-desktop.exe" />
           <File Id="ExampleConfig" Source="$(var.ExampleConfigPath)" Name="arahkan.toml.example" />
           <File Id="LicenseFile" Source="$(var.LicensePath)" Name="LICENSE" />
         </Component>
@@ -35,7 +36,7 @@
         </Directory>
       </Directory>
     </StandardDirectory>
-    <Feature Id="MainFeature" Title="Arahkan Gateway" Level="1">
+    <Feature Id="MainFeature" Title="Arahkan Desktop and Gateway" Level="1">
       <ComponentRef Id="DaemonComponent" />
       <ComponentRef Id="WebBundleComponent" />
     </Feature>

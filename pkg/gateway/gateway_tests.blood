@@ -635,7 +635,7 @@ test "GatewayExchange streams SSE responses via http.Outcome.Pull and serves buf
 
         let health = http.call_exchange(http.TestReq.get("/health"))
         assert health.status == 200
-        assert health.body_text()?.contains("0.1.0-alpha.0")
+        assert health.body_text()?.contains(arahkan.domain.VERSION)
 
         let sse_req = http.TestReq.post("/v1/chat/completions")
             .body_json(r#"{"model":"chat-default","stream":true,"messages":[]}"#)
