@@ -1,0 +1,166 @@
+namespace arahkan.desktop
+
+// Shared Dashboard rendered via Blood pkg/ui inside ui.app.Runner with
+// QuitPolicy.Explicit so closing the Dashboard window destroys its GPU
+// window while keeping the background Notch Bar, tray, and local Gateway alive.
+
+@derive(Copy, Eq, Show)
+pub enum DesktopWinId {
+    Dashboard
+}
+
+@derive(Eq, Show)
+pub enum DesktopUiMsg {
+    SelectSection(arahkan.ui_shared.DashboardSection)
+    SwitchProfile(str)
+    ToggleAccount(str, bool)
+    TogglePrivacyMode
+    ToggleAutoHide
+    ToggleNotch
+    CycleLayout
+    CycleSpring
+    OpenDashboard
+    CloseDashboard
+    RequestQuit
+}
+
+pub struct DesktopAppState {
+    pub controller: arahkan.desktop_shell.DesktopController
+    pub pending_quit: Option<arahkan.desktop_shell.QuitAction> = .None
+    pub now_sec: f32 = 0.0
+    pub config_dirty: bool = false
+}
+
+pub fn desktop_shell_pass(state: DesktopAppState, mut sh: ui.app.Shell<DesktopWinId, DesktopUiMsg>) {
+    if !state.controller.running || !state.controller.dashboard_open {
+        return
+    }
+    let dt = state.controller.config.desktop
+    let spec = ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size.new(dt.dashboard_width.to_f32(), dt.dashboard_height.to_f32()),
+            min: .Some(ui.app.Size.new(640.0, 480.0)),
+            close: .Ask,
+            visible: true,
+        },
+        theme: if state.controller.effective_dark_mode() { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light },
+        motion: if state.controller.os_reduced_motion { ui.MotionPref.Reduced } else { ui.MotionPref.Full },
+        screen_share_private: state.controller.effective_privacy(),
+    }
+    sh.window_with(.Dashboard, "Arahkan Dashboard", spec)
+    sh.on_close(.CloseDashboard)
+}
+
+pub fn draw_desktop(
+    _win: DesktopWinId,
+    state: DesktopAppState,
+    mut v: ui.View<DesktopUiMsg>,
+) {
+    let view = arahkan.ui_shared.render(state.controller.dashboard, state.controller.config.desktop.dashboard_width)
+    v.col("root", ui.Box { gap: 12.0, pad: ui.Insets.all(16.0), h: .Fill }) { mut v =>
+        // Top navigation bar spanning the five shared Dashboard sections.
+        v.row("nav", ui.Box { gap: 8.0 }) { mut v =>
+            for section in arahkan.ui_shared.all_sections() {
+                let id = section.id()
+                let title = if section == state.controller.dashboard.section {
+                    "[${section.title()}]"
+                } else {
+                    section.title()
+                }
+                v.button("nav-$id", title, .SelectSection(section))
+            }
+            v.button("quit", "Quit", .RequestQuit)
+        }
+        v.text("heading", "${view.title} · ${view.connection}", ui.StyleId.none())
+        if !view.banner.is_empty() {
+            v.text("banner", view.banner, ui.StyleId.none())
+        }
+        v.scroll("body", ui.Box { gap: 8.0, h: .Fill }) { mut v =>
+            for i in 0..view.rows.len() {
+                let row = view.rows[i]
+                v.row_ix(i, ui.Box { gap: 8.0 }) { mut v =>
+                    let summary = if row.value.is_empty() {
+                        row.label.clone()
+                    } else {
+                        "${row.label}: ${row.value}"
+                    }
+                    v.text("label", summary, ui.StyleId.none())
+                    if !row.detail.is_empty() {
+                        v.text("detail", row.detail, ui.StyleId.none())
+                    }
+                    if row.kind == "profile" && row.enabled {
+                        v.button("switch", "Switch", .SwitchProfile(row.label.clone()))
+                    }
+                }
+            }
+            v.row("notch-controls", ui.Box { gap: 8.0 }) { mut v =>
+                let nb = state.controller.config.notch_bar
+                v.text("notch-state", "Notch Bar: ${nb.layout.wire_name()} · ${state.controller.notch.state.wire_name()} · ${nb.spring.wire_name()}", ui.StyleId.none())
+                v.button("notch-toggle", "Toggle Notch", .ToggleNotch)
+                v.button("notch-layout", "Cycle Layout", .CycleLayout)
+                v.button("notch-spring", "Cycle Spring", .CycleSpring)
+                v.button("notch-privacy", if state.controller.effective_privacy() { "Privacy: On" } else { "Privacy: Off" }, .TogglePrivacyMode)
+                v.button("notch-autohide", if nb.visibility is .AutoHide { "Auto-Hide: On" } else { "Auto-Hide: Off" }, .ToggleAutoHide)
+            }
+        }
+    }
+}
+
+pub fn update_desktop(
+    mut state: DesktopAppState,
+    move msg: DesktopUiMsg,
+    mut cmds: ui.Cmds<DesktopUiMsg>,
+) needs { arahkan.desktop_shell.NotchHost, arahkan.desktop_shell.TrayHost } {
+    state.now_sec += 0.016
+    match move msg {
+        .SelectSection(section) => {
+            state.controller.on_dashboard_msg(.SelectSection(section), state.now_sec)
+        }
+        .SwitchProfile(profile) => {
+            let _ = state.controller.handle_tray_action(.SwitchProfile(profile), state.now_sec)
+        }
+        .ToggleAccount(id, enabled) => {
+            state.controller.on_dashboard_msg(.ToggleAccount(id, enabled), state.now_sec)
+        }
+        .TogglePrivacyMode => {
+            let _ = state.controller.handle_tray_action(.TogglePrivacyMode, state.now_sec)
+            state.config_dirty = true
+        }
+        .ToggleAutoHide => {
+            let _ = state.controller.handle_tray_action(.ToggleAutoHide, state.now_sec)
+            state.config_dirty = true
+        }
+        .ToggleNotch => {
+            let _ = state.controller.handle_tray_action(.ToggleNotch, state.now_sec)
+        }
+        .CycleLayout => {
+            let next_layout = match state.controller.config.notch_bar.layout {
+                .DynamicIslandDock => arahkan.desktop_shell.NotchLayout.TelemetrySplitWing
+                .TelemetrySplitWing => arahkan.desktop_shell.NotchLayout.RadialRingPod
+                .RadialRingPod => arahkan.desktop_shell.NotchLayout.DynamicIslandDock
+            }
+            state.controller.set_layout(next_layout, state.now_sec)
+            state.config_dirty = true
+        }
+        .CycleSpring => {
+            let next_spring = match state.controller.config.notch_bar.spring {
+                .Snappy => arahkan.desktop_shell.SpringPreset.Smooth
+                .Smooth => arahkan.desktop_shell.SpringPreset.Gentle
+                .Gentle => arahkan.desktop_shell.SpringPreset.Reduced
+                .Reduced => arahkan.desktop_shell.SpringPreset.Snappy
+            }
+            state.controller.set_spring(next_spring, state.now_sec)
+            state.config_dirty = true
+        }
+        .OpenDashboard => {
+            state.controller.open_dashboard(state.now_sec)
+        }
+        .CloseDashboard => {
+            state.controller.close_dashboard(state.now_sec)
+        }
+        .RequestQuit => {
+            state.pending_quit = state.controller.handle_tray_action(.Quit, state.now_sec)
+            cmds.quit()
+        }
+    }
+}

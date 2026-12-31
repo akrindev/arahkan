@@ -1,0 +1,225 @@
+namespace arahkan.desktop_shell
+
+// Multi-monitor placement solver for the Notch Bar. Computes floating frame
+// bounds and 2-3 px auto-hide reveal strips without reserving OS work area
+// or resizing the taskbar or menu bar (ADR 0005).
+
+@derive(Eq, Show, std.Json)
+pub struct MonitorInfo {
+    pub id: str
+    pub name: str = ""
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub width: u32
+    pub height: u32
+    pub work_x: i32 = 0
+    pub work_y: i32 = 0
+    pub work_w: u32 = 0
+    pub work_h: u32 = 0
+    pub scale_pct: u32 = 100
+    pub is_primary: bool = false
+    pub has_notch: bool = false
+    pub notch_width: u32 = 0
+    pub notch_height: u32 = 0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Rect {
+    pub x: i32
+    pub y: i32
+    pub width: u32
+    pub height: u32
+}
+
+@derive(Eq, Show, std.Json)
+pub struct NotchPlacement {
+    pub monitor_id: str
+    pub frame: Rect
+    pub edge_sensor: Option<Rect> = .None
+    pub top_content_clearance_px: u32 = 0
+    pub seated_over_notch: bool = false
+}
+
+priv fn contains_point(m: MonitorInfo, px: i32, py: i32) -> bool {
+    let x2 = m.x.to_i64() + m.width.to_i64()
+    let y2 = m.y.to_i64() + m.height.to_i64()
+    px.to_i64() >= m.x.to_i64() && px.to_i64() < x2 && py.to_i64() >= m.y.to_i64() && py.to_i64() < y2
+}
+
+priv fn primary_or_first(monitors: [MonitorInfo]) -> Option<MonitorInfo> {
+    if monitors.is_empty() { return .None }
+    for m in monitors {
+        if m.is_primary { return .Some(m.clone()) }
+    }
+    .Some(monitors[0].clone())
+}
+
+pub fn select_monitors(
+    monitors: [MonitorInfo],
+    mode: MonitorMode,
+    allowlist: [str],
+    pointer_x: i32,
+    pointer_y: i32,
+) -> Vec<MonitorInfo> {
+    if monitors.is_empty() { return [] }
+    match mode {
+        .PrimaryOnly => match primary_or_first(monitors) {
+            .Some(m) => [move m]
+            .None => []
+        }
+        .FollowPointer => {
+            for m in monitors {
+                if contains_point(m, pointer_x, pointer_y) {
+                    return [m.clone()]
+                }
+            }
+            match primary_or_first(monitors) {
+                .Some(m) => [move m]
+                .None => []
+            }
+        }
+        .AllMonitors => {
+            let out: Vec<MonitorInfo> = []
+            for m in monitors { out.push(m.clone()) }
+            out
+        }
+        .Allowlist => {
+            let matched: Vec<MonitorInfo> = []
+            for m in monitors {
+                let allowed = for id in allowlist {
+                    if id == m.id { break true }
+                } else {
+                    false
+                }
+                if allowed {
+                    matched.push(m.clone())
+                }
+            }
+            if !matched.is_empty() { return matched }
+            match primary_or_first(monitors) {
+                .Some(m) => [move m]
+                .None => []
+            }
+        }
+    }
+}
+
+priv fn clamp_i64(value: i64, lo: i64, hi: i64) -> i64 {
+    if value < lo { return lo }
+    if value > hi { return hi }
+    value
+}
+
+priv fn edge_sensor_for(m: MonitorInfo, anchor: NotchAnchor, thickness: u32) -> Rect {
+    let t = if thickness < AUTO_HIDE_EDGE_MIN_PX {
+        AUTO_HIDE_EDGE_MIN_PX
+    } else if thickness > AUTO_HIDE_EDGE_MAX_PX {
+        AUTO_HIDE_EDGE_MAX_PX
+    } else {
+        thickness
+    }
+    match anchor {
+        .BottomCenter => Rect {
+            x: m.x,
+            y: (m.y.to_i64() + m.height.to_i64() - t.to_i64()).to_i32(),
+            width: m.width,
+            height: t,
+        }
+        .LeftEdge => Rect { x: m.x, y: m.y, width: t, height: m.height }
+        .RightEdge => Rect {
+            x: (m.x.to_i64() + m.width.to_i64() - t.to_i64()).to_i32(),
+            y: m.y,
+            width: t,
+            height: m.height,
+        }
+        .TopNotch | .TopCenter | .TopLeft | .TopRight => Rect {
+            x: m.x,
+            y: m.y,
+            width: m.width,
+            height: t,
+        }
+    }
+}
+
+pub fn solve_placement(
+    m: MonitorInfo,
+    config: NotchBarConfig,
+    state: NotchState,
+) -> NotchPlacement {
+    let geo = target_geometry(config.layout, state, m.has_notch, m.width.to_f32())
+    let w = geo.w.to_u32()
+    let h = geo.h.to_u32()
+    let clamped_w = if w > m.width { m.width } else { w }
+    let clamped_h = if h > m.height { m.height } else { h }
+
+    let effective_anchor = match config.anchor {
+        .TopNotch => if m.has_notch { NotchAnchor.TopNotch } else { NotchAnchor.TopCenter }
+        other => other
+    }
+    let seated_over_notch = effective_anchor is .TopNotch && m.has_notch
+    let top_content_clearance_px = if seated_over_notch && state is .Expanded {
+        MACOS_EXPANDED_TOP_CLEARANCE_PX
+    } else {
+        0u32
+    }
+
+    let mx = m.x.to_i64()
+    let my = m.y.to_i64()
+    let mw = m.width.to_i64()
+    let mh = m.height.to_i64()
+    let fw = clamped_w.to_i64()
+    let fh = clamped_h.to_i64()
+    let center_x = mx + (mw - fw) / 2
+    let center_y = my + (mh - fh) / 2
+    let margin: i64 = 12
+
+    let (base_x, base_y) = match effective_anchor {
+        .TopNotch => (center_x, my)
+        .TopCenter => (center_x, my + geo.y.to_i64())
+        .TopLeft => (mx + margin, my + margin)
+        .TopRight => (mx + mw - fw - margin, my + margin)
+        .BottomCenter => (center_x, my + mh - fh - margin)
+        .LeftEdge => (mx + margin, center_y)
+        .RightEdge => (mx + mw - fw - margin, center_y)
+    }
+
+    let final_x = if state is .AutoHidden || state is .HiddenFullscreen {
+        base_x
+    } else {
+        clamp_i64(base_x + config.offset_x.to_i64(), mx, mx + mw - fw)
+    }
+    let final_y = if state is .AutoHidden || state is .HiddenFullscreen {
+        my + geo.y.to_i64()
+    } else {
+        clamp_i64(base_y + config.offset_y.to_i64(), my, my + mh - fh)
+    }
+
+    let edge_sensor: Option<Rect> = if config.visibility is .AutoHide {
+        .Some(edge_sensor_for(m, effective_anchor, config.auto_hide_edge_px))
+    } else {
+        .None
+    }
+
+    NotchPlacement {
+        monitor_id: m.id.clone(),
+        frame: Rect { x: final_x.to_i32(), y: final_y.to_i32(), width: clamped_w, height: clamped_h },
+        edge_sensor,
+        top_content_clearance_px,
+        seated_over_notch,
+    }
+}
+
+pub fn solve_placements(
+    monitors: [MonitorInfo],
+    config: NotchBarConfig,
+    state: NotchState,
+    pointer_x: i32,
+    pointer_y: i32,
+) -> Vec<NotchPlacement> {
+    let selected = select_monitors(monitors, config.monitor_mode, config.monitor_allowlist, pointer_x, pointer_y)
+    let out: Vec<NotchPlacement> = []
+    for m in selected {
+        out.push(solve_placement(m, config, state))
+    }
+    out
+}

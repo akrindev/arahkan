@@ -1,0 +1,12 @@
+Package {
+    name: "arahkan.desktop_shell"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "arahkan.domain", caps: [] }
+        Dep { name: "arahkan.quota", caps: [] }
+        Dep { name: "arahkan.ui_shared", caps: [] }
+        Dep { name: "toml", source: .Blood, caps: [] }
+        Dep { name: "motion", source: .Blood, caps: [] }
+    ]
+}

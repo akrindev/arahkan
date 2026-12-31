@@ -16,12 +16,13 @@ fail() {
 setup_clean_fixture() {
   local dir="$1"
   rm -rf "$dir"
-  mkdir -p "$dir/pkg/domain" "$dir/pkg/protocol" "$dir/pkg/router" "$dir/pkg/quota" "$dir/pkg/ui-shared" "$dir/pkg/gateway" "$dir/apps/daemon"
+  mkdir -p "$dir/pkg/domain" "$dir/pkg/protocol" "$dir/pkg/router" "$dir/pkg/quota" "$dir/pkg/ui-shared" "$dir/pkg/desktop-shell" "$dir/pkg/gateway" "$dir/apps/daemon"
   printf 'Package {\n    name: "arahkan.domain"\n    caps: []\n}\n' > "$dir/pkg/domain/package.blood"
   printf 'Package {\n    name: "arahkan.protocol"\n    caps: []\n    deps: [Dep { name: "arahkan.domain", caps: [] }]\n}\n' > "$dir/pkg/protocol/package.blood"
   printf 'Package {\n    name: "arahkan.router"\n    caps: []\n    deps: [Dep { name: "arahkan.domain", caps: [] }]\n}\n' > "$dir/pkg/router/package.blood"
   printf 'Package {\n    name: "arahkan.quota"\n    caps: []\n    deps: [Dep { name: "arahkan.domain", caps: [] }]\n}\n' > "$dir/pkg/quota/package.blood"
   printf 'Package {\n    name: "arahkan.ui_shared"\n    caps: []\n    deps: [Dep { name: "arahkan.domain", caps: [] }]\n}\n' > "$dir/pkg/ui-shared/package.blood"
+  printf 'Package {\n    name: "arahkan.desktop_shell"\n    caps: []\n    deps: [Dep { name: "arahkan.domain", caps: [] }]\n}\n' > "$dir/pkg/desktop-shell/package.blood"
   printf 'Package {\n    name: "arahkan.gateway"\n}\n' > "$dir/pkg/gateway/package.blood"
   printf 'namespace arahkan.gateway\n' > "$dir/pkg/gateway/lib.blood"
 }

@@ -1,0 +1,59 @@
+namespace arahkan.desktop
+
+// Machine-local desktop.toml persistence, isolated from arahkan.toml (ADR 0005).
+
+pub fn default_desktop_config_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("ARAHKAN_DESKTOP_CONFIG") is .Some(explicit) {
+        let trimmed = explicit.trim()
+        if !trimmed.is_empty() {
+            return .Some(trimmed)
+        }
+    }
+    if std.os.target() is .MacOs {
+        if std.sys.Env.var("HOME") is .Some(home) && !home.trim_view().is_empty() {
+            return .Some(std.path.join(home.trim(), "Library/Application Support/Arahkan/desktop.toml"))
+        }
+        return .None
+    }
+    if std.os.target() is .Windows {
+        if std.sys.Env.var("LOCALAPPDATA") is .Some(local) && !local.trim_view().is_empty() {
+            return .Some(std.path.join(local.trim(), "Arahkan/desktop.toml"))
+        }
+        return .None
+    }
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) && !xdg.trim_view().is_empty() {
+        return .Some(std.path.join(xdg.trim(), "arahkan/desktop.toml"))
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.trim_view().is_empty() {
+        return .Some(std.path.join(home.trim(), ".config/arahkan/desktop.toml"))
+    }
+    .None
+}
+
+pub fn load_or_default_desktop_config(path: str) -> arahkan.desktop_shell.DesktopConfig needs { std.sys.Fs } {
+    if path.trim_view().is_empty() {
+        return arahkan.desktop_shell.DesktopConfig.default()
+    }
+    let exists = (try std.sys.Fs.exists(path)).ok() ?? false
+    if !exists {
+        return arahkan.desktop_shell.DesktopConfig.default()
+    }
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(content) = move text else {
+        return arahkan.desktop_shell.DesktopConfig.default()
+    }
+    (try arahkan.desktop_shell.parse_desktop_config(content)).ok() ?? arahkan.desktop_shell.DesktopConfig.default()
+}
+
+pub fn save_desktop_config(
+    path: str,
+    cfg: arahkan.desktop_shell.DesktopConfig,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)).ok() is .Some(parent) {
+        if !parent.is_empty() && parent != "." {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    }
+    let content = arahkan.desktop_shell.serialize_desktop_config(cfg)
+    arahkan.gateway.persist_config_toml(path, content)?
+}

@@ -1,0 +1,310 @@
+namespace arahkan.desktop_shell
+
+priv fn mac_notched() -> MonitorInfo {
+    MonitorInfo {
+        id: "mac-builtin",
+        name: "Built-in Liquid Retina XDR",
+        x: 0,
+        y: 0,
+        width: 1512,
+        height: 982,
+        work_x: 0,
+        work_y: 38,
+        work_w: 1512,
+        work_h: 944,
+        scale_pct: 200,
+        is_primary: true,
+        has_notch: true,
+        notch_width: 184,
+        notch_height: 32,
+    }
+}
+
+priv fn ext_display() -> MonitorInfo {
+    MonitorInfo {
+        id: "ext-4k",
+        name: "External 4K",
+        x: 1512,
+        y: 0,
+        width: 2560,
+        height: 1440,
+        work_x: 1512,
+        work_y: 0,
+        work_w: 2560,
+        work_h: 1392,
+        scale_pct: 150,
+        is_primary: false,
+        has_notch: false,
+    }
+}
+
+priv fn sample_snapshot() -> arahkan.quota.SnapshotV1 {
+    arahkan.quota.SnapshotV1 {
+        seq: 4,
+        generated_at_ms: 10_000,
+        active_profile: "balanced",
+        accounts: [
+            arahkan.quota.AccountQuotaSummary {
+                account_id: "acct-claude",
+                provider_id: "anthropic",
+                label: "Claude Pro #1",
+                remaining_bps: 7400,
+                confidence: .Exact,
+                window_count: 1,
+            },
+            arahkan.quota.AccountQuotaSummary {
+                account_id: "acct-openai",
+                provider_id: "openai",
+                label: "API Primary",
+                remaining_bps: 1200,
+                confidence: .Exact,
+                window_count: 1,
+            },
+        ],
+    }
+}
+
+test "Notch Bar visual tokens and springs match prototype #13 contract" {
+    let dark = notch_visual_tokens(true)
+    assert dark.accent == "#38BDF8"
+    assert dark.status.healthy == "#34D399"
+    assert dark.status.warning == "#FBBF24"
+    assert dark.status.critical == "#FB7185"
+    assert dark.status.stale == "#94A3B8"
+    assert dark.glass_opacity_pct == 74
+    assert dark.blur_px == 26
+    assert dark.rim_px == 1
+    assert dark.numerals == "tabular-nums"
+
+    let light = notch_visual_tokens(false)
+    assert light.accent == "#0284C7"
+    assert light.status.healthy == "#047857"
+    assert light.status.warning == "#B45309"
+    assert light.status.critical == "#BE123C"
+    assert light.status.stale == "#475569"
+    assert light.glass_opacity_pct == 78
+
+    let smooth = spring_token(.Smooth, MotionPolicy {})
+    assert smooth.enter.duration == 0.30 && smooth.enter.bounce == 0.16
+    assert smooth.exit.duration == 0.24 && smooth.exit.bounce == 0.0
+    let snappy = spring_token(.Snappy, MotionPolicy {})
+    assert snappy.enter.duration == 0.24 && snappy.enter.bounce == 0.12
+    assert snappy.exit.duration == 0.20 && snappy.exit.bounce == 0.0
+    let gentle = spring_token(.Gentle, MotionPolicy {})
+    assert gentle.enter.duration == 0.42 && gentle.enter.bounce == 0.08
+    assert gentle.exit.duration == 0.32 && gentle.exit.bounce == 0.0
+    let reduced = spring_token(.Smooth, MotionPolicy { os_reduced_motion: true, respect_reduced_motion: true })
+    assert reduced.enter.duration == 0.001 && reduced.enter.bounce == 0.0
+    assert reduced.exit.duration == 0.001 && reduced.exit.bounce == 0.0
+}
+
+test "desktop.toml parses, round-trips, and rejects invalid values" {
+    let raw = r#"
+[notch_bar]
+enabled = true
+layout = "TelemetrySplitWing"
+anchor = "TopRight"
+offset_x = -16
+offset_y = 8
+monitor_mode = "Allowlist"
+monitor_allowlist = ["ext-4k"]
+material = "GlassSubtle"
+theme = "Dark"
+spring = "snappy"
+visibility = "AutoHide"
+auto_hide_edge_px = 2
+trigger = "ClickOnly"
+privacy_mode = true
+
+[desktop]
+autostart = false
+keep_local_daemon_on_quit = true
+auto_start_local_daemon = false
+active_target_id = "homelab"
+dashboard_width = 1440
+dashboard_height = 900
+"#
+    let cfg = parse_desktop_config(raw)?
+    assert cfg.notch_bar.layout is .TelemetrySplitWing
+    assert cfg.notch_bar.anchor is .TopRight
+    assert cfg.notch_bar.offset_x == -16
+    assert cfg.notch_bar.monitor_mode is .Allowlist
+    assert cfg.notch_bar.auto_hide_edge_px == 2
+    assert cfg.notch_bar.privacy_mode
+    assert cfg.desktop.keep_local_daemon_on_quit
+    assert cfg.desktop.active_target_id == .Some("homelab")
+
+    let roundtrip = parse_desktop_config(serialize_desktop_config(cfg))?
+    assert roundtrip == cfg
+
+    assert (try parse_desktop_config("[notch_bar]\nauto_hide_edge_px = 1\n")).is_err()
+    assert (try parse_desktop_config("[notch_bar]\nlayout = \"Unknown\"\n")).is_err()
+    assert (try parse_desktop_config("[desktop]\ndashboard_width = 100\n")).is_err()
+    assert (try parse_desktop_config("[unknown]\nfoo = 1\n")).is_err()
+}
+
+test "asymmetric pkg/motion springs retarget mid-flight, exit without overshoot, and settle" {
+    let tok = spring_token(.Smooth, MotionPolicy {})
+    let collapsed = target_geometry(.DynamicIslandDock, .Collapsed, true, 1512.0)
+    let expanded = target_geometry(.DynamicIslandDock, .Expanded, true, 1512.0)
+    assert expanded.h == 264.0 + 38.0
+
+    let k = NotchKinematics.at_rest(collapsed, 0.0)
+    k.retarget(0.0, expanded, true, tok)
+    let mid = k.sample(0.10)
+    assert mid.h > collapsed.h
+    assert !k.is_settled(0.10)
+
+    // Mid-flight collapse uses critically damped zero-overshoot exit.
+    k.retarget(0.10, collapsed, false, tok)
+    let max_seen: f32 = k.sample(0.10).h
+    for step in 1..40 {
+        let t = 0.10 + step.to_f32() * 0.02
+        let sample = k.sample(t)
+        assert sample.h >= collapsed.h - 0.15
+        if sample.h > max_seen { max_seen = sample.h }
+    }
+    let settled = k.sample(4.5)
+    assert (settled.h - collapsed.h).abs() < 0.2
+    assert k.is_settled(4.5)
+}
+
+test "MonitorAnchorSolver handles all modes, notch clearance, offsets, and 2-3px edge sensors" {
+    let monitors = [mac_notched(), ext_display()]
+    let cfg = NotchBarConfig {
+        monitor_mode: .PrimaryOnly,
+        visibility: .AutoHide,
+        auto_hide_edge_px: 2,
+    }
+    let p_primary = solve_placements(monitors, cfg, .Expanded, 2000, 100)
+    assert p_primary.len() == 1
+    assert p_primary[0].monitor_id == "mac-builtin"
+    assert p_primary[0].seated_over_notch
+    assert p_primary[0].top_content_clearance_px == 38
+    assert p_primary[0].edge_sensor == .Some(Rect { x: 0, y: 0, width: 1512, height: 2 })
+
+    cfg.monitor_mode = .FollowPointer
+    let p_ptr = solve_placements(monitors, cfg, .Collapsed, 2000, 100)
+    assert p_ptr.len() == 1 && p_ptr[0].monitor_id == "ext-4k"
+    assert !p_ptr[0].seated_over_notch
+    assert p_ptr[0].top_content_clearance_px == 0
+
+    cfg.monitor_mode = .AllMonitors
+    assert solve_placements(monitors, cfg, .Collapsed, 0, 0).len() == 2
+
+    cfg.monitor_mode = .Allowlist
+    cfg.monitor_allowlist = ["ext-4k"]
+    let p_allow = solve_placements(monitors, cfg, .Collapsed, 0, 0)
+    assert p_allow.len() == 1 && p_allow[0].monitor_id == "ext-4k"
+
+    let base_frame = p_allow[0].frame
+    cfg.offset_x = 40
+    cfg.offset_y = 20
+    let p_offset = solve_placements(monitors, cfg, .Collapsed, 0, 0)
+    assert p_offset[0].frame.x == base_frame.x + 40
+    assert p_offset[0].frame.y == base_frame.y + 20
+
+    cfg.offset_x = 2000
+    cfg.offset_y = 2000
+    let p_clamped = solve_placements(monitors, cfg, .Collapsed, 0, 0)
+    let m_ext = ext_display()
+    assert p_clamped[0].frame.x >= m_ext.x
+    assert p_clamped[0].frame.y >= m_ext.y
+    assert p_clamped[0].frame.x.to_i64() + p_clamped[0].frame.width.to_i64() <= m_ext.x.to_i64() + m_ext.width.to_i64()
+    assert p_clamped[0].frame.y.to_i64() + p_clamped[0].frame.height.to_i64() <= m_ext.y.to_i64() + m_ext.height.to_i64()
+}
+
+test "NotchStateMachine enforces fullscreen yield, auto-hide reveal, and trigger rules" {
+    let cfg = NotchBarConfig { visibility: .AutoHide, trigger: .HoverAndClick }
+    let sm = NotchStateMachine.from_config(cfg)
+    assert sm.state is .AutoHidden
+
+    assert sm.step(.EdgeRevealEnter)
+    assert sm.state is .Expanded
+    assert sm.step(.HoverLeave)
+    assert sm.state is .AutoHidden
+
+    assert sm.step(.FullscreenChanged(true))
+    assert sm.state is .HiddenFullscreen
+    assert !sm.step(.EdgeRevealEnter)
+    assert !sm.step(.HoverEnter)
+    assert !sm.step(.ClickToggle)
+    assert sm.state is .HiddenFullscreen
+
+    assert sm.step(.FullscreenChanged(false))
+    assert sm.state is .AutoHidden
+
+    assert !sm.step(.TriggerChanged(.ClickOnly))
+    assert sm.step(.EdgeRevealEnter)
+    assert sm.state is .Collapsed
+    assert !sm.step(.HoverEnter)
+    assert sm.step(.ClickToggle)
+    assert sm.state is .Expanded
+    assert sm.step(.OutsideClick)
+    assert sm.state is .AutoHidden
+}
+
+test "Privacy Mode redacts Notch Bar labels and falls back to Solid on reduced transparency" {
+    let vm = build_notch_view(
+        .Some(sample_snapshot()),
+        "free-first",
+        NotchViewFlags { privacy_mode: true, stale: false, paused: false },
+    )
+    assert vm.privacy_redacted
+    assert vm.screen_capture_excluded
+    assert vm.bottleneck_pct == 12
+    assert vm.health is .Critical
+    assert vm.accounts[0].provider_label == "Provider"
+    assert vm.accounts[0].account_label == "Upstream Account"
+    assert !std.json.encode(vm).contains("Claude")
+    assert !std.json.encode(vm).contains("acct-openai")
+    assert effective_material(.GlassLive, TransparencyPolicy { os_reduced_transparency: true, respect_reduced_transparency: true }) is .Solid
+    assert effective_material(.GlassLive, TransparencyPolicy { os_reduced_transparency: true, respect_reduced_transparency: false }) is .GlassLive
+}
+
+@tag("native")
+test "DesktopController drives NotchHost.Memory and TrayHost.Memory and honors Linux Noop degradation" {
+    let cfg = DesktopConfig.default()
+    let ctrl = DesktopController.new(cfg, [mac_notched()], .ManagedByDesktop { pid: 4242 }, 0.0)
+    provide { NotchHost.Memory(), TrayHost.Memory() } {
+        ctrl.on_dashboard_msg(.ConnectionChanged(.Connected, 10_000), 0.0)
+        ctrl.on_dashboard_msg(.SnapshotReceived(sample_snapshot(), 10_000), 0.0)
+        ctrl.handle_notch_event(.HoverEnter, 0.1)
+        let .Some(frame) = NotchHostCtrl.last_frame() else {
+            assert false
+            return
+        }
+        assert frame.state is .Expanded
+        assert frame.view.bottleneck_pct == 12
+        assert frame.tokens.accent == "#38BDF8"
+
+        let _ = ctrl.handle_tray_action(.TogglePrivacyMode, 0.2)
+        let .Some(redacted_frame) = NotchHostCtrl.last_frame() else {
+            assert false
+            return
+        }
+        assert redacted_frame.screen_capture_excluded
+        assert redacted_frame.view.privacy_redacted
+
+        ctrl.close_dashboard(0.3)
+        assert !ctrl.dashboard_open && ctrl.running
+        let .Some(menu) = TrayHostCtrl.last_menu() else {
+            assert false
+            return
+        }
+        assert !menu.dashboard_open && menu.manages_local_daemon
+
+        let quit = ctrl.handle_tray_action(.Quit, 0.4)
+        assert quit == .Some(.StopManagedDaemon { pid: 4242 })
+        assert !ctrl.running
+        assert NotchHostCtrl.hide_count() >= 1
+    }
+
+    // Linux desktop degradation: NotchHost.Noop reports unsupported and hides cleanly.
+    let linux_ctrl = DesktopController.new(cfg, [ext_display()], .External, 0.0)
+    provide { NotchHost.Noop, TrayHost.Noop } {
+        assert !NotchHost.supported()
+        linux_ctrl.sync_hosts(0.0)
+        assert linux_ctrl.handle_tray_action(.Quit, 0.1) == .Some(.KeepDaemonRunning)
+    }
+}

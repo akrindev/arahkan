@@ -1,0 +1,259 @@
+namespace arahkan.desktop_shell
+
+// Orchestrates shared Dashboard state, Notch Bar state machine, asymmetric
+// spring kinematics, multi-monitor placement, Privacy Mode redaction, and
+// managed-daemon shutdown rules independently of any native display server.
+
+@derive(Eq, Show)
+pub enum DaemonOwnership {
+    External
+    ManagedByDesktop { pub pid: u64 }
+    RemoteTarget { pub target_id: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum QuitAction {
+    KeepDaemonRunning
+    StopManagedDaemon { pub pid: u64 }
+}
+
+pub struct DesktopController {
+    pub config: DesktopConfig
+    pub dashboard: arahkan.ui_shared.DashboardState
+    pub notch: NotchStateMachine
+    pub kinematics: NotchKinematics
+    pub monitors: Vec<MonitorInfo>
+    pub pointer_x: i32 = 0
+    pub pointer_y: i32 = 0
+    pub os_dark_mode: bool = true
+    pub os_reduced_motion: bool = false
+    pub os_reduced_transparency: bool = false
+    pub dashboard_open: bool = true
+    pub running: bool = true
+    pub paused: bool = false
+    pub sync_requested: bool = false
+    pub daemon_ownership: DaemonOwnership = .External
+}
+
+pub fn DesktopController.new(
+    config: DesktopConfig,
+    monitors: Vec<MonitorInfo>,
+    ownership: DaemonOwnership,
+    now_sec: f32,
+) -> DesktopController {
+    let notch = NotchStateMachine.from_config(config.notch_bar)
+    let has_notch = for m in monitors {
+        if m.has_notch { break true }
+    } else {
+        false
+    }
+    let max_width = if monitors.is_empty() { 1440.0 } else { monitors[0].width.to_f32() }
+    let init_geo = target_geometry(config.notch_bar.layout, notch.state, has_notch, max_width)
+    DesktopController {
+        config: config.clone(),
+        dashboard: arahkan.ui_shared.DashboardState.new(),
+        notch,
+        kinematics: NotchKinematics.at_rest(init_geo, now_sec),
+        monitors: monitors.clone(),
+        daemon_ownership: ownership.clone(),
+    }
+}
+
+pub fn DesktopController.effective_dark_mode(ctrl: DesktopController) -> bool {
+    match ctrl.config.notch_bar.theme {
+        .System => ctrl.os_dark_mode
+        .Dark => true
+        .Light => false
+    }
+}
+
+pub fn DesktopController.effective_privacy(ctrl: DesktopController) -> bool {
+    let gw_privacy = match ctrl.dashboard.config {
+        .Some(cfg) => cfg.gateway.privacy_mode
+        .None => false
+    }
+    ctrl.config.notch_bar.privacy_mode || gw_privacy
+}
+
+pub fn DesktopController.sync_hosts(ctrl: DesktopController, now_sec: f32) needs { NotchHost, TrayHost } {
+    let privacy = ctrl.effective_privacy()
+    let profiles = if ctrl.dashboard.available_profiles.is_empty() {
+        arahkan.domain.all_profile_names()
+    } else {
+        ctrl.dashboard.available_profiles.clone()
+    }
+    let manages_local_daemon = ctrl.daemon_ownership is .ManagedByDesktop { .. }
+    TrayHost.sync_menu(TrayMenuState {
+        dashboard_open: ctrl.dashboard_open,
+        active_profile: ctrl.dashboard.active_profile.clone(),
+        available_profiles: profiles,
+        privacy_mode: privacy,
+        auto_hide: ctrl.config.notch_bar.visibility is .AutoHide,
+        paused: ctrl.paused,
+        manages_local_daemon,
+    })
+
+    if !NotchHost.supported() || !ctrl.config.notch_bar.enabled || !ctrl.running {
+        NotchHost.hide_all()
+        return
+    }
+    let placements = solve_placements(
+        ctrl.monitors, ctrl.config.notch_bar, ctrl.notch.state, ctrl.pointer_x, ctrl.pointer_y,
+    )
+    let mat = effective_material(
+        ctrl.config.notch_bar.material,
+        TransparencyPolicy {
+            os_reduced_transparency: ctrl.os_reduced_transparency,
+            respect_reduced_transparency: ctrl.config.notch_bar.respect_reduced_transparency,
+        },
+    )
+    let stale = ctrl.dashboard.read_only()
+    let view = build_notch_view(
+        ctrl.dashboard.snapshot,
+        ctrl.dashboard.active_profile,
+        NotchViewFlags { privacy_mode: privacy, stale, paused: ctrl.paused },
+    )
+    NotchHost.apply_frame(NotchRenderFrame {
+        state: ctrl.notch.state,
+        layout: ctrl.config.notch_bar.layout,
+        material: mat,
+        spring: ctrl.config.notch_bar.spring,
+        tokens: notch_visual_tokens(ctrl.effective_dark_mode()),
+        placements,
+        pose: ctrl.kinematics.sample(now_sec),
+        view,
+        screen_capture_excluded: privacy,
+    })
+}
+
+priv fn retarget_notch(mut ctrl: DesktopController, expanding: bool, now_sec: f32) {
+    let selected = select_monitors(
+        ctrl.monitors,
+        ctrl.config.notch_bar.monitor_mode,
+        ctrl.config.notch_bar.monitor_allowlist,
+        ctrl.pointer_x,
+        ctrl.pointer_y,
+    )
+    let has_notch = if selected.is_empty() { false } else { selected[0].has_notch }
+    let max_width = if selected.is_empty() { 1440.0 } else { selected[0].width.to_f32() }
+    let target = target_geometry(ctrl.config.notch_bar.layout, ctrl.notch.state, has_notch, max_width)
+    let token = spring_token(
+        ctrl.config.notch_bar.spring,
+        MotionPolicy {
+            os_reduced_motion: ctrl.os_reduced_motion,
+            respect_reduced_motion: ctrl.config.notch_bar.respect_reduced_motion,
+        },
+    )
+    ctrl.kinematics.retarget(now_sec, target, expanding, token)
+}
+
+pub fn DesktopController.open_dashboard(mut ctrl: DesktopController, now_sec: f32) needs { NotchHost, TrayHost } {
+    ctrl.dashboard_open = true
+    ctrl.sync_hosts(now_sec)
+}
+
+// Closing the Dashboard destroys its GPU window while keeping Notch Bar,
+// tray, and any Gateway running.
+pub fn DesktopController.close_dashboard(mut ctrl: DesktopController, now_sec: f32) needs { NotchHost, TrayHost } {
+    ctrl.dashboard_open = false
+    ctrl.sync_hosts(now_sec)
+}
+
+pub fn DesktopController.handle_notch_event(
+    mut ctrl: DesktopController,
+    event: NotchEvent,
+    now_sec: f32,
+) needs { NotchHost, TrayHost } {
+    let before = ctrl.notch.state
+    if ctrl.notch.step(event) {
+        let expanding = ctrl.notch.state is .Expanded && !(before is .Expanded)
+        retarget_notch(mut ctrl, expanding, now_sec)
+    }
+    ctrl.sync_hosts(now_sec)
+}
+
+pub fn DesktopController.handle_tray_action(
+    mut ctrl: DesktopController,
+    action: TrayAction,
+    now_sec: f32,
+) -> Option<QuitAction> needs { NotchHost, TrayHost } {
+    match action {
+        .OpenDashboard => {
+            ctrl.open_dashboard(now_sec)
+            .None
+        }
+        .ToggleNotch => {
+            ctrl.handle_notch_event(.ClickToggle, now_sec)
+            .None
+        }
+        .SwitchProfile(profile) => {
+            arahkan.ui_shared.update(mut ctrl.dashboard, .SwitchProfile(profile.clone()))
+            ctrl.sync_hosts(now_sec)
+            .None
+        }
+        .TogglePrivacyMode => {
+            ctrl.config.notch_bar.privacy_mode = !ctrl.config.notch_bar.privacy_mode
+            if ctrl.config.notch_bar.privacy_mode && !ctrl.dashboard.read_only() {
+                arahkan.ui_shared.update(mut ctrl.dashboard, .EnablePrivacyMode)
+            }
+            ctrl.sync_hosts(now_sec)
+            .None
+        }
+        .ToggleAutoHide => {
+            let next_mode = if ctrl.config.notch_bar.visibility is .AutoHide {
+                VisibilityMode.AlwaysVisible
+            } else {
+                VisibilityMode.AutoHide
+            }
+            ctrl.config.notch_bar.visibility = next_mode
+            ctrl.handle_notch_event(.VisibilityChanged(next_mode), now_sec)
+            .None
+        }
+        .SyncQuotas => {
+            ctrl.sync_requested = true
+            ctrl.sync_hosts(now_sec)
+            .None
+        }
+        .TogglePaused => {
+            ctrl.paused = !ctrl.paused
+            ctrl.sync_hosts(now_sec)
+            .None
+        }
+        .Quit => {
+            ctrl.running = false
+            ctrl.dashboard_open = false
+            NotchHost.hide_all()
+            let stop_action = match ctrl.daemon_ownership {
+                .ManagedByDesktop { pid } => {
+                    if ctrl.config.desktop.keep_local_daemon_on_quit {
+                        QuitAction.KeepDaemonRunning
+                    } else {
+                        QuitAction.StopManagedDaemon { pid }
+                    }
+                }
+                .External | .RemoteTarget { .. } => QuitAction.KeepDaemonRunning
+            }
+            .Some(stop_action)
+        }
+    }
+}
+
+pub fn DesktopController.set_layout(mut ctrl: DesktopController, layout: NotchLayout, now_sec: f32) needs { NotchHost, TrayHost } {
+    ctrl.config.notch_bar.layout = layout
+    retarget_notch(mut ctrl, ctrl.notch.state is .Expanded, now_sec)
+    ctrl.sync_hosts(now_sec)
+}
+
+pub fn DesktopController.set_spring(mut ctrl: DesktopController, spring: SpringPreset, now_sec: f32) needs { NotchHost, TrayHost } {
+    ctrl.config.notch_bar.spring = spring
+    ctrl.sync_hosts(now_sec)
+}
+
+pub fn DesktopController.on_dashboard_msg(
+    mut ctrl: DesktopController,
+    move msg: arahkan.ui_shared.DashboardMsg,
+    now_sec: f32,
+) needs { NotchHost, TrayHost } {
+    arahkan.ui_shared.update(mut ctrl.dashboard, move msg)
+    ctrl.sync_hosts(now_sec)
+}

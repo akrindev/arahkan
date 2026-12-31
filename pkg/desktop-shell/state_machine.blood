@@ -1,0 +1,239 @@
+namespace arahkan.desktop_shell
+
+// Pure Notch Bar state machine and Privacy Mode view-model builder (ADR 0005).
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum NotchState {
+    Collapsed
+    Expanded
+    AutoHidden
+    HiddenFullscreen
+}
+
+pub fn NotchState.wire_name(state: NotchState) -> str {
+    match state {
+        .Collapsed => "Collapsed"
+        .Expanded => "Expanded"
+        .AutoHidden => "AutoHidden"
+        .HiddenFullscreen => "HiddenFullscreen"
+    }
+}
+
+@derive(Copy)
+pub enum NotchEvent {
+    HoverEnter
+    HoverLeave
+    EdgeRevealEnter
+    ClickToggle
+    OutsideClick
+    Collapse
+    FullscreenChanged(bool)
+    VisibilityChanged(VisibilityMode)
+    TriggerChanged(ExpandTrigger)
+}
+
+@derive(Copy, Eq, Show)
+pub struct NotchStateMachine {
+    pub state: NotchState = .Collapsed
+    pub visibility: VisibilityMode = .AlwaysVisible
+    pub trigger: ExpandTrigger = .HoverAndClick
+    pub fullscreen_active: bool = false
+    pub revealed_from_auto_hide: bool = false
+}
+
+pub fn NotchStateMachine.from_config(config: NotchBarConfig) -> NotchStateMachine {
+    NotchStateMachine {
+        state: if config.visibility is .AutoHide { .AutoHidden } else { .Collapsed },
+        visibility: config.visibility,
+        trigger: config.trigger,
+        fullscreen_active: false,
+        revealed_from_auto_hide: false,
+    }
+}
+
+priv fn resting_state(visibility: VisibilityMode) -> NotchState {
+    if visibility is .AutoHide { .AutoHidden } else { .Collapsed }
+}
+
+pub fn NotchStateMachine.step(mut sm: NotchStateMachine, event: NotchEvent) -> bool {
+    let before = sm.state
+    match event {
+        .FullscreenChanged(active) => {
+            sm.fullscreen_active = active
+            if active {
+                sm.revealed_from_auto_hide = false
+                sm.state = .HiddenFullscreen
+            } else {
+                sm.state = resting_state(sm.visibility)
+            }
+        }
+        .VisibilityChanged(mode) => {
+            sm.visibility = mode
+            if !sm.fullscreen_active && !(sm.state is .Expanded) {
+                sm.revealed_from_auto_hide = false
+                sm.state = resting_state(mode)
+            }
+        }
+        .TriggerChanged(trigger) => {
+            sm.trigger = trigger
+        }
+        .EdgeRevealEnter => {
+            if !sm.fullscreen_active && sm.state is .AutoHidden {
+                sm.revealed_from_auto_hide = true
+                sm.state = if sm.trigger is .HoverAndClick { .Expanded } else { .Collapsed }
+            }
+        }
+        .HoverEnter => {
+            if !sm.fullscreen_active && sm.trigger is .HoverAndClick && sm.state is .Collapsed {
+                sm.state = .Expanded
+            }
+        }
+        .HoverLeave => {
+            if !sm.fullscreen_active && sm.trigger is .HoverAndClick {
+                if sm.state is .Expanded {
+                    sm.revealed_from_auto_hide = false
+                    sm.state = resting_state(sm.visibility)
+                } else if sm.state is .Collapsed && sm.visibility is .AutoHide {
+                    sm.revealed_from_auto_hide = false
+                    sm.state = .AutoHidden
+                }
+            }
+        }
+        .ClickToggle => {
+            if !sm.fullscreen_active {
+                match sm.state {
+                    .Collapsed | .AutoHidden => {
+                        sm.revealed_from_auto_hide = false
+                        sm.state = .Expanded
+                    }
+                    .Expanded => {
+                        sm.revealed_from_auto_hide = false
+                        sm.state = resting_state(sm.visibility)
+                    }
+                    .HiddenFullscreen => ()
+                }
+            }
+        }
+        .OutsideClick | .Collapse => {
+            if !sm.fullscreen_active && (sm.state is .Expanded || (sm.state is .Collapsed && sm.visibility is .AutoHide)) {
+                sm.revealed_from_auto_hide = false
+                sm.state = resting_state(sm.visibility)
+            }
+        }
+    }
+    sm.state != before
+}
+
+@derive(Copy, Eq, Show)
+pub struct TransparencyPolicy {
+    pub os_reduced_transparency: bool = false
+    pub respect_reduced_transparency: bool = true
+}
+
+pub fn effective_material(
+    material: SurfaceMaterial,
+    policy: TransparencyPolicy,
+) -> SurfaceMaterial {
+    if policy.os_reduced_transparency && policy.respect_reduced_transparency {
+        return .Solid
+    }
+    material
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum NotchHealth {
+    Healthy
+    Warning
+    Critical
+    Stale
+}
+
+@derive(Eq, Show, std.Json)
+pub struct NotchAccountItem {
+    pub provider_label: str
+    pub account_label: str
+    pub remaining_pct: u32
+    pub health: NotchHealth
+}
+
+@derive(Eq, Show, std.Json)
+pub struct NotchViewModel {
+    pub active_profile: str = ""
+    pub bottleneck_pct: u32 = 100
+    pub health: NotchHealth = .Stale
+    pub stale: bool = true
+    pub paused: bool = false
+    pub privacy_redacted: bool = false
+    pub screen_capture_excluded: bool = false
+    pub accounts: Vec<NotchAccountItem> = []
+}
+
+priv fn health_for_pct(pct: u32, stale: bool) -> NotchHealth {
+    if stale { return .Stale }
+    if pct < 15 { return .Critical }
+    if pct < 50 { return .Warning }
+    .Healthy
+}
+
+@derive(Copy, Eq, Show)
+pub struct NotchViewFlags {
+    pub privacy_mode: bool = false
+    pub stale: bool = false
+    pub paused: bool = false
+}
+
+pub fn build_notch_view(
+    snapshot: Option<arahkan.quota.SnapshotV1>,
+    active_profile: str,
+    flags: NotchViewFlags,
+) -> NotchViewModel {
+    let .Some(snap) = snapshot else {
+        return NotchViewModel {
+            active_profile: active_profile.clone(),
+            bottleneck_pct: 0,
+            health: .Stale,
+            stale: true,
+            paused: flags.paused,
+            privacy_redacted: flags.privacy_mode,
+            screen_capture_excluded: flags.privacy_mode,
+            accounts: [],
+        }
+    }
+    let effective_privacy = flags.privacy_mode || snap.privacy_redacted
+    let bottleneck_pct: u32 = 100
+    let has_accounts = false
+    let items: Vec<NotchAccountItem> = []
+    for account in snap.accounts {
+        has_accounts = true
+        let pct = (account.remaining_bps + 50) / 100
+        if pct < bottleneck_pct { bottleneck_pct = pct }
+        if items.len() < 4 {
+            let provider_label = if effective_privacy { "Provider" } else { account.provider_id.clone() }
+            let account_label = if effective_privacy {
+                "Upstream Account"
+            } else if !account.label.is_empty() {
+                account.label.clone()
+            } else {
+                account.account_id.clone()
+            }
+            items.push(NotchAccountItem {
+                provider_label,
+                account_label,
+                remaining_pct: pct,
+                health: health_for_pct(pct, flags.stale),
+            })
+        }
+    }
+    if !has_accounts { bottleneck_pct = 0 }
+    let profile_text = if active_profile.is_empty() { snap.active_profile.clone() } else { active_profile.clone() }
+    NotchViewModel {
+        active_profile: profile_text,
+        bottleneck_pct,
+        health: if !has_accounts { .Stale } else { health_for_pct(bottleneck_pct, flags.stale) },
+        stale: flags.stale || !has_accounts,
+        paused: flags.paused,
+        privacy_redacted: effective_privacy,
+        screen_capture_excluded: effective_privacy,
+        accounts: items,
+    }
+}

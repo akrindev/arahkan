@@ -29,6 +29,10 @@ pub fn UpstreamAuth.none() -> UpstreamAuth {
     .None
 }
 
+pub fn UpstreamAuth.bearer(move secret: arahkan.domain.SecretBytes) -> UpstreamAuth {
+    .Bearer { secret }
+}
+
 pub fn UpstreamAuth.zeroize(move auth: UpstreamAuth) {
     match move auth {
         .None => ()

@@ -1,0 +1,184 @@
+namespace arahkan.desktop_shell
+
+// Closed-form asymmetric spring kinematics over pkg/motion (prototype #13):
+// underdamped enter for lively expansion, critically damped zero-overshoot
+// exit for clean collapse, and velocity-preserving mid-flight retargeting.
+
+@derive(Copy, Eq, Show)
+pub struct MotionPolicy {
+    pub os_reduced_motion: bool = false
+    pub respect_reduced_motion: bool = true
+}
+
+pub fn spring_token(
+    preset: SpringPreset,
+    policy: MotionPolicy,
+) -> motion.Token {
+    if (policy.os_reduced_motion && policy.respect_reduced_motion) || preset is .Reduced {
+        return motion.Token {
+            enter: motion.Spring { duration: 0.001, bounce: 0.0 },
+            exit: motion.Spring { duration: 0.001, bounce: 0.0 },
+        }
+    }
+    match preset {
+        .Snappy => motion.Token {
+            enter: motion.Spring { duration: 0.24, bounce: 0.12 },
+            exit: motion.Spring { duration: 0.20, bounce: 0.0 },
+        }
+        .Smooth => motion.Token {
+            enter: motion.Spring { duration: 0.30, bounce: 0.16 },
+            exit: motion.Spring { duration: 0.24, bounce: 0.0 },
+        }
+        .Gentle => motion.Token {
+            enter: motion.Spring { duration: 0.42, bounce: 0.08 },
+            exit: motion.Spring { duration: 0.32, bounce: 0.0 },
+        }
+        .Reduced => motion.Token {
+            enter: motion.Spring { duration: 0.001, bounce: 0.0 },
+            exit: motion.Spring { duration: 0.001, bounce: 0.0 },
+        }
+    }
+}
+
+@derive(Copy, Show)
+pub struct NotchGeometry {
+    pub w: f32
+    pub h: f32
+    pub y: f32
+    pub radius: f32
+    pub opacity: f32
+}
+
+priv fn clamp_width(desired: f32, min_w: f32, max_width: f32) -> f32 {
+    let available = if max_width > 24.0 { max_width - 24.0 } else { min_w }
+    let capped = if available < min_w { min_w } else { available }
+    if desired < capped { desired } else { capped }
+}
+
+pub fn target_geometry(
+    layout: NotchLayout,
+    state: NotchState,
+    has_notch: bool,
+    max_width: f32,
+) -> NotchGeometry {
+    match state {
+        .AutoHidden | .HiddenFullscreen => NotchGeometry {
+            w: 120.0,
+            h: 4.0,
+            y: -10.0,
+            radius: 4.0,
+            opacity: 0.0,
+        }
+        .Collapsed => {
+            let y: f32 = if has_notch { 0.0 } else { 12.0 }
+            match layout {
+                .DynamicIslandDock => NotchGeometry {
+                    w: if has_notch { 332.0 } else { 236.0 },
+                    h: 34.0,
+                    y,
+                    radius: if has_notch { 15.0 } else { 17.0 },
+                    opacity: 1.0,
+                }
+                .TelemetrySplitWing => NotchGeometry {
+                    w: if has_notch { 426.0 } else { 316.0 },
+                    h: if has_notch { 34.0 } else { 30.0 },
+                    y,
+                    radius: if has_notch { 14.0 } else { 15.0 },
+                    opacity: 1.0,
+                }
+                .RadialRingPod => NotchGeometry {
+                    w: if has_notch { 310.0 } else { 196.0 },
+                    h: if has_notch { 34.0 } else { 32.0 },
+                    y,
+                    radius: 16.0,
+                    opacity: 1.0,
+                }
+            }
+        }
+        .Expanded => {
+            let y: f32 = if has_notch { 0.0 } else { 12.0 }
+            let clearance: f32 = if has_notch { MACOS_EXPANDED_TOP_CLEARANCE_PX.to_f32() } else { 0.0 }
+            match layout {
+                .DynamicIslandDock => NotchGeometry {
+                    w: clamp_width(444.0, 280.0, max_width),
+                    h: 264.0 + clearance,
+                    y,
+                    radius: 22.0,
+                    opacity: 1.0,
+                }
+                .TelemetrySplitWing => NotchGeometry {
+                    w: clamp_width(592.0, 320.0, max_width),
+                    h: 194.0 + clearance,
+                    y,
+                    radius: 18.0,
+                    opacity: 1.0,
+                }
+                .RadialRingPod => NotchGeometry {
+                    w: clamp_width(392.0, 260.0, max_width),
+                    h: 274.0 + clearance,
+                    y,
+                    radius: 24.0,
+                    opacity: 1.0,
+                }
+            }
+        }
+    }
+}
+
+pub struct NotchKinematics {
+    pub w: motion.Segment
+    pub h: motion.Segment
+    pub y: motion.Segment
+    pub radius: motion.Segment
+    pub opacity: motion.Segment
+    pub started_at_sec: f32
+}
+
+pub fn NotchKinematics.at_rest(geo: NotchGeometry, now_sec: f32) -> NotchKinematics {
+    let instant = motion.Spring { duration: 0.001, bounce: 0.0 }
+    NotchKinematics {
+        w: motion.segment(instant, geo.w, 0.0, geo.w),
+        h: motion.segment(instant, geo.h, 0.0, geo.h),
+        y: motion.segment(instant, geo.y, 0.0, geo.y),
+        radius: motion.segment(instant, geo.radius, 0.0, geo.radius),
+        opacity: motion.segment(instant, geo.opacity, 0.0, geo.opacity),
+        started_at_sec: now_sec,
+    }
+}
+
+pub fn NotchKinematics.retarget(
+    mut k: NotchKinematics,
+    now_sec: f32,
+    target: NotchGeometry,
+    expanding: bool,
+    token: motion.Token,
+) {
+    let dt: f32 = if now_sec > k.started_at_sec { now_sec - k.started_at_sec } else { 0.0 }
+    let spring = if expanding { token.enter } else { token.exit }
+    k.w = motion.retarget_at(spring, k.w, dt, target.w)
+    k.h = motion.retarget_at(spring, k.h, dt, target.h)
+    k.y = motion.retarget_at(spring, k.y, dt, target.y)
+    k.radius = motion.retarget_at(spring, k.radius, dt, target.radius)
+    k.opacity = motion.retarget_at(spring, k.opacity, dt, target.opacity)
+    k.started_at_sec = now_sec
+}
+
+pub fn NotchKinematics.sample(k: NotchKinematics, now_sec: f32) -> NotchGeometry {
+    let dt: f32 = if now_sec > k.started_at_sec { now_sec - k.started_at_sec } else { 0.0 }
+    NotchGeometry {
+        w: motion.pose(k.w, dt).x,
+        h: motion.pose(k.h, dt).x,
+        y: motion.pose(k.y, dt).x,
+        radius: motion.pose(k.radius, dt).x,
+        opacity: motion.pose(k.opacity, dt).x,
+    }
+}
+
+pub fn NotchKinematics.is_settled(k: NotchKinematics, now_sec: f32) -> bool {
+    let dt: f32 = if now_sec > k.started_at_sec { now_sec - k.started_at_sec } else { 0.0 }
+    dt >= motion.settle_within(k.w, 0.15, 0.8)
+        && dt >= motion.settle_within(k.h, 0.15, 0.8)
+        && dt >= motion.settle_within(k.y, 0.15, 0.8)
+        && dt >= motion.settle_within(k.radius, 0.15, 0.8)
+        && dt >= motion.settle_within(k.opacity, 0.01, 0.05)
+}

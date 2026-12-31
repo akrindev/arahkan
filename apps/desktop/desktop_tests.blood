@@ -1,0 +1,283 @@
+namespace arahkan.desktop
+
+priv layer TestRuntimeAcl: arahkan.gateway.RuntimeFileAcl {
+    fn write_owner_only(_path: str, _content: [u8]) fails { arahkan.gateway.RuntimeFileError } {
+        fail .InsecurePermissions
+    }
+    fn load_posix(_path: str) -> arahkan.domain.RuntimeDiscoveryV1 fails { arahkan.gateway.RuntimeFileError } {
+        arahkan.domain.RuntimeDiscoveryV1 {
+            host: "127.0.0.1",
+            port: 9191,
+            control_url: "http://127.0.0.1:9191",
+            admin_token: "desktop-admin-token",
+        }
+    }
+    fn remove_posix(_path: str, _owner_token: str) fails { arahkan.gateway.RuntimeFileError } {
+        fail .InsecurePermissions
+    }
+}
+
+priv layer TestTargetStore(target: Option<arahkan.domain.GatewayTarget>): arahkan.gateway.GatewayTargetStore {
+    fn list() -> Vec<arahkan.domain.GatewayTarget> {
+        match target {
+            .Some(t) => [t.clone()]
+            .None => []
+        }
+    }
+    fn get(id: str) -> Option<arahkan.domain.GatewayTarget> {
+        match target {
+            .Some(t) if t.id == id => .Some(t.clone())
+            _ => .None
+        }
+    }
+    fn active_id() -> Option<str> {
+        match target {
+            .Some(t) => .Some(t.id.clone())
+            .None => .None
+        }
+    }
+    fn set_active(_id: str) fails { arahkan.gateway.TargetStoreError } {}
+    fn upsert(_target: arahkan.domain.GatewayTarget) fails { arahkan.gateway.TargetStoreError } {}
+    fn remove(_id: str) fails { arahkan.gateway.TargetStoreError } {}
+}
+
+priv fn test_monitor() -> arahkan.desktop_shell.MonitorInfo {
+    arahkan.desktop_shell.MonitorInfo {
+        id: "main",
+        width: 1512,
+        height: 982,
+        is_primary: true,
+        has_notch: true,
+    }
+}
+
+test "parse_sse_frame decodes snapshot, redacted config change, and generic events safely" {
+    let snap = std.json.encode(arahkan.quota.SnapshotV1 {
+        seq: 5,
+        generated_at_ms: 1000,
+        active_profile: "free-first",
+        accounts: [arahkan.quota.AccountQuotaSummary {
+            account_id: "a1",
+            provider_id: "p1",
+            remaining_bps: 5500,
+            confidence: .Exact,
+            window_count: 1,
+        }],
+    })
+    let msg = parse_sse_frame("id: gen1-5\nevent: quota.delta\ndata: $snap", 2000)
+    assert msg is .Some(.SnapshotReceived(_, _))
+    let cfg_msg = parse_sse_frame("id: gen1-6\nevent: config.changed\ndata: $snap", 2000)
+    assert cfg_msg is .Some(.SnapshotReceived(_, _))
+    let acct_msg = parse_sse_frame("id: gen1-7\nevent: account.changed\ndata: {}", 2000)
+    assert acct_msg is .Some(.GatewayEvent(_, _, _))
+    assert parse_sse_frame(": keepalive", 2000).is_none()
+    assert parse_sse_frame("event: broken\ndata: {not-json", 2000).is_none()
+}
+
+@tag("native")
+test "desktop.toml persists independently of arahkan.toml" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("cfg")?
+        std.sys.write_text("cfg/arahkan.toml", "[gateway]\nport = 8787\n")?
+        let cfg = arahkan.desktop_shell.DesktopConfig.default()
+        cfg.notch_bar.layout = .RadialRingPod
+        cfg.notch_bar.privacy_mode = true
+        cfg.desktop.keep_local_daemon_on_quit = true
+        save_desktop_config("cfg/desktop.toml", cfg)?
+        let loaded = load_or_default_desktop_config("cfg/desktop.toml")
+        assert loaded == cfg
+        assert std.sys.Fs.read_text("cfg/arahkan.toml")? == "[gateway]\nport = 8787\n"
+    }
+}
+
+@tag("native")
+test "Desktop attaches to existing daemon, spawns managed daemon, and stops only managed daemon on Quit" {
+    let cfg = arahkan.desktop_shell.DesktopConfig.default()
+    provide {
+        std.sys.MemFs,
+        TestRuntimeAcl,
+        arahkan.gateway.UpstreamTransport.Memory(),
+        DaemonLauncher.Memory(.Some("/opt/arahkan/arahkan-daemon"), 7001),
+        arahkan.desktop_shell.NotchHost.Memory(),
+        arahkan.desktop_shell.TrayHost.Memory(),
+    } {
+        // Attach to already-running local daemon -> External (must not stop on Quit).
+        arahkan.gateway.UpstreamTransportCtrl.push_response(
+            arahkan.gateway.UpstreamResponseHead { status: 200, content_type: "application/json", headers: [] },
+            [std.bytes.of_str(r#"{"status":"ok"}"#)],
+        )
+        let ext = connect_local_gateway("runtime.json", .None, true, 2)?
+        assert ext.ownership is .External
+        assert DaemonLauncherCtrl.spawned_count() == 0
+        let ext_ctrl = arahkan.desktop_shell.DesktopController.new(cfg, [test_monitor()], ext.ownership, 0.0)
+        if ext_ctrl.handle_tray_action(.Quit, 0.1) is .Some(action) {
+            apply_quit_action(action)
+        }
+        assert DaemonLauncherCtrl.stopped_pids().is_empty()
+        DesktopConnection.zeroize(move ext)
+
+        // First health probe fails -> spawns managed daemon -> stops it on Quit.
+        arahkan.gateway.UpstreamTransportCtrl.push_response(
+            arahkan.gateway.UpstreamResponseHead { status: 503, content_type: "application/json", headers: [] },
+            [],
+        )
+        arahkan.gateway.UpstreamTransportCtrl.push_response(
+            arahkan.gateway.UpstreamResponseHead { status: 200, content_type: "application/json", headers: [] },
+            [std.bytes.of_str(r#"{"status":"ok"}"#)],
+        )
+        let managed = connect_local_gateway("runtime.json", .None, true, 2)?
+        assert managed.ownership == .ManagedByDesktop { pid: 7001 }
+        assert DaemonLauncherCtrl.spawned_count() == 1
+        let managed_ctrl = arahkan.desktop_shell.DesktopController.new(cfg, [test_monitor()], managed.ownership, 0.0)
+        managed_ctrl.close_dashboard(0.1)
+        assert managed_ctrl.running && DaemonLauncherCtrl.stopped_pids().is_empty()
+        if managed_ctrl.handle_tray_action(.Quit, 0.2) is .Some(action) {
+            apply_quit_action(action)
+        }
+        assert DaemonLauncherCtrl.stopped_pids() == [7001]
+        DesktopConnection.zeroize(move managed)
+    }
+}
+
+@tag("native")
+test "Desktop connects to remote Gateway Target and syncs Control Plane into Notch Bar" {
+    let target = arahkan.domain.GatewayTarget {
+        id: "prod-eu",
+        name: "Production EU",
+        kind: .Remote,
+        base_url: "https://gw.example.com",
+        credential_secret_ref: "env:ARAHKAN_REMOTE_TOKEN",
+    }
+    let snap = std.json.encode(arahkan.quota.SnapshotV1 {
+        seq: 3,
+        generated_at_ms: 5000,
+        active_profile: "cost-saver",
+        accounts: [arahkan.quota.AccountQuotaSummary {
+            account_id: "acct-1",
+            provider_id: "openai",
+            label: "Primary",
+            remaining_bps: 4200,
+            confidence: .Exact,
+            window_count: 1,
+        }],
+    })
+    let masked = std.json.encode(arahkan.domain.MaskedConfigResponse {
+        seq: 3,
+        gateway: arahkan.domain.MaskedGatewaySettingsView {
+            host: "0.0.0.0", port: 8787, default_profile: "cost-saver",
+            privacy_mode: false, raw_retention_days: 30,
+        },
+        budgets: arahkan.domain.BudgetsView {},
+    })
+    let profile = std.json.encode(arahkan.domain.ProfileResponse {
+        seq: 3, active_profile: "cost-saver", available_profiles: ["balanced", "cost-saver"],
+    })
+    provide {
+        TestTargetStore(.Some(target)),
+        arahkan.gateway.SecretStore.Memory(),
+        arahkan.gateway.UpstreamTransport.Memory(),
+        arahkan.desktop_shell.NotchHost.Memory(),
+        arahkan.desktop_shell.TrayHost.Memory(),
+    } {
+        arahkan.gateway.SecretStore.put("env:ARAHKAN_REMOTE_TOKEN", arahkan.domain.SecretBytes.from_str("remote-tok"))?
+        let conn = connect_remote_target("prod-eu")?
+        assert conn.ownership == .RemoteTarget { target_id: "prod-eu" }
+        arahkan.gateway.UpstreamTransportCtrl.push_response(
+            arahkan.gateway.UpstreamResponseHead { status: 200, content_type: "application/json", headers: [] },
+            [std.bytes.of_str(r#"{"status":"ok"}"#)],
+        )
+        arahkan.gateway.UpstreamTransportCtrl.push_response(
+            arahkan.gateway.UpstreamResponseHead { status: 200, content_type: "text/event-stream", headers: [] },
+            [std.bytes.of_str("id: 1-3\nevent: snapshot\ndata: $snap\n\n")],
+        )
+        arahkan.gateway.UpstreamTransportCtrl.push_response(
+            arahkan.gateway.UpstreamResponseHead { status: 200, content_type: "application/json", headers: [] },
+            [std.bytes.of_str(masked)],
+        )
+        arahkan.gateway.UpstreamTransportCtrl.push_response(
+            arahkan.gateway.UpstreamResponseHead { status: 200, content_type: "application/json", headers: [] },
+            [std.bytes.of_str(profile)],
+        )
+        let ctrl = arahkan.desktop_shell.DesktopController.new(
+            arahkan.desktop_shell.DesktopConfig.default(), [test_monitor()], conn.ownership, 0.0,
+        )
+        assert sync_controller_from_gateway(mut ctrl, conn.base_url, conn.bearer_token, 5000, 0.1)
+        let .Some(frame) = arahkan.desktop_shell.NotchHostCtrl.last_frame() else {
+            assert false
+            return
+        }
+        assert frame.view.active_profile == "cost-saver"
+        assert frame.view.bottleneck_pct == 42
+        assert frame.view.health is .Warning
+        DesktopConnection.zeroize(move conn)
+    }
+}
+
+test "parse_cli_options accepts valid flags and rejects invalid inputs" {
+    let .Ok(opts) = parse_cli_options([
+        "--version",
+        "--headless-check",
+        "--keep-daemon-on-quit",
+        "--no-autostart-daemon",
+        "--desktop-config", "/tmp/desktop.toml",
+        "--targets-file", "/tmp/targets.json",
+        "--runtime-path", "/tmp/runtime.json",
+        "--target", "prod-eu",
+    ]) else {
+        assert false
+        return
+    }
+    assert opts.show_version
+    assert opts.headless_check
+    assert opts.keep_daemon_on_quit
+    assert opts.no_autostart_daemon
+    assert opts.desktop_config_path == .Some("/tmp/desktop.toml")
+    assert opts.targets_path == .Some("/tmp/targets.json")
+    assert opts.runtime_path == .Some("/tmp/runtime.json")
+    assert opts.target_id == .Some("prod-eu")
+
+    assert parse_cli_options(["--unknown"]).is_err()
+    assert parse_cli_options(["--desktop-config"]).is_err()
+    assert parse_cli_options(["--targets-file", "  "]).is_err()
+    assert parse_cli_options(["--runtime-path", ""]).is_err()
+    assert parse_cli_options(["--target"]).is_err()
+}
+
+@tag("native")
+test "keep_local_daemon_on_quit preserves managed daemon and Dashboard commands dispatch" {
+    let cfg = arahkan.desktop_shell.DesktopConfig.default()
+    cfg.desktop.keep_local_daemon_on_quit = true
+    provide {
+        arahkan.gateway.UpstreamTransport.Memory(),
+        DaemonLauncher.Memory(.Some("/opt/arahkan/arahkan-daemon"), 8100),
+        arahkan.desktop_shell.NotchHost.Memory(),
+        arahkan.desktop_shell.TrayHost.Memory(),
+    } {
+        let ctrl = arahkan.desktop_shell.DesktopController.new(
+            cfg, [test_monitor()], .ManagedByDesktop { pid: 8100 }, 0.0,
+        )
+        ctrl.on_dashboard_msg(.ConnectionChanged(.Connected, 1000), 0.1)
+        let _ = ctrl.handle_tray_action(.SwitchProfile("free-first"), 0.2)
+        let cmds = arahkan.ui_shared.drain_commands(mut ctrl.dashboard)
+        assert cmds.len() == 1
+        arahkan.gateway.UpstreamTransportCtrl.push_response(
+            arahkan.gateway.UpstreamResponseHead { status: 200, content_type: "application/json", headers: [] },
+            [std.bytes.of_str(r#"{"status":"ok"}"#)],
+        )
+        assert dispatch_gateway_command("http://127.0.0.1:9191", "tok", cmds[0]) == .Some(200)
+
+        let action_opt = ctrl.handle_tray_action(.Quit, 0.3)
+        assert action_opt == .Some(.KeepDaemonRunning)
+        if action_opt is .Some(action) {
+            apply_quit_action(action)
+        }
+        assert DaemonLauncherCtrl.stopped_pids().is_empty()
+    }
+}
+
+@tag("native")
+test "Headless Dashboard runner closes window without stopping background controller until Quit" {
+    provide { ui.WindowHost } {
+        assert run_headless_check(arahkan.desktop_shell.DesktopConfig.default()) == 0u8
+    }
+}
