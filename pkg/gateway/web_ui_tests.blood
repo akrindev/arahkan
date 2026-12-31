@@ -53,6 +53,7 @@ test "Dashboard bundle resolves relative to the executable, not the cwd" {
     let npm = web_root_candidates("/opt/arahkan/native/linux-x64/arahkan-daemon")
     assert npm[0] == "/opt/arahkan/native/linux-x64/web"
     assert npm.contains("/opt/arahkan/web")
+    assert !npm.contains("web") && !npm.contains("apps/web/web")
     let tarball = web_root_candidates("./arahkan-daemon")
     assert tarball[0] == "web"
     let app = web_root_candidates("/Applications/Arahkan.app/Contents/MacOS/arahkan-daemon")
@@ -60,5 +61,5 @@ test "Dashboard bundle resolves relative to the executable, not the cwd" {
     let windows = web_root_candidates("C:\\Program Files\\Arahkan\\arahkan-daemon.exe")
     assert windows[0] == "C:/Program Files/Arahkan/web"
     let bare = web_root_candidates("arahkan-daemon")
-    assert bare == ["web", "apps/web/web"]
+    assert bare.is_empty()
 }

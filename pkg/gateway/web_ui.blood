@@ -37,13 +37,13 @@ pub fn serve_web_asset(web_root: Option<str>, path: str) -> Option<http.Outcome>
     }))
 }
 
-// Dashboard bundle locations in priority order, resolved relative to
-// the executable so an installed Gateway serves GET / from any working
-// directory: beside the binary (release tarball, MSI), two levels up
-// (npm package root above native/<platform>/), and the macOS app
-// Resources directory. Working-directory paths remain as a development
-// fallback only. A bare argv[0] (PATH lookup) has no directory to
-// resolve against and yields just the fallback.
+// Dashboard bundle locations in priority order, resolved strictly relative
+// to the executable so an installed Gateway serves GET / from any working
+// directory without trusting the cwd: beside the binary (release tarball,
+// MSI), two levels up (npm package root above native/<platform>/), and the
+// macOS app Resources directory. A bare argv[0] (PATH lookup) has no
+// directory to resolve against and yields an empty list; development runs
+// set ARAHKAN_WEB_ROOT.
 pub fn web_root_candidates(argv0: str) -> Vec<str> {
     let normalized = argv0.replace("\\", "/")
     let candidates: Vec<str> = []
@@ -57,7 +57,5 @@ pub fn web_root_candidates(argv0: str) -> Vec<str> {
         candidates.push(std.path.normalize(std.path.join(dir, "../../web")))
         candidates.push(std.path.normalize(std.path.join(dir, "../Resources/web")))
     }
-    candidates.push("web")
-    candidates.push("apps/web/web")
     candidates
 }

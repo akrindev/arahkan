@@ -4,7 +4,12 @@
 // and pixels. State JSON stays opaque here so a WASM trap can be recovered
 // by re-instantiating the module from the cached state without dropping SSE.
 
-import { SessionCustody, SseConnection } from "./dashboard-session.js";
+import {
+  SessionCustody,
+  SseConnection,
+  isAllowedGatewayOrigin,
+  parseRowAction,
+} from "./dashboard-session.js";
 
 export const ABI_VERSION = 1;
 
@@ -25,10 +30,17 @@ let view = null;
 // Token custody: memory by default, sessionStorage only on opt-in and
 // always bound to the issuing Gateway origin (dashboard-session.js).
 const session = new SessionCustody(sessionStorage);
-session.origin = sessionStorage.getItem(ORIGIN_KEY) ?? "";
+const savedOrigin = sessionStorage.getItem(ORIGIN_KEY) ?? "";
+if (isAllowedGatewayOrigin(savedOrigin)) {
+  session.origin = savedOrigin;
+} else {
+  sessionStorage.removeItem(ORIGIN_KEY);
+  session.origin = "";
+}
 const eventsConnection = new SseConnection();
 let lastEventId = null;
 let lastFrameAt = 0;
+let lastStaleRestartAt = 0;
 let backoffMs = BACKOFF_MIN_MS;
 let trapTimes = [];
 let loadingGateway = false;
@@ -101,32 +113,39 @@ async function recoverFromTrap(error) {
 }
 
 async function push(event) {
-  const payload = { state, width: window.innerWidth, event };
+  const ticket = session.ticket();
   let reply;
   try {
-    reply = callBridge("push_gateway_event", payload);
+    reply = callBridge("push_gateway_event", { state, width: window.innerWidth, event });
   } catch (error) {
     if (!(await recoverFromTrap(error))) return;
-    reply = callBridge("push_gateway_event", payload);
+    if (!session.isCurrent(ticket)) return;
+    reply = callBridge("push_gateway_event", { state, width: window.innerWidth, event });
   }
+  if (!session.isCurrent(ticket)) return;
   state = reply.state;
   view = reply.view;
   render();
   if (reply.command) await executeCommand(reply.command);
+  if (!session.isCurrent(ticket)) return;
   await drainCommands();
 }
 
 async function drainCommands() {
   if (!state) return;
+  const ticket = session.ticket();
   let reply;
   try {
     reply = callBridge("drain_gateway_commands", { state });
   } catch (error) {
     if (!(await recoverFromTrap(error))) return;
+    if (!session.isCurrent(ticket)) return;
     reply = callBridge("drain_gateway_commands", { state });
   }
+  if (!session.isCurrent(ticket)) return;
   state = reply.state;
   for (const command of reply.commands) {
+    if (!session.isCurrent(ticket)) return;
     await executeCommand(command);
   }
 }
@@ -163,6 +182,9 @@ async function executeCommand(command) {
 // ---------- Gateway API ----------
 
 function api(path, options = {}) {
+  if (!isAllowedGatewayOrigin(session.origin)) {
+    throw new Error("Disallowed Gateway origin");
+  }
   const headers = { ...(options.headers ?? {}) };
   if (session.token) headers.Authorization = `Bearer ${session.token}`;
   if (options.body) headers["Content-Type"] = "application/json";
@@ -194,12 +216,13 @@ function scheduleReconnect() {
   const jitter = Math.random() * 0.5 + 0.75; // 0.75x..1.25x
   const delay = Math.min(backoffMs * jitter, BACKOFF_MAX_MS);
   backoffMs = Math.min(backoffMs * 2, BACKOFF_MAX_MS);
-  eventsConnection.schedule(connectEvents, delay);
+  eventsConnection.schedule(runEvents, delay);
 }
 
 function reconnectNow() {
   if (!session.token) return;
   backoffMs = BACKOFF_MIN_MS;
+  lastStaleRestartAt = 0;
   // Restart replaces the live stream; aborting without clearing the
   // slot first would leave the guard in start() refusing every
   // replacement and kill SSE until reload.
@@ -208,15 +231,22 @@ function reconnectNow() {
 
 function connectEvents() {
   if (!session.token) return;
+  lastStaleRestartAt = 0;
   eventsConnection.start(runEvents);
 }
 
 
 async function runEvents(signal) {
+  if (!session.token) return;
   const ticket = session.ticket();
+  if (!isAllowedGatewayOrigin(ticket.origin)) {
+    showBanner("Gateway origin must use HTTPS or a loopback HTTP address (127.0.0.1, localhost, or [::1]).");
+    return;
+  }
   loadingGateway = !view?.last_sync_ms;
   const connection = loadingGateway ? "connecting" : "reconnecting";
   await push({ type: "connection", state: connection, now_ms: Date.now() });
+  if (signal.aborted || !session.isCurrent(ticket)) return;
   try {
     const headers = { Authorization: `Bearer ${ticket.token}` };
     if (lastEventId) headers["Last-Event-ID"] = lastEventId;
@@ -233,6 +263,7 @@ async function runEvents(signal) {
     if (!response.ok || !response.body) throw new Error(`events: HTTP ${response.status}`);
     backoffMs = BACKOFF_MIN_MS;
     lastFrameAt = Date.now();
+    lastStaleRestartAt = 0;
     await push({ type: "connection", state: "connected", now_ms: Date.now() });
     await refreshState();
     if (signal.aborted || !session.isCurrent(ticket)) return;
@@ -246,12 +277,13 @@ async function runEvents(signal) {
       if (signal.aborted || !session.isCurrent(ticket)) return;
       if (done) break;
       lastFrameAt = Date.now();
+      lastStaleRestartAt = 0;
       buffer += streamDecoder.decode(value, { stream: true });
       let split;
       while (!signal.aborted && (split = buffer.indexOf("\n\n")) >= 0) {
         const frame = buffer.slice(0, split);
         buffer = buffer.slice(split + 2);
-        await handleFrame(frame);
+        await handleFrame(frame, ticket);
       }
     }
     throw new Error("event stream closed");
@@ -263,7 +295,17 @@ async function runEvents(signal) {
   }
 }
 
-async function handleFrame(frame) {
+function isSnapshotPayload(parsed) {
+  return (
+    parsed !== null &&
+    typeof parsed === "object" &&
+    typeof parsed.seq === "number" &&
+    Array.isArray(parsed.accounts)
+  );
+}
+
+async function handleFrame(frame, ticket) {
+  if (!session.isCurrent(ticket)) return;
   let id = null;
   let event = "message";
   const data = [];
@@ -276,14 +318,34 @@ async function handleFrame(frame) {
   if (id) lastEventId = id;
   const seq = id ? Number(id.split("-").pop()) : 0;
   const now = Date.now();
-  if ((event === "snapshot" || event === "quota.delta") && data.length) {
+  if ((event === "snapshot" || event === "quota.delta" || event === "quota.exhausted") && data.length) {
     try {
-      await push({ type: "snapshot", snapshot: JSON.parse(data.join("\n")), now_ms: now });
-      return;
+      const parsed = JSON.parse(data.join("\n"));
+      if (isSnapshotPayload(parsed)) {
+        await push({ type: "snapshot", snapshot: parsed, now_ms: now });
+        return;
+      }
     } catch { /* fall through to the generic event */ }
   }
+  if (event === "config.changed" || event === "profile.changed") {
+    let appliedSnapshot = false;
+    if (data.length) {
+      try {
+        const parsed = JSON.parse(data.join("\n"));
+        if (isSnapshotPayload(parsed)) {
+          await push({ type: "snapshot", snapshot: parsed, now_ms: now });
+          appliedSnapshot = true;
+        }
+      } catch { /* fall through to refreshState */ }
+    }
+    if (!appliedSnapshot && seq > 0 && session.isCurrent(ticket)) {
+      await push({ type: "gateway_event", seq, kind: event, now_ms: now });
+    }
+    if (session.isCurrent(ticket)) await refreshState();
+    return;
+  }
   if (seq > 0) await push({ type: "gateway_event", seq, kind: event, now_ms: now });
-  if (event === "config.changed" || event === "profile.changed" || event === "account.changed") {
+  if (event === "account.changed" && session.isCurrent(ticket)) {
     await refreshState();
   }
 }
@@ -292,6 +354,9 @@ async function handleFrame(frame) {
 
 async function exchangePairingCode(code) {
   const origin = session.origin;
+  if (!isAllowedGatewayOrigin(origin)) {
+    throw new Error("Disallowed Gateway origin");
+  }
   const generation = session.generation;
   const response = await fetch(`${origin}/api/v1/auth/exchange`, {
     method: "POST",
@@ -309,19 +374,42 @@ async function exchangePairingCode(code) {
 }
 
 async function lock(signOut) {
-  const logout = signOut && session.token
-    ? api("/api/v1/auth/logout", { method: "POST" }).catch(() => null)
-    : null;
+  const revokeToken = signOut ? session.token : null;
+  const revokeOrigin = session.origin;
+  let logout = null;
+  if (revokeToken && isAllowedGatewayOrigin(revokeOrigin)) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5_000);
+    logout = fetch(`${revokeOrigin}/api/v1/auth/logout`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${revokeToken}` },
+      signal: controller.signal,
+    })
+      .catch(() => null)
+      .finally(() => clearTimeout(timer));
+  }
   // Always clears the remembered token, even when none is held in
   // memory, and invalidates every in-flight request from this session.
   session.lock();
   loadingGateway = false;
   lastEventId = null;
+  lastFrameAt = 0;
+  lastStaleRestartAt = 0;
   eventsConnection.stop();
+  const lockedTicket = session.ticket();
   if (view?.connection !== "locked") {
     await push({ type: "lock" });
   }
-  await logout;
+  if (logout) {
+    const response = await logout;
+    if (session.isCurrent(lockedTicket)) {
+      if (response && (response.status === 204 || response.ok)) {
+        showFeedback("Signed out. Session revoked on the Gateway.");
+      } else {
+        showBanner("Signed out locally, but the Gateway could not confirm session revocation.");
+      }
+    }
+  }
 }
 
 // ---------- Rendering ----------
@@ -504,11 +592,6 @@ function renderEntry(node, row, index) {
       const end = el("div", "entry-end");
       end.append(el("span", "datum"));
       node.append(description, end);
-      if (row.action) {
-        const glyph = row.action === "enable_privacy_mode" ? "lock" : row.action.split(":")[0];
-        end.append(actionButton("", glyph, (event) =>
-          runAction(event.currentTarget.dataset.action)));
-      }
       if (kind === "meter") {
         const meter = document.createElement("meter");
         meter.max = 100;
@@ -536,8 +619,20 @@ function renderEntry(node, row, index) {
   detail.hidden = !row.detail;
   const meter = node.querySelector("meter");
   if (meter) meter.value = row.percent;
-  const button = node.querySelector("button");
-  if (button) {
+  const end = node.querySelector(".entry-end");
+  let button = end.querySelector("button");
+  if (!row.action) {
+    button?.remove();
+    button = null;
+  } else {
+    const glyph = row.action === "enable_privacy_mode" ? "lock" : row.action.split(":")[0];
+    if (!button || button.dataset.glyph !== glyph) {
+      button?.remove();
+      button = actionButton("", glyph, (event) =>
+        runAction(event.currentTarget.dataset.action));
+      button.dataset.glyph = glyph;
+      end.append(button);
+    }
     const label = kind === "profile" ? "Switch"
       : row.action === "enable_privacy_mode" ? "Enable"
       : row.action.endsWith(":true") ? "Enable" : "Disable";
@@ -547,7 +642,7 @@ function renderEntry(node, row, index) {
     button.disabled = !row.enabled;
     button.hidden = kind === "profile" && row.value === "Active";
   }
-  node.querySelector(".entry-end").hidden = !row.value && (!button || button.hidden);
+  end.hidden = !row.value && (!button || button.hidden);
   return node;
 }
 
@@ -664,20 +759,14 @@ function renderGateway() {
 
 async function runAction(action) {
   showFeedback("");
-  if (action === "lock" || action === "sign_out") {
-    await push({ type: action });
+  const parsed = parseRowAction(action);
+  if (!parsed) return;
+  if (parsed.type === "lock" || parsed.type === "sign_out") {
+    await push({ type: parsed.type });
     $("pair-code").focus();
     return;
   }
-  if (action === "enable_privacy_mode") {
-    await push({ type: "enable_privacy_mode" });
-    return;
-  }
-  const [kind, a, b] = action.split(":");
-  if (kind === "switch_profile") await push({ type: "switch_profile", profile: a });
-  else if (kind === "toggle_account") {
-    await push({ type: "toggle_account", id: a, enabled: b === "true" });
-  }
+  await push(parsed);
 }
 
 function renderNavigation() {
@@ -738,8 +827,17 @@ function render() {
 
 async function boot() {
   const fragment = new URLSearchParams(location.hash.slice(1));
+  const hasPairFragment = fragment.has("pair");
   const pairCode = fragment.get("pair");
-  if (fragment.has("pair")) history.replaceState(null, "", location.pathname + location.search);
+  if (hasPairFragment) {
+    // Same-origin pairing always binds to this page's Gateway and clears
+    // any previously remembered session so a failed attempt cannot leave
+    // stale authority behind for auto-restore on reload.
+    session.lock();
+    session.origin = "";
+    sessionStorage.removeItem(ORIGIN_KEY);
+    history.replaceState(null, "", location.pathname + location.search);
+  }
 
   initTheme();
   document.querySelector(".skip-link").addEventListener("click", (event) => {
@@ -756,17 +854,19 @@ async function boot() {
   await push({ type: "set_origin", origin: session.origin });
   await selectSection();
 
-  if (pairCode) {
-    try {
-      await exchangePairingCode(pairCode);
-    } catch {
+  if (hasPairFragment) {
+    if (pairCode) {
+      try {
+        await exchangePairingCode(pairCode);
+      } catch {
+        showBanner("That pairing code was rejected or expired. Run arahkan pair for a new code.");
+      }
+    } else {
       showBanner("That pairing code was rejected or expired. Run arahkan pair for a new code.");
     }
-  } else {
-    if (session.restore(session.origin)) {
-      $("remember").checked = true;
-      connectEvents();
-    }
+  } else if (session.restore(session.origin)) {
+    $("remember").checked = true;
+    connectEvents();
   }
 
   $("pair-form").addEventListener("submit", async (event) => {
@@ -789,11 +889,17 @@ async function boot() {
     event.preventDefault();
     showFeedback("");
     const origin = $("gateway-origin").value.trim().replace(/\/$/, "");
+    if (!isAllowedGatewayOrigin(origin)) {
+      showBanner("Gateway origin must use HTTPS or a loopback HTTP address (127.0.0.1, localhost, or [::1]).");
+      return;
+    }
     // Switching origin locks the previous session first, remembered
     // token included, so it is never sent to the new Gateway.
     if (session.switchOrigin(origin)) {
       eventsConnection.stop();
       lastEventId = null;
+      lastFrameAt = 0;
+      lastStaleRestartAt = 0;
       loadingGateway = false;
       if (view?.connection !== "locked") await push({ type: "lock" });
     }
@@ -820,6 +926,10 @@ async function boot() {
     const now = Date.now();
     if (session.token && lastFrameAt && now - lastFrameAt > STALE_AFTER_MS) {
       await push({ type: "tick", now_ms: now });
+      if (session.token && eventsConnection.active && now - lastStaleRestartAt > STALE_AFTER_MS) {
+        lastStaleRestartAt = now;
+        eventsConnection.restart(runEvents);
+      }
     }
   }, 5_000);
 }

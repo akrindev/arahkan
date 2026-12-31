@@ -4,6 +4,52 @@
 
 export const SESSION_KEY = "arahkan.session";
 
+// Allow same-origin (""), loopback HTTP, and HTTPS origins only.
+// Non-loopback HTTP, non-HTTP schemes, userinfo, paths, queries, and
+// fragments are rejected so credentials never leave over cleartext.
+export function isAllowedGatewayOrigin(origin) {
+  if (origin === "") return true;
+  if (typeof origin !== "string" || origin.includes("?") || origin.includes("#")) return false;
+  let url;
+  try {
+    url = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
+    return false;
+  }
+  if (url.protocol === "https:") return true;
+  if (url.protocol === "http:") {
+    return url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "[::1]";
+  }
+  return false;
+}
+
+// Parse serialized row action strings while preserving colons inside
+// account IDs (for example "toggle_account:team:prod:true").
+export function parseRowAction(action) {
+  if (typeof action !== "string") return null;
+  if (action === "lock" || action === "sign_out" || action === "enable_privacy_mode") {
+    return { type: action };
+  }
+  if (action.startsWith("switch_profile:")) {
+    return { type: "switch_profile", profile: action.slice("switch_profile:".length) };
+  }
+  if (action.startsWith("toggle_account:")) {
+    const prefix = "toggle_account:".length;
+    const sep = action.lastIndexOf(":");
+    if (sep > prefix) {
+      return {
+        type: "toggle_account",
+        id: action.slice(prefix, sep),
+        enabled: action.slice(sep + 1) === "true",
+      };
+    }
+  }
+  return null;
+}
+
 // A remembered token is stored bound to the Gateway origin that issued
 // it. Restoring it for any other origin discards it, so a token can
 // never be replayed against a different Gateway after an origin switch
@@ -29,6 +75,9 @@ export class SessionCustody {
   }
 
   adopt(token, origin, remember) {
+    if (!isAllowedGatewayOrigin(origin)) {
+      throw new Error("Disallowed Gateway origin");
+    }
     this.token = token;
     this.origin = origin;
     if (remember) {
@@ -39,6 +88,11 @@ export class SessionCustody {
   }
 
   restore(origin) {
+    if (!isAllowedGatewayOrigin(origin)) {
+      this.storage.removeItem(SESSION_KEY);
+      this.origin = "";
+      return null;
+    }
     this.origin = origin;
     const raw = this.storage.getItem(SESSION_KEY);
     if (!raw) return null;
@@ -70,6 +124,9 @@ export class SessionCustody {
   // origin, and bumps the generation so in-flight work from the old
   // Gateway is discarded when it lands.
   switchOrigin(origin) {
+    if (!isAllowedGatewayOrigin(origin)) {
+      throw new Error("Disallowed Gateway origin");
+    }
     if (origin === this.origin) return false;
     this.lock();
     this.origin = origin;

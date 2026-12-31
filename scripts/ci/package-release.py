@@ -117,10 +117,11 @@ WEB_BUNDLE_FILES = (
     "surface.wasm",
     "ui.wgsl",
 )
+WEB_BUNDLE = ROOT / "apps/web/web"
 
 
 def web_bundle_files() -> list[tuple[str, Path, int]]:
-    bundle = ROOT / "apps/web/web"
+    bundle = WEB_BUNDLE
     return [
         (f"web/{name}", require_file(bundle / name, f"Dashboard bundle file {name}"), 0o644)
         for name in WEB_BUNDLE_FILES

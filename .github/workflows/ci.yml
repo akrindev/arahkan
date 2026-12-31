@@ -387,11 +387,11 @@ jobs:
         shell: bash
         run: python3 scripts/ci/gateway-preview.py stamp
 
-      - name: Build daemon and run loopback /health smoke test
-        run: bash scripts/ci/smoke-daemon.sh target/arahkan-daemon 8787
-
       - name: Build Dashboard surface.wasm bundle
         run: bash scripts/ci/check-web-wasm.sh
+
+      - name: Build daemon and run loopback /health smoke test
+        run: bash scripts/ci/smoke-daemon.sh target/arahkan-daemon 8787
 
       - name: Package Gateway preview
         if: env.ARAHKAN_PREVIEW_BUILD == 'true'

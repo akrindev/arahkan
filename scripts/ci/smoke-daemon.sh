@@ -43,7 +43,7 @@ cleanup() {
 trap cleanup EXIT
 
 printf '[gateway]\nhost = "127.0.0.1"\nport = %s\n' "$PORT" > "$CONFIG"
-"$BIN" --config "$CONFIG" &
+ARAHKAN_WEB_ROOT="${ARAHKAN_WEB_ROOT:-$(pwd)/apps/web/web}" "$BIN" --config "$CONFIG" &
 pid=$!
 
 ready=0
@@ -82,6 +82,11 @@ fi
 # index and ui.wgsl (explicit text/plain) serve without auth, while the
 # inference listener keeps refusing the root.
 CONTROL_PORT=$(python3 -c 'import json,os;print(json.load(open(os.environ["ARAHKAN_RUNTIME_PATH"]))["port"])')
+INDEX_HEAD=$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' -I "http://127.0.0.1:${CONTROL_PORT}/")
+if [ "$INDEX_HEAD" != "200" ]; then
+  echo "ERROR: expected HTTP 200 on Control Plane HEAD /, got ${INDEX_HEAD}" >&2
+  exit 1
+fi
 curl -fsS --max-time 5 "http://127.0.0.1:${CONTROL_PORT}/" | grep -q "Arahkan Dashboard"
 curl -fsS --max-time 5 "http://127.0.0.1:${CONTROL_PORT}/dashboard-session.js" | grep -q "SessionCustody"
 WGSL_TYPE=$(curl -sS --max-time 5 -o /dev/null -w '%{content_type}' "http://127.0.0.1:${CONTROL_PORT}/ui.wgsl")

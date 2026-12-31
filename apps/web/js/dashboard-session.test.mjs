@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { SessionCustody, SseConnection } from "./dashboard-session.js";
+import {
+  SessionCustody,
+  SseConnection,
+  isAllowedGatewayOrigin,
+  parseRowAction,
+} from "./dashboard-session.js";
 
 function memoryStorage() {
   const entries = new Map();
@@ -85,4 +90,75 @@ test("Scheduled reconnect fires once and stop cancels it", async () => {
   connection.stop();
   await new Promise((resolve) => setTimeout(resolve, 25));
   assert.equal(runs, 1);
+});
+
+test("isAllowedGatewayOrigin accepts same-origin, loopback HTTP, and HTTPS only", () => {
+  for (const ok of [
+    "",
+    "http://127.0.0.1:8787",
+    "http://localhost:8787",
+    "http://[::1]:8787",
+    "https://gateway.example",
+    "https://gateway.example:8443",
+  ]) {
+    assert.equal(isAllowedGatewayOrigin(ok), true, `expected allowed: ${ok}`);
+  }
+  for (const bad of [
+    "http://gateway.example",
+    "http://192.0.2.10:8787",
+    "ftp://gateway.example",
+    "javascript:alert(1)",
+    "https://user:pass@gateway.example",
+    "https://gateway.example/api",
+    "https://gateway.example?x=1",
+    "https://gateway.example#frag",
+    "not a url",
+  ]) {
+    assert.equal(isAllowedGatewayOrigin(bad), false, `expected rejected: ${bad}`);
+  }
+});
+
+test("SessionCustody rejects non-loopback HTTP origins on adopt, switchOrigin, and restore", () => {
+  const storage = memoryStorage();
+  const custody = new SessionCustody(storage);
+  assert.throws(() => custody.adopt("token-a", "http://remote.example", true));
+  assert.throws(() => custody.switchOrigin("http://remote.example"));
+  storage.setItem("arahkan.session", JSON.stringify({ token: "stale", origin: "http://remote.example" }));
+  assert.equal(custody.restore("http://remote.example"), null);
+  assert.equal(storage.entries.size, 0);
+});
+
+test("parseRowAction preserves colons and reserved characters in account IDs", () => {
+  assert.deepEqual(parseRowAction("toggle_account:team:prod:true"), {
+    type: "toggle_account", id: "team:prod", enabled: true,
+  });
+  assert.deepEqual(parseRowAction("toggle_account:team:prod:false"), {
+    type: "toggle_account", id: "team:prod", enabled: false,
+  });
+  assert.deepEqual(parseRowAction("toggle_account:team-prod:true"), {
+    type: "toggle_account", id: "team-prod", enabled: true,
+  });
+  assert.deepEqual(parseRowAction("toggle_account:team?prod#1:true"), {
+    type: "toggle_account", id: "team?prod#1", enabled: true,
+  });
+  assert.deepEqual(parseRowAction("switch_profile:free-first"), {
+    type: "switch_profile", profile: "free-first",
+  });
+  assert.deepEqual(parseRowAction("enable_privacy_mode"), { type: "enable_privacy_mode" });
+  assert.deepEqual(parseRowAction("lock"), { type: "lock" });
+  assert.deepEqual(parseRowAction("sign_out"), { type: "sign_out" });
+  assert.equal(parseRowAction("toggle_account::true"), null);
+});
+
+test("Scheduled reconnect passes an active AbortSignal directly to the stream runner", async () => {
+  const connection = new SseConnection();
+  const signals = [];
+  const runEvents = async (signal) => {
+    signals.push(signal);
+  };
+  assert.equal(connection.schedule(runEvents, 5), true);
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(signals.length, 1);
+  assert.ok(signals[0] instanceof AbortSignal);
+  assert.equal(signals[0].aborted, false);
 });

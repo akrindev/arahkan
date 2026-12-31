@@ -689,3 +689,70 @@ model = "gpt-4.1"
         assert (foreign.header("access-control-allow-origin") ?? "") != "https://evil.example"
     }
 }
+
+@tag("native")
+test "Control Plane serves HEAD for Dashboard assets and percent-decodes account IDs" {
+    let cfg = arahkan.domain.parse_config(r#"
+[[providers]]
+id = "openai"
+dialect = "openai_chat"
+base_url = "https://api.openai.com"
+auth_kind = "none"
+
+[[accounts]]
+id = "team:prod"
+provider = "openai"
+enabled = true
+
+[[accounts]]
+id = "team?prod"
+provider = "openai"
+enabled = true
+
+[[routes]]
+name = "smart"
+[[routes.targets]]
+account = "team:prod"
+model = "gpt-4.1"
+"#)?
+    let rt = RouterRuntime.from_config(cfg)
+    provide {
+        std.sys.Clock.Test, std.sys.MemFs, SecretStore.Memory(), UpstreamTransport.Memory(),
+        OAuthRuntime.Off, OAuthLogin.Off, arahkan.ledger.QuotaStore.Memory(),
+        WidgetSnapshotSink.Memory(), http.SseHub.None,
+        QuotaRuntime.Live(cfg, move rt, arahkan.quota.compiled_in_limit_feed()),
+        ControlCrypto.Memory("web-head"),
+        ControlPlane.Live(cfg, "admin", "http://127.0.0.1:8787", .Some("arahkan.toml"), true, .Some("web")),
+        ControlExchange,
+    } {
+        std.sys.Fs.make_dir_all("web")?
+        std.sys.write_text("web/index.html", "<title>Arahkan Dashboard</title>")?
+        std.sys.write_text("web/ui.wgsl", "@fragment fn main() {}")?
+
+        let head_index = http.call_exchange(http.TestReq.head("/"))
+        assert head_index.status == 200
+        assert (head_index.header("content-type") ?? "") == "text/html; charset=utf-8"
+        assert (head_index.header("x-content-type-options") ?? "") == "nosniff"
+        assert (head_index.body_text()?) == ""
+
+        let head_wgsl = http.call_exchange(http.TestReq.head("/ui.wgsl"))
+        assert head_wgsl.status == 200
+        assert (head_wgsl.header("content-type") ?? "") == "text/plain; charset=utf-8"
+        assert (head_wgsl.header("x-content-type-options") ?? "") == "nosniff"
+        assert (head_wgsl.body_text()?) == ""
+
+        assert http.call_exchange(http.TestReq.patch("/api/v1/accounts/team%3Aprod").bearer("admin")
+            .body_json(r#"{"enabled":false}"#)).status == 200
+        assert http.call_exchange(http.TestReq.patch("/api/v1/accounts/team%3Fprod").bearer("admin")
+            .body_json(r#"{"enabled":false}"#)).status == 200
+        let accounts = http.call_exchange(http.TestReq.get("/api/v1/accounts").bearer("admin"))
+            .json<arahkan.domain.AccountsResponse>()?
+        for account in accounts.accounts {
+            if account.id == "team:prod" || account.id == "team?prod" {
+                assert !account.enabled
+            }
+        }
+        assert http.call_exchange(http.TestReq.patch("/api/v1/accounts/bad%ZZ").bearer("admin")
+            .body_json(r#"{"enabled":false}"#)).status == 400
+    }
+}

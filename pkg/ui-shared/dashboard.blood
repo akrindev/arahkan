@@ -196,7 +196,7 @@ pub fn update(mut state: DashboardState, move msg: DashboardMsg) {
             if state.read_only() || account_id.is_empty() { return }
             state.pending.push(GatewayCommand {
                 kind: "toggle_account", method: "PATCH",
-                path: "/api/v1/accounts/$account_id",
+                path: "/api/v1/accounts/${encode_path_segment(account_id)}",
                 body: std.json.encode(arahkan.domain.AccountToggleRequest { enabled }),
             })
         }
@@ -228,13 +228,37 @@ pub fn update(mut state: DashboardState, move msg: DashboardMsg) {
     }
 }
 
+priv fn hex_upper(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'A' + (n - 10u8) }
+}
+
+priv fn is_unreserved_segment_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        || b == '-' || b == '.' || b == '_' || b == '~'
+}
+
+priv fn encode_path_segment(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if is_unreserved_segment_byte(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_upper(b >> 4))
+            out.push_byte(hex_upper(b & 0x0fu8))
+        }
+    }
+    out.to_str() ?? ""
+}
+
 priv fn clear_session(mut state: DashboardState) {
     state.connection = .Locked
     state.seq = 0
     state.profile_seq = 0
     state.last_sync_ms = 0
-    state.active_profile.clear()
-    state.available_profiles.clear()
+    state.active_profile = ""
+    state.available_profiles = []
     state.snapshot = .None
     state.config = .None
 }

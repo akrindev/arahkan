@@ -156,6 +156,18 @@ test "Dashboard commands switch profile, toggle account, and submit write-only c
     assert !std.json.encode(state).contains("sk-live-secret")
 }
 
+test "Dashboard encodes reserved characters in account toggle URLs" {
+    let state = connected_state()
+    update(mut state, .ToggleAccount("team:prod", false))
+    update(mut state, .ToggleAccount("team?prod#1", true))
+    update(mut state, .ToggleAccount("alice", false))
+    let commands = drain_commands(mut state)
+    assert commands.len() == 3
+    assert commands[0].path == "/api/v1/accounts/team%3Aprod"
+    assert commands[1].path == "/api/v1/accounts/team%3Fprod%231"
+    assert commands[2].path == "/api/v1/accounts/alice"
+}
+
 test "Dashboard lock and sign out clear state and queue host commands" {
     let state = connected_state()
     update(mut state, .Lock)

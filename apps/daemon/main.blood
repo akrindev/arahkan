@@ -138,9 +138,9 @@ priv fn resolve_config_path(explicit: Option<str>) -> Option<str> needs { std.sy
     .None
 }
 
-// Dashboard bundle root: ARAHKAN_WEB_ROOT wins, then locations relative
-// to the executable (packaged web/ beside the binary, the npm package
-// root, macOS app Resources), then the in-repo bundle for development.
+// Dashboard bundle root: ARAHKAN_WEB_ROOT wins (used for unpackaged dev
+// binaries), then locations strictly relative to the executable (packaged
+// web/ beside the binary, the npm package root, macOS app Resources).
 // --no-web-ui opts out entirely; a missing bundle leaves GET / as a
 // Control Plane 404.
 priv fn resolve_web_root(no_web_ui: bool) -> Option<str> needs { std.sys.Env, std.sys.Fs } {

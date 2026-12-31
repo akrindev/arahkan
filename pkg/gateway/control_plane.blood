@@ -208,7 +208,7 @@ pub layer ControlPlane.Live(
     }
 
     fn handle(meta: http.RequestMeta, req: http.Request) -> http.Outcome {
-        if req.method() is .Get {
+        if req.method() is .Get || req.method() is .Head {
             let path = std.text.from_utf8_slice(req.path()) ?? ""
             if web_asset_for_path(path).is_some() {
                 if control_query_rejected(req) {

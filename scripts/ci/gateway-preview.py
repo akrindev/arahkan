@@ -13,6 +13,7 @@ import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[2]
+WEB_BUNDLE = ROOT / "apps/web/web"
 ARCHIVES = {
     "linux-x64": "arahkan-linux-x64.tar.gz",
     "macos-arm64": "arahkan-macos-arm64.tar.gz",
@@ -64,7 +65,7 @@ def package(platform: str, binary: Path, output: Path) -> None:
         raise ValueError(f"expected a built Gateway at {binary}")
 
     windows = platform == "windows-x64"
-    web_bundle = ROOT / "apps/web/web"
+    web_bundle = WEB_BUNDLE
     web_files = ("index.html", "arahkan-host.js", "dashboard-session.js", "styles.css", "surface.wasm", "ui.wgsl")
     for name in web_files:
         path = web_bundle / name
