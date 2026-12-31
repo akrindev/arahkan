@@ -101,6 +101,16 @@ test "Desktop attaches to existing daemon, spawns managed daemon, and stops only
         arahkan.desktop_shell.NotchHost.Memory(),
         arahkan.desktop_shell.TrayHost.Memory(),
     } {
+        // Seed MemFs so the Windows runtime discovery path resolves alongside POSIX TestRuntimeAcl.
+        std.sys.write_text(
+            "runtime.json",
+            std.json.encode(arahkan.domain.RuntimeDiscoveryV1 {
+                host: "127.0.0.1",
+                port: 9191,
+                control_url: "http://127.0.0.1:9191",
+                admin_token: "desktop-admin-token",
+            }),
+        )?
         // Attach to already-running local daemon -> External (must not stop on Quit).
         arahkan.gateway.UpstreamTransportCtrl.push_response(
             arahkan.gateway.UpstreamResponseHead { status: 200, content_type: "application/json", headers: [] },
