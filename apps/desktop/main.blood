@@ -179,6 +179,7 @@ priv fn run_desktop_live(
     config: arahkan.desktop_shell.DesktopConfig,
     cfg_path: str,
     mac_handle: u64,
+    win_handle: u64,
 ) -> u8 needs {
     std.sys.Clock,
     std.sys.Env,
@@ -192,6 +193,7 @@ priv fn run_desktop_live(
     arahkan.desktop_shell.NotchHost,
     arahkan.desktop_shell.TrayHost,
     arahkan.platform_shell_macos.MacosShellFfi,
+    arahkan.platform_shell_windows.WinShellFfi,
     ui.WindowHost,
 } {
     let runtime_path = match opts.runtime_path {
@@ -231,6 +233,9 @@ priv fn run_desktop_live(
     let monitors = if mac_handle != 0u64 {
         let found = arahkan.platform_shell_macos.query_macos_monitors()
         if found.is_empty() { default_monitors() } else { found }
+    } else if win_handle != 0u64 {
+        let found = arahkan.platform_shell_windows.query_win_monitors()
+        if found.is_empty() { default_monitors() } else { found }
     } else {
         default_monitors()
     }
@@ -241,6 +246,17 @@ priv fn run_desktop_live(
     )
     if mac_handle != 0u64 {
         let os_state = arahkan.platform_shell_macos.query_macos_os_state()
+        last_screen_gen = os_state.screen_gen
+        ctrl.os_dark_mode = os_state.dark_mode
+        ctrl.os_reduced_motion = os_state.reduced_motion
+        ctrl.os_reduced_transparency = os_state.reduced_transparency
+        ctrl.pointer_x = os_state.pointer_x
+        ctrl.pointer_y = os_state.pointer_y
+        if os_state.fullscreen_active {
+            ctrl.handle_notch_event(.FullscreenChanged(true), 0.0)
+        }
+    } else if win_handle != 0u64 {
+        let os_state = arahkan.platform_shell_windows.query_win_os_state()
         last_screen_gen = os_state.screen_gen
         ctrl.os_dark_mode = os_state.dark_mode
         ctrl.os_reduced_motion = os_state.reduced_motion
@@ -264,50 +280,76 @@ priv fn run_desktop_live(
         let now_ns = std.sys.Clock.now()
         let elapsed_ns = if now_ns > start_ns { now_ns - start_ns } else { 0u64 }
         state.now_sec = (elapsed_ns.to_f64() / 1_000_000_000.0).to_f32()
-        if mac_handle != 0u64 {
+        if mac_handle != 0u64 || win_handle != 0u64 {
             let needs_sync = false
-            let os_state = arahkan.platform_shell_macos.query_macos_os_state()
-            if os_state.screen_gen != last_screen_gen {
-                last_screen_gen = os_state.screen_gen
-                let refreshed = arahkan.platform_shell_macos.query_macos_monitors()
+            let (dark_mode, reduced_motion, reduced_transparency, fullscreen_active, pointer_x, pointer_y, screen_gen) =
+                if mac_handle != 0u64 {
+                    let s = arahkan.platform_shell_macos.query_macos_os_state()
+                    (s.dark_mode, s.reduced_motion, s.reduced_transparency, s.fullscreen_active, s.pointer_x, s.pointer_y, s.screen_gen)
+                } else {
+                    let s = arahkan.platform_shell_windows.query_win_os_state()
+                    (s.dark_mode, s.reduced_motion, s.reduced_transparency, s.fullscreen_active, s.pointer_x, s.pointer_y, s.screen_gen)
+                }
+            if screen_gen != last_screen_gen {
+                last_screen_gen = screen_gen
+                let refreshed = if mac_handle != 0u64 {
+                    arahkan.platform_shell_macos.query_macos_monitors()
+                } else {
+                    arahkan.platform_shell_windows.query_win_monitors()
+                }
                 if !refreshed.is_empty() {
                     state.controller.set_monitors(refreshed, state.now_sec)
                 }
             }
-            if state.controller.os_dark_mode != os_state.dark_mode {
-                state.controller.os_dark_mode = os_state.dark_mode
+            if state.controller.os_dark_mode != dark_mode {
+                state.controller.os_dark_mode = dark_mode
                 needs_sync = true
             }
-            if state.controller.os_reduced_motion != os_state.reduced_motion {
-                state.controller.os_reduced_motion = os_state.reduced_motion
+            if state.controller.os_reduced_motion != reduced_motion {
+                state.controller.os_reduced_motion = reduced_motion
                 needs_sync = true
             }
-            if state.controller.os_reduced_transparency != os_state.reduced_transparency {
-                state.controller.os_reduced_transparency = os_state.reduced_transparency
+            if state.controller.os_reduced_transparency != reduced_transparency {
+                state.controller.os_reduced_transparency = reduced_transparency
                 needs_sync = true
             }
-            let ptr_changed = state.controller.pointer_x != os_state.pointer_x
-                || state.controller.pointer_y != os_state.pointer_y
-            state.controller.pointer_x = os_state.pointer_x
-            state.controller.pointer_y = os_state.pointer_y
+            let ptr_changed = state.controller.pointer_x != pointer_x
+                || state.controller.pointer_y != pointer_y
+            state.controller.pointer_x = pointer_x
+            state.controller.pointer_y = pointer_y
             if ptr_changed && state.controller.config.notch_bar.monitor_mode is .FollowPointer {
                 needs_sync = true
             }
-            if os_state.fullscreen_active != state.controller.notch.fullscreen_active {
-                state.controller.handle_notch_event(.FullscreenChanged(os_state.fullscreen_active), state.now_sec)
+            if fullscreen_active != state.controller.notch.fullscreen_active {
+                state.controller.handle_notch_event(.FullscreenChanged(fullscreen_active), state.now_sec)
             }
-            while arahkan.platform_shell_macos.poll_macos_shell_event(mac_handle) is .Some(ev) {
-                match move ev {
-                    .Notch(notch_ev) => {
-                        state.controller.handle_notch_event(notch_ev, state.now_sec)
-                    }
-                    .Tray(tray_act) => {
-                        if tray_act is .TogglePrivacyMode || tray_act is .ToggleAutoHide {
-                            state.config_dirty = true
+            if mac_handle != 0u64 {
+                while arahkan.platform_shell_macos.poll_macos_shell_event(mac_handle) is .Some(ev) {
+                    match move ev {
+                        .Notch(notch_ev) => state.controller.handle_notch_event(notch_ev, state.now_sec)
+                        .Tray(tray_act) => {
+                            if tray_act is .TogglePrivacyMode || tray_act is .ToggleAutoHide {
+                                state.config_dirty = true
+                            }
+                            if state.controller.handle_tray_action(tray_act, state.now_sec) is .Some(action) {
+                                state.pending_quit = .Some(action)
+                                runner.request_quit()
+                            }
                         }
-                        if state.controller.handle_tray_action(tray_act, state.now_sec) is .Some(action) {
-                            state.pending_quit = .Some(action)
-                            runner.request_quit()
+                    }
+                }
+            } else {
+                while arahkan.platform_shell_windows.poll_win_shell_event(win_handle) is .Some(ev) {
+                    match move ev {
+                        .Notch(notch_ev) => state.controller.handle_notch_event(notch_ev, state.now_sec)
+                        .Tray(tray_act) => {
+                            if tray_act is .TogglePrivacyMode || tray_act is .ToggleAutoHide {
+                                state.config_dirty = true
+                            }
+                            if state.controller.handle_tray_action(tray_act, state.now_sec) is .Some(action) {
+                                state.pending_quit = .Some(action)
+                                runner.request_quit()
+                            }
                         }
                     }
                 }
@@ -361,6 +403,7 @@ priv fn run_desktop_file_store(
     cfg_path: str,
     targets_path: str,
     mac_handle: u64,
+    win_handle: u64,
 ) -> u8 needs {
     std.sys.Clock,
     std.sys.Env,
@@ -373,10 +416,11 @@ priv fn run_desktop_file_store(
     arahkan.desktop_shell.NotchHost,
     arahkan.desktop_shell.TrayHost,
     arahkan.platform_shell_macos.MacosShellFfi,
+    arahkan.platform_shell_windows.WinShellFfi,
     ui.WindowHost,
 } fails { arahkan.gateway.TargetStoreError } {
     provide { arahkan.gateway.GatewayTargetStore.File(targets_path) } {
-        run_desktop_live(opts, config, cfg_path, mac_handle)
+        run_desktop_live(opts, config, cfg_path, mac_handle, win_handle)
     }
 }
 
@@ -386,6 +430,7 @@ priv fn dispatch_desktop_store(
     cfg_path: str,
     targets_path: str,
     mac_handle: u64,
+    win_handle: u64,
 ) -> u8 needs {
     std.sys.Clock,
     std.sys.Env,
@@ -398,10 +443,11 @@ priv fn dispatch_desktop_store(
     arahkan.desktop_shell.NotchHost,
     arahkan.desktop_shell.TrayHost,
     arahkan.platform_shell_macos.MacosShellFfi,
+    arahkan.platform_shell_windows.WinShellFfi,
     ui.WindowHost,
 } {
     if !targets_path.is_empty() {
-        match try run_desktop_file_store(opts, config, cfg_path, targets_path, mac_handle) {
+        match try run_desktop_file_store(opts, config, cfg_path, targets_path, mac_handle, win_handle) {
             .Ok(code) => code
             .Err(err) => {
                 std.sys.Stdio.eprintln("arahkan-desktop: failed to open target store '$targets_path': $err")
@@ -410,7 +456,7 @@ priv fn dispatch_desktop_store(
         }
     } else {
         provide { arahkan.gateway.GatewayTargetStore.Memory() } {
-            run_desktop_live(opts, config, cfg_path, mac_handle)
+            run_desktop_live(opts, config, cfg_path, mac_handle, win_handle)
         }
     }
 }
@@ -458,6 +504,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
         arahkan.tls_ffi.TlsTransport.Rustls(tls_cfg.clone()),
         arahkan.gateway.UpstreamTransport.Live(tls_cfg),
         arahkan.platform_shell_macos.MacosShellFfi,
+        arahkan.platform_shell_windows.WinShellFfi,
         DaemonLauncher.Process,
         ui.WindowHost,
     } {
@@ -474,14 +521,33 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 arahkan.platform_shell_macos.NotchHost.MacOs(mac_handle),
                 arahkan.platform_shell_macos.TrayHost.MacOs(mac_handle),
             } {
-                dispatch_desktop_store(opts, config, cfg_path, targets_path, mac_handle)
+                dispatch_desktop_store(opts, config, cfg_path, targets_path, mac_handle, 0u64)
+            }
+        } else if std.os.target() is .Windows {
+            let win_handle = arahkan.platform_shell_windows.open_win_shell()
+            defer arahkan.platform_shell_windows.close_win_shell(win_handle)
+            let current_autostart = arahkan.platform_shell_windows.get_win_autostart()
+            if config.desktop.autostart != current_autostart {
+                let exe_path = match std.os.argv0_bytes() {
+                    .Some(bytes) => bytes.to_str() ?? ""
+                    .None => ""
+                }
+                if !arahkan.platform_shell_windows.set_win_autostart(config.desktop.autostart, exe_path) {
+                    std.sys.Stdio.eprintln("arahkan-desktop: failed to update Windows login autostart preference")
+                }
+            }
+            provide {
+                arahkan.platform_shell_windows.NotchHost.Windows(win_handle),
+                arahkan.platform_shell_windows.TrayHost.Windows(win_handle),
+            } {
+                dispatch_desktop_store(opts, config, cfg_path, targets_path, 0u64, win_handle)
             }
         } else {
             provide {
                 arahkan.desktop_shell.NotchHost.Noop,
                 arahkan.desktop_shell.TrayHost.Noop,
             } {
-                dispatch_desktop_store(opts, config, cfg_path, targets_path, 0u64)
+                dispatch_desktop_store(opts, config, cfg_path, targets_path, 0u64, 0u64)
             }
         }
     }

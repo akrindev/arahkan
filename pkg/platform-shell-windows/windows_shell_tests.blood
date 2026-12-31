@@ -1,0 +1,165 @@
+namespace arahkan.platform_shell_windows
+
+priv fn sample_frame(
+    layout: arahkan.desktop_shell.NotchLayout,
+    state: arahkan.desktop_shell.NotchState,
+    material: arahkan.desktop_shell.SurfaceMaterial,
+    privacy: bool,
+) -> arahkan.desktop_shell.NotchRenderFrame {
+    arahkan.desktop_shell.NotchRenderFrame {
+        state,
+        layout,
+        material,
+        spring: .Smooth,
+        tokens: arahkan.desktop_shell.notch_visual_tokens(true),
+        placements: [arahkan.desktop_shell.NotchPlacement {
+            monitor_id: "win-primary",
+            frame: arahkan.desktop_shell.Rect { x: 600, y: 12, width: 236, height: 34 },
+            edge_sensor: .Some(arahkan.desktop_shell.Rect { x: 0, y: 0, width: 1920, height: 2 }),
+            top_content_clearance_px: 0u32,
+            seated_over_notch: false,
+        }],
+        pose: arahkan.desktop_shell.NotchGeometry { w: 236.0, h: 34.0, y: 12.0, radius: 17.0, opacity: 1.0 },
+        view: arahkan.desktop_shell.NotchViewModel {
+            active_profile: "balanced",
+            bottleneck_pct: 68,
+            health: .Healthy,
+            stale: false,
+            paused: false,
+            privacy_redacted: privacy,
+            screen_capture_excluded: privacy,
+            accounts: [arahkan.desktop_shell.NotchAccountItem {
+                provider_label: if privacy { "Provider" } else { "openai" },
+                account_label: if privacy { "Upstream Account" } else { "Primary" },
+                remaining_pct: 68,
+                health: .Healthy,
+            }],
+        },
+        screen_capture_excluded: privacy,
+    }
+}
+
+test "encode_notch_frame packs distinct Windows layouts, materials, multi-placement, and privacy flags" {
+    let (f0, p0, a0, t0) = encode_notch_frame(sample_frame(.DynamicIslandDock, .Expanded, .GlassLive, true))
+    assert (f0.packed_meta & 0xFu32) == 1u32
+    assert ((f0.packed_meta >> 4) & 0xFu32) == 0u32
+    assert ((f0.packed_meta >> 8) & 0xFu32) == 0u32
+    assert (f0.packed_meta & META_DARK) != 0u32
+    assert (f0.packed_meta & META_SCREEN_CAPTURE_EXCLUDED) != 0u32
+    assert (f0.packed_meta & META_PRIVACY_REDACTED) != 0u32
+    assert p0.len() == 1
+    assert (p0[0].flags & PLACE_HAS_EDGE_SENSOR) != 0u32
+    assert p0[0].edge_h == 2u32
+    assert a0.len() == 1
+    assert t0.len() == 24
+
+    let (f1, _, _, _) = encode_notch_frame(sample_frame(.TelemetrySplitWing, .Collapsed, .Solid, false))
+    assert ((f1.packed_meta >> 4) & 0xFu32) == 1u32
+    assert ((f1.packed_meta >> 8) & 0xFu32) == 2u32
+    assert (f1.packed_meta & META_SCREEN_CAPTURE_EXCLUDED) == 0u32
+
+    let multi = sample_frame(.RadialRingPod, .Collapsed, .GlassSubtle, false)
+    multi.placements.push(arahkan.desktop_shell.NotchPlacement {
+        monitor_id: "win-ext",
+        frame: arahkan.desktop_shell.Rect { x: 1920, y: 12, width: 316, height: 30 },
+    })
+    let (f2, p2, _, _) = encode_notch_frame(multi)
+    assert ((f2.packed_meta >> 4) & 0xFu32) == 2u32
+    assert ((f2.packed_meta >> 8) & 0xFu32) == 1u32
+    assert p2.len() == 2
+}
+
+test "encode_tray_menu and decode_shell_event round-trip Windows tray actions and notch events" {
+    let menu = arahkan.desktop_shell.TrayMenuState {
+        dashboard_open: true,
+        active_profile: "free-first",
+        available_profiles: ["balanced", "free-first"],
+        privacy_mode: true,
+        auto_hide: true,
+        paused: true,
+        manages_local_daemon: true,
+    }
+    let (raw_menu, profiles_buf) = encode_tray_menu(menu)
+    assert (raw_menu.flags & TRAY_DASHBOARD_OPEN) != 0u32
+    assert (raw_menu.flags & TRAY_PRIVACY_MODE) != 0u32
+    assert (raw_menu.flags & TRAY_AUTO_HIDE) != 0u32
+    assert (raw_menu.flags & TRAY_PAUSED) != 0u32
+    assert (raw_menu.flags & TRAY_MANAGES_DAEMON) != 0u32
+    assert raw_menu.profile_count == 2u32
+    let start = raw_menu.active_profile_off.to_u64()
+    let end = start + raw_menu.active_profile_len.to_u64()
+    assert (std.text.from_utf8_slice(profiles_buf.view_of()[start..end]) ?? "") == "free-first"
+
+    assert decode_shell_event(WinEventC { kind: EV_HOVER_ENTER }, "") == .Some(.Notch(.HoverEnter))
+    assert decode_shell_event(WinEventC { kind: EV_HOVER_LEAVE }, "") == .Some(.Notch(.HoverLeave))
+    assert decode_shell_event(WinEventC { kind: EV_EDGE_REVEAL_ENTER }, "") == .Some(.Notch(.EdgeRevealEnter))
+    assert decode_shell_event(WinEventC { kind: EV_CLICK_TOGGLE }, "") == .Some(.Notch(.ClickToggle))
+    assert decode_shell_event(WinEventC { kind: EV_OUTSIDE_CLICK }, "") == .Some(.Notch(.OutsideClick))
+    assert decode_shell_event(WinEventC { kind: EV_TRAY_OPEN_DASHBOARD }, "") == .Some(.Tray(.OpenDashboard))
+    assert decode_shell_event(WinEventC { kind: EV_TRAY_TOGGLE_NOTCH }, "") == .Some(.Tray(.ToggleNotch))
+    assert decode_shell_event(WinEventC { kind: EV_TRAY_SWITCH_PROFILE }, "cost-saver") == .Some(.Tray(.SwitchProfile("cost-saver")))
+    assert decode_shell_event(WinEventC { kind: EV_TRAY_SWITCH_PROFILE }, "").is_none()
+    assert decode_shell_event(WinEventC { kind: EV_TRAY_TOGGLE_PRIVACY }, "") == .Some(.Tray(.TogglePrivacyMode))
+    assert decode_shell_event(WinEventC { kind: EV_TRAY_TOGGLE_AUTO_HIDE }, "") == .Some(.Tray(.ToggleAutoHide))
+    assert decode_shell_event(WinEventC { kind: EV_TRAY_SYNC_QUOTAS }, "") == .Some(.Tray(.SyncQuotas))
+    assert decode_shell_event(WinEventC { kind: EV_TRAY_TOGGLE_PAUSED }, "") == .Some(.Tray(.TogglePaused))
+    assert decode_shell_event(WinEventC { kind: EV_TRAY_QUIT }, "") == .Some(.Tray(.Quit))
+}
+
+@target(os: "windows") @tag("native")
+test "Windows Notch Bar compositor smoke verifies two-window pair, MA_NOACTIVATE, SetWindowRgn, WARP, and RSS" {
+    provide { WinShellFfi } {
+        let .Some(report) = run_win_compositor_smoke() else {
+            assert false
+            return
+        }
+        assert report.show_created
+        assert report.input_created
+        assert report.transparent_ok
+        assert report.noactivate_ok
+        assert report.rgn_ok
+        assert report.backdrop_ok
+        assert report.d3d12_warp_ok
+        assert report.sharing_none_ok
+        assert report.all_layouts_ok
+        assert report.propset_ok
+        assert report.rss_bounded_ok
+        assert report.autostart_queried
+        assert !report.autostart_enabled
+        assert report.menu_items_count >= 7u32
+        assert report.layout_count == 3u32
+
+        let handle = open_win_shell()
+        assert handle != 0u64
+        defer close_win_shell(handle)
+        let monitors = query_win_monitors()
+        let test_monitors: Vec<arahkan.desktop_shell.MonitorInfo> = if monitors.is_empty() {
+            [arahkan.desktop_shell.MonitorInfo {
+                id: "win-ci",
+                width: 1920,
+                height: 1080,
+                work_w: 1920,
+                work_h: 1040,
+                is_primary: true,
+                has_notch: false,
+            }]
+        } else {
+            monitors
+        }
+        let os_state = query_win_os_state()
+        let config = arahkan.desktop_shell.DesktopConfig.default()
+        let ctrl = arahkan.desktop_shell.DesktopController.new(config, test_monitors, .External, 0.0)
+        ctrl.os_dark_mode = os_state.dark_mode
+        ctrl.os_reduced_motion = os_state.reduced_motion
+        ctrl.os_reduced_transparency = os_state.reduced_transparency
+        provide { NotchHost.Windows(handle), TrayHost.Windows(handle) } {
+            assert arahkan.desktop_shell.NotchHost.supported()
+            assert arahkan.desktop_shell.TrayHost.supported()
+            ctrl.set_layout(.DynamicIslandDock, 0.0)
+            ctrl.set_layout(.TelemetrySplitWing, 0.1)
+            ctrl.set_layout(.RadialRingPod, 0.2)
+            let _ = ctrl.handle_tray_action(.TogglePrivacyMode, 0.3)
+            let _ = ctrl.handle_tray_action(.Quit, 0.4)
+        }
+    }
+}
