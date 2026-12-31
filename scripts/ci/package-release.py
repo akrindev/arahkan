@@ -171,20 +171,19 @@ def package_macos_app(
     binary: Path,
     output: Path,
     work: Path,
-    desktop: Path | None = None,
+    desktop: Path,
 ) -> list[Path]:
     """Builds Arahkan.app (ad-hoc signed), a .dmg, and the CLI tarball."""
     check_version(version)
     require_file(binary, "Gateway binary")
+    require_file(desktop, "Desktop binary")
     app = work / "Arahkan.app"
     macos_dir = app / "Contents" / "MacOS"
     macos_dir.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(binary, macos_dir / "arahkan-daemon")
     (macos_dir / "arahkan-daemon").chmod(0o755)
-    if desktop is not None:
-        require_file(desktop, "Desktop binary")
-        shutil.copyfile(desktop, macos_dir / "arahkan-desktop")
-        (macos_dir / "arahkan-desktop").chmod(0o755)
+    shutil.copyfile(desktop, macos_dir / "arahkan-desktop")
+    (macos_dir / "arahkan-desktop").chmod(0o755)
     resources_web = app / "Contents" / "Resources" / "web"
     resources_web.mkdir(parents=True)
     for _name, source, _mode in web_bundle_files():
@@ -271,7 +270,7 @@ def main() -> int:
     macos_parser.add_argument("binary", type=Path)
     macos_parser.add_argument("output", type=Path)
     macos_parser.add_argument("work", type=Path)
-    macos_parser.add_argument("--desktop", type=Path, default=None)
+    macos_parser.add_argument("--desktop", type=Path, required=True)
 
     web_parser = commands.add_parser("web")
     web_parser.add_argument("version")

@@ -135,6 +135,15 @@ def main() -> int:
             assert packaging.core_version("1.2.3") == "1.2.3"
             plist = (ROOT / "distribution/macos/Info.plist").read_text(encoding="utf-8")
             assert "<key>CFBundleExecutable</key>\n\t<string>arahkan-desktop</string>" in plist
+            try:
+                packaging.package_macos_app(
+                    "0.1.0", binary, tmp / "macos-out", tmp / "macos-work", tmp / "missing-desktop"
+                )
+            except ValueError as error:
+                assert "Desktop binary" in str(error)
+            else:
+                raise AssertionError("missing macOS desktop binary must fail closed")
+            assert not (tmp / "macos-work" / "Arahkan.app").exists()
             stamped = packaging.stamp_plist(plist, "9.8.7-alpha.1")
             assert stamped.count("<string>9.8.7</string>") == 2, stamped
             assert "alpha" not in stamped
