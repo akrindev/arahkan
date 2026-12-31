@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.2](https://github.com/akrindev/arahkan/compare/v0.1.1...v0.1.2) (2026-12-31)
+
+
+### Bug Fixes
+
+* **release:** stages musl stub archives for static linking ([#62](https://github.com/akrindev/arahkan/issues/62)) ([27fa9f5](https://github.com/akrindev/arahkan/commit/27fa9f5a332fff7319d01a9fe338bbdecc6226db))
+
 ## [0.1.1](https://github.com/akrindev/arahkan/compare/v0.1.0...v0.1.1) (2026-12-31)
 
 
