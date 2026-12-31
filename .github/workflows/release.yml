@@ -201,10 +201,14 @@ jobs:
             runner: ubuntu-26.04
             rust_target: x86_64-unknown-linux-musl
             blood_target: x86_64-linux-musl
+            musl_arch: x86_64
+            docker_arch: amd64
           - platform: linux-arm64-musl
             runner: ubuntu-26.04-arm
             rust_target: aarch64-unknown-linux-musl
             blood_target: aarch64-linux-musl
+            musl_arch: aarch64
+            docker_arch: arm64
     env:
       RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
       ARAHKAN_TLS_TARGET: ${{ matrix.rust_target }}
@@ -223,6 +227,38 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends musl-tools
           rustup target add "$RUST_TARGET"
+      - name: Stage Alpine musl sysroot with static libgcc
+        env:
+          MUSL_ARCH: ${{ matrix.musl_arch }}
+          DOCKER_ARCH: ${{ matrix.docker_arch }}
+        run: |
+          set -euo pipefail
+          sysroot="$RUNNER_TEMP/musl-sysroot"
+          rm -rf "$sysroot"
+          mkdir -p "$sysroot/usr/include/${MUSL_ARCH}-linux-musl" "$sysroot/usr/lib/${MUSL_ARCH}-linux-musl"
+          docker run --rm --platform "linux/${DOCKER_ARCH}" \
+            -v "$sysroot:/out" \
+            -e "MUSL_ARCH=$MUSL_ARCH" \
+            -e "HOST_UID=$(id -u)" \
+            -e "HOST_GID=$(id -g)" \
+            alpine:3.21 sh -euxc '
+              apk add --no-cache musl-dev gcc linux-headers
+              cp -a /usr/include/. "/out/usr/include/${MUSL_ARCH}-linux-musl/"
+              for d in linux asm asm-generic; do
+                if [ -d "/usr/include/$d" ]; then
+                  cp -a "/usr/include/$d" "/out/usr/include/$d"
+                fi
+              done
+              for f in crt1.o crti.o crtn.o libc.a libm.a; do
+                cp -L "/usr/lib/$f" "/out/usr/lib/${MUSL_ARCH}-linux-musl/$f"
+              done
+              gcc_dir=$(dirname "$(gcc -print-libgcc-file-name)")
+              for f in crtbeginT.o crtend.o libgcc.a libgcc_eh.a; do
+                cp -L "$gcc_dir/$f" "/out/usr/lib/${MUSL_ARCH}-linux-musl/$f"
+              done
+              chown -R "$HOST_UID:$HOST_GID" /out
+            '
+          echo "BLOOD_MUSL_SYSROOT=$sysroot" >> "$GITHUB_ENV"
       - name: Build arahkan-tls-ffi static archive for musl
         env:
           CC: musl-gcc
