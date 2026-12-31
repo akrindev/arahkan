@@ -1194,9 +1194,11 @@ int32_t arahkan_macos_shell_smoke_test(ArahkanSmokeReportC *out_report) {
                 if (panel.sharingType != NSWindowSharingNone) {
                     sharingNoneOk = false;
                 }
-                // Click outside visible pill must pass through (hitTest returns nil).
-                NSPoint outside = NSMakePoint(4.0, ARAHKAN_ENVELOPE_H - 4.0);
-                NSPoint inside = NSMakePoint(NSMidX(obj.rootView.pillRect), NSMidY(obj.rootView.pillRect));
+                // Click outside visible pill must pass through (hitTest takes superview coordinates).
+                NSPoint outsideLocal = NSMakePoint(4.0, ARAHKAN_ENVELOPE_H - 4.0);
+                NSPoint insideLocal = NSMakePoint(NSMidX(obj.rootView.pillRect), NSMidY(obj.rootView.pillRect));
+                NSPoint outside = [obj.rootView convertPoint:outsideLocal toView:obj.rootView.superview];
+                NSPoint inside = [obj.rootView convertPoint:insideLocal toView:obj.rootView.superview];
                 if ([obj.rootView hitTest:outside] != nil || [obj.rootView hitTest:inside] == nil) {
                     clickThroughOk = false;
                 }
