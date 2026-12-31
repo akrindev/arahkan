@@ -98,7 +98,7 @@ jobs:
 
   build-linux-x64:
     name: Linux x64 and x64-baseline glibc tarballs
-    needs: [prepare]
+    needs: [prepare, build-web]
     if: needs.prepare.outputs.build == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 30
@@ -113,6 +113,12 @@ jobs:
       - uses: ./.github/actions/setup-blood
         with:
           save_caches: "false"
+      - name: Download verified Dashboard surface.wasm
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dashboard-wasm
+          path: apps/web/web
+          digest-mismatch: error
       - name: Build arahkan-tls-ffi static archive
         run: bash scripts/build-tls-ffi.sh
       - name: Build and package linux-x64 and linux-x64-baseline
@@ -121,11 +127,9 @@ jobs:
           mkdir -p target dist
           blood build arahkan.daemon.main -o target/arahkan-daemon
           [[ "$(target/arahkan-daemon --version)" == "arahkan-daemon $RELEASE_VERSION" ]]
-          blood build arahkan.web --target wasm32-unknown-unknown --emit cdylib -o apps/web/web/surface.wasm
           python3 scripts/ci/package-release.py binary "$RELEASE_VERSION" linux-x64 target/arahkan-daemon dist
           BLOOD_CPU=generic blood build arahkan.daemon.main -o target/arahkan-daemon-baseline
           [[ "$(target/arahkan-daemon-baseline --version)" == "arahkan-daemon $RELEASE_VERSION" ]]
-          blood build arahkan.web --target wasm32-unknown-unknown --emit cdylib -o apps/web/web/surface.wasm
           python3 scripts/ci/package-release.py binary "$RELEASE_VERSION" linux-x64-baseline target/arahkan-daemon-baseline dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -137,7 +141,7 @@ jobs:
 
   build-linux-arm64:
     name: Linux arm64 glibc tarball
-    needs: [prepare]
+    needs: [prepare, build-web]
     if: needs.prepare.outputs.build == 'true'
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 30
@@ -154,13 +158,18 @@ jobs:
           save_caches: "false"
       - name: Build arahkan-tls-ffi static archive
         run: bash scripts/build-tls-ffi.sh
+      - name: Download verified Dashboard surface.wasm
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dashboard-wasm
+          path: apps/web/web
+          digest-mismatch: error
       - name: Build and package linux-arm64
         run: |
           set -euo pipefail
           mkdir -p target dist
           blood build arahkan.daemon.main -o target/arahkan-daemon
           [[ "$(target/arahkan-daemon --version)" == "arahkan-daemon $RELEASE_VERSION" ]]
-          blood build arahkan.web --target wasm32-unknown-unknown --emit cdylib -o apps/web/web/surface.wasm
           python3 scripts/ci/package-release.py binary "$RELEASE_VERSION" linux-arm64 target/arahkan-daemon dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -172,7 +181,7 @@ jobs:
 
   build-linux-musl:
     name: Static musl tarball (${{ matrix.platform }})
-    needs: [prepare]
+    needs: [prepare, build-web]
     if: needs.prepare.outputs.build == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
@@ -218,6 +227,12 @@ jobs:
           export "CARGO_TARGET_${upper}_LINKER=musl-gcc"
           export "CC_${RUST_TARGET//-/_}=musl-gcc"
           bash scripts/build-tls-ffi.sh
+      - name: Download verified Dashboard surface.wasm
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dashboard-wasm
+          path: apps/web/web
+          digest-mismatch: error
       - name: Build, verify static linkage, and package
         env:
           BLOOD_TARGET: ${{ matrix.blood_target }}
@@ -236,7 +251,6 @@ jobs:
             exit 1
           fi
           [[ "$(target/arahkan-daemon --version)" == "arahkan-daemon $RELEASE_VERSION" ]]
-          blood build arahkan.web --target wasm32-unknown-unknown --emit cdylib -o apps/web/web/surface.wasm
           python3 scripts/ci/package-release.py binary "$RELEASE_VERSION" "$PLATFORM" target/arahkan-daemon dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -248,7 +262,7 @@ jobs:
 
   build-macos:
     name: macOS Arahkan.app, dmg, and CLI tarball
-    needs: [prepare]
+    needs: [prepare, build-web]
     if: needs.prepare.outputs.build == 'true'
     runs-on: macos-26
     timeout-minutes: 30
@@ -264,6 +278,12 @@ jobs:
       - uses: ./.github/actions/setup-blood
         with:
           save_caches: "false"
+      - name: Download verified Dashboard surface.wasm
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dashboard-wasm
+          path: apps/web/web
+          digest-mismatch: error
       - name: Build arahkan-tls-ffi static archive
         run: bash scripts/build-tls-ffi.sh
       - name: Build daemon and package ad-hoc signed app bundle
@@ -272,7 +292,6 @@ jobs:
           mkdir -p target dist
           blood build arahkan.daemon.main -o target/arahkan-daemon
           [[ "$(target/arahkan-daemon --version)" == "arahkan-daemon $RELEASE_VERSION" ]]
-          blood build arahkan.web --target wasm32-unknown-unknown --emit cdylib -o apps/web/web/surface.wasm
           python3 scripts/ci/package-release.py macos "$RELEASE_VERSION" target/arahkan-daemon dist "$RUNNER_TEMP/macos-package"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -284,7 +303,7 @@ jobs:
 
   build-windows:
     name: Windows portable zip and WiX msi
-    needs: [prepare]
+    needs: [prepare, build-web]
     if: needs.prepare.outputs.build == 'true'
     runs-on: windows-2025-vs2026
     timeout-minutes: 40
@@ -346,6 +365,12 @@ jobs:
           save_caches: "false"
       - name: Build arahkan-tls-ffi static archive
         run: pwsh -File scripts/build-tls-ffi.ps1
+      - name: Download verified Dashboard surface.wasm
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dashboard-wasm
+          path: apps/web/web
+          digest-mismatch: error
       - name: Build daemon and package portable zip
         run: |
           $ErrorActionPreference = 'Stop'
@@ -356,8 +381,6 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $version -ne "arahkan-daemon $env:RELEASE_VERSION") {
             throw "Unexpected daemon version: $version"
           }
-          blood build arahkan.web --target wasm32-unknown-unknown --emit cdylib -o apps/web/web/surface.wasm
-          if ($LASTEXITCODE -ne 0) { throw "surface.wasm build failed ($LASTEXITCODE)" }
           python scripts/ci/package-release.py binary $env:RELEASE_VERSION windows-x64 target/arahkan-daemon.exe dist
           if ($LASTEXITCODE -ne 0) { throw "portable zip packaging failed ($LASTEXITCODE)" }
       - name: Build WiX installer
@@ -390,7 +413,7 @@ jobs:
     name: Standalone Web bundle
     needs: [prepare]
     if: needs.prepare.outputs.build == 'true'
-    runs-on: ubuntu-slim
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       contents: read
@@ -407,7 +430,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          blood build arahkan.web --target wasm32-unknown-unknown --emit cdylib -o apps/web/web/surface.wasm
+          bash scripts/ci/check-web-wasm.sh
           python3 scripts/ci/package-release.py web "$RELEASE_VERSION" apps/web/web dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: hashFiles('dist/*') != ''
@@ -417,6 +440,13 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dashboard-wasm
+          path: apps/web/web/surface.wasm
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
 
   verify:
     name: Verify artifact digests
