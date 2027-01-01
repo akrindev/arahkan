@@ -19,6 +19,15 @@ ARCHIVES = {
     "macos-arm64": "arahkan-macos-arm64.tar.xz",
     "windows-x64": "arahkan-windows-x64.zip",
 }
+NPM_PLATFORM_PACKAGES = (
+    ("linux-x64", "arahkan-linux-x64", "arahkan-daemon"),
+    ("macos-arm64", "arahkan-darwin-arm64", "arahkan-daemon"),
+    ("windows-x64", "arahkan-win32-x64", "arahkan-daemon.exe"),
+)
+VERSION_MARKER = re.compile(
+    r'^(pub const VERSION: str = ")(\d+\.\d+\.\d+)(?:-[\w.-]+)?(" // x-release-please-version)$',
+    re.MULTILINE,
+)
 
 
 def _load_release_packaging():
@@ -37,10 +46,6 @@ def _load_release_packaging():
 
 _release = _load_release_packaging()
 digest = _release.digest
-VERSION_MARKER = re.compile(
-    r'^(pub const VERSION: str = ")(\d+\.\d+\.\d+)(?:-[\w.-]+)?(" // x-release-please-version)$',
-    re.MULTILINE,
-)
 
 
 def write_text(path: Path, content: str) -> None:
@@ -118,15 +123,22 @@ def stage_npm(version: str, directory: Path, output: Path) -> None:
     verify(directory)
     output.mkdir(parents=True)
     source = ROOT / "distribution/npm"
+
+    root_out = output / "arahkan"
+    root_out.mkdir(parents=True)
     manifest = json.loads((source / "package.json").read_text(encoding="utf-8"))
     manifest["version"] = version
-    write_text(output / "package.json", json.dumps(manifest, indent=2) + "\n")
-    shutil.copyfile(source / "cli.cjs", output / "cli.cjs")
-    shutil.copyfile(ROOT / "docs/examples/arahkan.toml", output / "arahkan.toml.example")
-    shutil.copyfile(ROOT / "LICENSE", output / "LICENSE")
-    shutil.copyfile(ROOT / "README.md", output / "README.md")
+    manifest["optionalDependencies"] = {
+        pkg_name: version for _, pkg_name, _ in NPM_PLATFORM_PACKAGES
+    }
+    write_text(root_out / "package.json", json.dumps(manifest, indent=2) + "\n")
+    shutil.copyfile(source / "cli.cjs", root_out / "cli.cjs")
+    (root_out / "cli.cjs").chmod(0o755)
+    shutil.copyfile(ROOT / "docs/examples/arahkan.toml", root_out / "arahkan.toml.example")
+    shutil.copyfile(ROOT / "LICENSE", root_out / "LICENSE")
+    shutil.copyfile(ROOT / "README.md", root_out / "README.md")
 
-    # The Dashboard bundle ships in the npm package beside native/, taken
+    # The shared Web Dashboard bundle ships in the root launcher package, taken
     # from the tested preview archive rather than the checkout.
     with tarfile.open(directory / ARCHIVES["linux-x64"], "r:xz") as bundle:
         web_members = [
@@ -135,32 +147,50 @@ def stage_npm(version: str, directory: Path, output: Path) -> None:
         ]
         if not web_members:
             raise ValueError("preview archive carries no Dashboard bundle under web/")
+        root_resolved = root_out.resolve()
         for member in web_members:
-            target = output / member.name
+            target = (root_out / member.name).resolve()
+            if not target.is_relative_to(root_resolved):
+                raise ValueError(f"unsafe archive member path {member.name}")
             target.parent.mkdir(parents=True, exist_ok=True)
-            source = bundle.extractfile(member)
-            if source is None:
+            content = bundle.extractfile(member)
+            if content is None:
                 raise ValueError(f"could not extract {member.name} from preview archive")
-            with source, target.open("wb") as out:
-                shutil.copyfileobj(source, out)
+            with content, target.open("wb") as out:
+                shutil.copyfileobj(content, out)
             if target.stat().st_size == 0:
                 raise ValueError(f"empty Dashboard bundle file {member.name}")
 
-    for platform, archive in ARCHIVES.items():
-        name = "arahkan-daemon.exe" if platform == "windows-x64" else "arahkan-daemon"
-        binary = output / "native" / platform / name
+    for platform, pkg_name, binary_name in NPM_PLATFORM_PACKAGES:
+        archive = ARCHIVES[platform]
+        pkg_out = output / pkg_name
+        pkg_out.mkdir(parents=True)
+        pkg_manifest_path = source / "packages" / pkg_name / "package.json"
+        pkg_manifest = json.loads(pkg_manifest_path.read_text(encoding="utf-8"))
+        if pkg_manifest.get("name") != pkg_name:
+            raise ValueError(f"template manifest {pkg_manifest_path} has unexpected name")
+        if not pkg_manifest.get("os") or not pkg_manifest.get("cpu"):
+            raise ValueError(f"template manifest {pkg_manifest_path} must declare os and cpu")
+        pkg_manifest["version"] = version
+        write_text(pkg_out / "package.json", json.dumps(pkg_manifest, indent=2) + "\n")
+        shutil.copyfile(ROOT / "LICENSE", pkg_out / "LICENSE")
+
+        binary = pkg_out / "bin" / binary_name
         binary.parent.mkdir(parents=True)
         if platform == "windows-x64":
             with zipfile.ZipFile(directory / archive) as bundle:
-                with bundle.open(name) as content, binary.open("wb") as target:
+                with bundle.open(binary_name) as content, binary.open("wb") as target:
                     shutil.copyfileobj(content, target)
         else:
             with tarfile.open(directory / archive, "r:xz") as bundle:
-                entry = bundle.getmember(name)
+                entry = bundle.getmember(binary_name)
                 if not entry.isfile():
                     raise ValueError(f"expected a regular executable in {archive}")
-                with bundle.extractfile(entry) as content, binary.open("wb") as target:
-                    shutil.copyfileobj(content, target)
+                extracted = bundle.extractfile(entry)
+                if extracted is None:
+                    raise ValueError(f"could not extract {binary_name} from {archive}")
+                with extracted, binary.open("wb") as target:
+                    shutil.copyfileobj(extracted, target)
         if binary.stat().st_size == 0:
             raise ValueError(f"expected a nonempty executable in {archive}")
         binary.chmod(0o755)

@@ -4,8 +4,10 @@
 import gzip
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -30,6 +32,7 @@ def load(name: str, relative: str):
 
 packaging = load("package_release", "scripts/ci/package-release.py")
 preview = load("gateway_preview", "scripts/ci/gateway-preview.py")
+verify_npm = load("verify_npm_packages", "scripts/ci/verify-npm-packages.py")
 alignment = load("check_elf_alignment", "scripts/ci/check-elf-alignment.py")
 
 
@@ -368,16 +371,123 @@ class ReleasePackagingTest(unittest.TestCase):
                         self.assertEqual(info.create_system, 3)
                     self.assertEqual(bundle.read("arahkan-daemon.exe"), self.binary_payload)
 
-        npm_out = self.tmp / "npm"
-        preview.stage_npm("0.1.0-preview.1", preview_dir, npm_out)
-        for name in ("index.html", "arahkan-host.js", "dashboard-session.js", "styles.css", "surface.wasm"):
-            staged = npm_out / "web" / name
-            self.assertTrue(staged.is_file() and staged.stat().st_size > 0, staged)
-        manifest = json.loads((npm_out / "package.json").read_text(encoding="utf-8"))
-        self.assertIn("web/", manifest["files"])
-        cli = (ROOT / "distribution/npm/cli.cjs").read_text(encoding="utf-8")
+    def stage_npm_packages(self, version: str) -> Path:
+        preview_dir = self.tmp / "npm-preview"
+        for platform in preview.ARCHIVES:
+            preview.package(platform, self.binary, preview_dir)
+        npm_out = self.tmp / "npm-stage"
+        preview.stage_npm(version, preview_dir, npm_out)
+        return npm_out
+
+    def test_stages_split_npm_packages_from_preview_archives(self) -> None:
+        version = "0.1.0-preview.1"
+        npm_out = self.stage_npm_packages(version)
+        root_dir = npm_out / "arahkan"
+        for source in self.bundle_dir.iterdir():
+            self.assertEqual((root_dir / "web" / source.name).read_bytes(), source.read_bytes())
+        self.assertTrue((root_dir / "cli.cjs").is_file())
+        self.assertTrue((root_dir / "arahkan.toml.example").is_file())
+        self.assertFalse((root_dir / "native").exists())
+        for path in root_dir.rglob("*"):
+            self.assertNotIn(path.name, ("arahkan-daemon", "arahkan-daemon.exe"))
+
+        platforms = {
+            "arahkan-linux-x64": ("linux", "x64", "arahkan-daemon"),
+            "arahkan-darwin-arm64": ("darwin", "arm64", "arahkan-daemon"),
+            "arahkan-win32-x64": ("win32", "x64", "arahkan-daemon.exe"),
+        }
+        manifest = json.loads((root_dir / "package.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["name"], "arahkan")
+        self.assertEqual(manifest["version"], version)
+        self.assertEqual(manifest["files"], ["cli.cjs", "web/", "arahkan.toml.example"])
+        self.assertEqual(manifest["optionalDependencies"], dict.fromkeys(platforms, version))
+
+        for name, (os_name, cpu, binary_name) in platforms.items():
+            with self.subTest(package=name):
+                pkg_dir = npm_out / name
+                platform_manifest = json.loads((pkg_dir / "package.json").read_text(encoding="utf-8"))
+                self.assertEqual(platform_manifest["name"], name)
+                self.assertEqual(platform_manifest["version"], version)
+                self.assertEqual(platform_manifest["os"], [os_name])
+                self.assertEqual(platform_manifest["cpu"], [cpu])
+                self.assertEqual(platform_manifest["files"], ["bin/"])
+                binary = pkg_dir / "bin" / binary_name
+                self.assertEqual(binary.read_bytes(), self.binary_payload)
+                if os_name != "win32":
+                    self.assertTrue(binary.stat().st_mode & stat.S_IXUSR)
+                self.assertTrue((pkg_dir / "LICENSE").is_file())
+
+        cli = (root_dir / "cli.cjs").read_text(encoding="utf-8")
+        self.assertIn("require.resolve", cli)
         self.assertIn("ARAHKAN_WEB_ROOT", cli)
         self.assertIn('"web"', cli)
+
+    def test_npm_versions_match_release_please(self) -> None:
+        manifest = json.loads((ROOT / ".release-please-manifest.json").read_text(encoding="utf-8"))
+        version = manifest["."]
+        root = "distribution/npm/package.json"
+        root_manifest = json.loads((ROOT / root).read_text(encoding="utf-8"))
+        self.assertEqual(root_manifest["version"], version)
+        self.assertEqual(root_manifest["optionalDependencies"], dict.fromkeys(verify_npm.PLATFORM_SPECS, version))
+
+        config = json.loads((ROOT / "release-please-config.json").read_text(encoding="utf-8"))
+        extra_entries = {
+            (item["path"], item.get("jsonpath"))
+            for item in config["packages"]["."]["extra-files"]
+        }
+        self.assertIn((root, "$.version"), extra_entries)
+        for name in verify_npm.PLATFORM_SPECS:
+            path = f"distribution/npm/packages/{name}/package.json"
+            platform_manifest = json.loads((ROOT / path).read_text(encoding="utf-8"))
+            self.assertEqual(platform_manifest["version"], version)
+            self.assertIn((root, f"$.optionalDependencies['{name}']"), extra_entries)
+            self.assertIn((path, "$.version"), extra_entries)
+
+    def test_verifies_split_npm_tarballs(self) -> None:
+        version = "0.1.0-preview.1"
+        npm_out = self.stage_npm_packages(version)
+        tgz_dir = self.tmp / "npm-tgz"
+        tgz_dir.mkdir()
+
+        def make_npm_tgz(name: str) -> None:
+            src_dir = npm_out / name
+            with tarfile.open(tgz_dir / f"{name}-{version}.tgz", "w:gz") as bundle:
+                for path in sorted(src_dir.rglob("*")):
+                    if path.is_file():
+                        bundle.add(path, arcname=f"package/{path.relative_to(src_dir).as_posix()}")
+
+        for name in verify_npm.PUBLISH_ORDER:
+            make_npm_tgz(name)
+        report = verify_npm.verify_tarballs(tgz_dir, version)
+        self.assertLess(report["root_bytes"], verify_npm.MAX_ROOT_TARBALL_BYTES)
+
+        root = npm_out / "arahkan"
+        native = root / "native"
+        native.mkdir()
+        (native / "arahkan-daemon").write_bytes(synthetic_elf(16384))
+        make_npm_tgz("arahkan")
+        with self.assertRaisesRegex(ValueError, "native binary"):
+            verify_npm.verify_tarballs(tgz_dir, version)
+        shutil.rmtree(native)
+
+        (root / "web" / "padding.bin").write_bytes(os.urandom(600 * 1024))
+        make_npm_tgz("arahkan")
+        with self.assertRaisesRegex(ValueError, "exceeds 500 KiB"):
+            verify_npm.verify_tarballs(tgz_dir, version)
+
+    @unittest.skipUnless(shutil.which("npm"), "requires npm")
+    def test_packs_split_npm_packages_from_relative_staging_path(self) -> None:
+        version = "0.1.0-preview.1"
+        staged = self.stage_npm_packages(version)
+        subprocess.run(
+            [
+                sys.executable, str(ROOT / "scripts/ci/verify-npm-packages.py"),
+                staged.name, "npm-tarballs", version, "--skip-bun-smoke",
+            ],
+            cwd=self.tmp,
+            env={**os.environ, "GIT_ALLOW_PROTOCOL": "file"},
+            check=True,
+        )
 
     def test_windows_wix_uses_high_lzx_cabinet_compression(self) -> None:
         wxs_path = ROOT / "distribution/windows/arahkan.wxs"
