@@ -783,3 +783,132 @@ secret_ref = "env:OPENAI_API_KEY"
     assert headless_config_error(parse_config("${control_tls}\n[control_plane]\nhost = \"0.0.0.0\"\n")?, false).is_some()
     assert headless_config_error(parse_config("${control_tls}\n[control_plane]\nhost = \"0.0.0.0\"\nport = 8787\n")?, false).is_some()
 }
+
+test "is_loopback_host recognizes loopback IPv4, IPv6, and localhost and rejects spoofs and non-loopback hosts" {
+    for allowed in [
+        "127.0.0.1",
+        "127.0.0.0",
+        "127.0.0.2",
+        "127.255.255.254",
+        "::1",
+        "[::1]",
+        "0:0:0:0:0:0:0:1",
+        "[0:0:0:0:0:0:0:1]",
+        "localhost",
+        "LOCALHOST",
+        "LocalHost",
+        "localhost.",
+        "LOCALHOST.",
+    ] {
+        assert is_loopback_host(allowed)
+    }
+
+    for rejected in [
+        "",
+        " 127.0.0.1 ",
+        "localhost..",
+        "localhost.attacker.example",
+        "sub.localhost",
+        "evil-localhost",
+        "127.0.0.1.attacker.example",
+        "127.0.0.1.",
+        "0177.0.0.1",
+        "127.1",
+        "[127.0.0.1]",
+        "126.255.255.255",
+        "128.0.0.1",
+        "0.0.0.0",
+        "10.0.0.1",
+        "172.16.0.1",
+        "192.168.1.1",
+        "1.1.1.1",
+        "::",
+        "::2",
+        "[::2]",
+        "[::1",
+        "::1]",
+        "[[::1]]",
+        "::1%lo",
+        "fe80::1",
+        "::1.attacker.example",
+        "api.openai.com",
+    ] {
+        assert !is_loopback_host(rejected)
+    }
+}
+
+test "parse_config rejects non-loopback credentialed http Providers and non-loopback http usage or OAuth endpoints" {
+    // Non-loopback http:// base_url with every non-None auth_kind (and default omitted bearer) fails closed.
+    for auth in ["bearer", "basic", "x_api_key", "x_goog_api_key"] {
+        for base in [
+            "http://api.example.com",
+            "http://192.168.1.10:8080/v1",
+            "http://10.0.0.5:8000",
+            "http://0.0.0.0:8080",
+            "http://localhost.attacker.example:8080",
+            "http://[::2]:8080",
+        ] {
+            let doc = "[[providers]]\nid = \"bad\"\ndialect = \"openai_chat\"\nbase_url = \"$base\"\nauth_kind = \"$auth\"\n"
+            let err = match try parse_config(doc) {
+                .Ok(_) => {
+                    assert false
+                    ConfigError { path: "", message: "" }
+                }
+                .Err(e) => e
+            }
+            assert err.path == "providers[0].base_url"
+            assert err.message.contains("http://")
+        }
+    }
+    let omitted_auth = "[[providers]]\nid = \"bad\"\ndialect = \"openai_chat\"\nbase_url = \"http://api.example.com/v1\"\n"
+    assert (try parse_config(omitted_auth)).is_err()
+
+    // Non-loopback http:// base_url with auth_kind = "none" and usage_path fails closed.
+    let bad_usage = "[[providers]]\nid = \"lan-usage\"\ndialect = \"openai_chat\"\nbase_url = \"http://192.168.1.10:8080\"\nauth_kind = \"none\"\nusage_path = \"/usage\"\n"
+    let usage_err = match try parse_config(bad_usage) {
+        .Ok(_) => {
+            assert false
+            ConfigError { path: "", message: "" }
+        }
+        .Err(e) => e
+    }
+    assert usage_err.path == "providers[0].usage_path"
+    assert usage_err.message.contains("http://")
+
+    // Non-loopback http:// OAuth authorize_url, token_url, device_url fail closed.
+    let oauth_base = r#"
+[[providers]]
+id = "oauth-test"
+dialect = "openai_chat"
+base_url = "https://api.example.com"
+auth_kind = "bearer"
+[providers.oauth]
+token_url = "https://issuer.example/token"
+authorize_url = "https://issuer.example/authorize"
+device_url = "https://issuer.example/device"
+"#
+    assert (try parse_config(oauth_base.replace("https://issuer.example/token", "http://issuer.example/token"))).is_err()
+    assert (try parse_config(oauth_base.replace("https://issuer.example/authorize", "http://issuer.example/authorize"))).is_err()
+    assert (try parse_config(oauth_base.replace("https://issuer.example/device", "http://issuer.example/device"))).is_err()
+
+    // Loopback http:// with or without credentials succeeds.
+    for loop_base in [
+        "http://127.0.0.1:11434/v1",
+        "http://127.0.0.2:11434/v1",
+        "http://[::1]:11434/v1",
+        "http://localhost:11434/v1",
+        "http://LOCALHOST.:11434/v1",
+    ] {
+        let with_auth = "[[providers]]\nid = \"local\"\ndialect = \"openai_chat\"\nbase_url = \"$loop_base\"\nauth_kind = \"bearer\"\n"
+        assert (try parse_config(with_auth)).is_ok()
+        let no_auth = "[[providers]]\nid = \"local\"\ndialect = \"openai_chat\"\nbase_url = \"$loop_base\"\nauth_kind = \"none\"\n"
+        assert (try parse_config(no_auth)).is_ok()
+    }
+
+    // Non-loopback http:// with auth_kind = "none" and no usage_path/OAuth succeeds.
+    let lan_no_auth = "[[providers]]\nid = \"lan\"\ndialect = \"openai_chat\"\nbase_url = \"http://192.168.1.10:11434/v1\"\nauth_kind = \"none\"\n"
+    assert (try parse_config(lan_no_auth)).is_ok()
+
+    // Remote Limit Feed URL requires https:// unconditionally (even for loopback).
+    assert (try parse_config("[gateway]\nlimit_feed_url = \"http://127.0.0.1:8080/feed.json\"\n")).is_err()
+}

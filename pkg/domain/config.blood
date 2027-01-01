@@ -330,6 +330,72 @@ pub fn is_loopback_bind_host(host: str) -> bool {
     }
 }
 
+priv fn is_strict_ipv4_loopback(host: str) -> bool {
+    let parts = host.split(".")
+    if parts.len() != 4 {
+        return false
+    }
+    let first: u64 = 0
+    for i in 0..4 {
+        let seg = parts[i]
+        if seg.is_empty() || seg.len() > 3 {
+            return false
+        }
+        if seg.len() > 1 && seg.byte(0) == '0' {
+            return false
+        }
+        let octet: u64 = 0
+        for j in 0..seg.len() {
+            let b = seg.byte(j)
+            if b < '0' || b > '9' {
+                return false
+            }
+            octet = octet * 10 + (b - '0').to_u64()
+        }
+        if octet > 255 {
+            return false
+        }
+        if i == 0 {
+            first = octet
+        }
+    }
+    first == 127
+}
+
+priv fn is_ipv6_loopback(raw: str) -> bool {
+    if raw.is_empty() || raw.contains("%") || raw.contains("[") || raw.contains("]") {
+        return false
+    }
+    match try std.sys.Ipv6Addr.parse_bytes(raw) {
+        .Ok(ip6) => ip6.octets() == std.sys.Ipv6Addr.LOCALHOST.octets()
+        .Err(_) => false
+    }
+}
+
+/// Strict loopback host classifier for upstream URLs and transport guards.
+/// Accepts IPv4 loopback (127.0.0.0/8), IPv6 loopback (::1, bracketed [::1]),
+/// and localhost (case-insensitive, with at most one trailing dot).
+pub fn is_loopback_host(host: str) -> bool {
+    if host.is_empty() {
+        return false
+    }
+    let candidate = if host.ends_with(".") {
+        host[0..(host.len() - 1)]
+    } else {
+        host
+    }
+    if candidate.eq_ignore_ascii_case("localhost") {
+        return true
+    }
+    if host.starts_with("[") && host.ends_with("]") && host.len() >= 2 {
+        return is_ipv6_loopback(host[1..(host.len() - 1)])
+    }
+    if host.contains(":") {
+        return is_ipv6_loopback(host)
+    }
+    is_strict_ipv4_loopback(host)
+}
+
 priv fn headless_ref_error(secret_ref: str, vault_configured: bool, label: str) -> Option<str> {
     let kind = secret_backend_kind(secret_ref)
     if kind == "none" {
@@ -516,6 +582,14 @@ priv fn parse_profile(raw: str, path: str) -> RouteProfile fails { ConfigError }
     }
 }
 
+/// Returns true only when `url` parses cleanly and its host satisfies `is_loopback_host`.
+pub fn is_loopback_url_host(url: str) -> bool {
+    match try std.url.parse_view(url) {
+        .Ok(u) => is_loopback_host(u.host)
+        .Err(_) => false
+    }
+}
+
 priv fn normalize_base_url(raw: str, path: str) -> str fails { ConfigError } {
     let trimmed = raw.trim_view()
     for i in 0..trimmed.len() {
@@ -673,6 +747,20 @@ priv fn parse_providers(doc: toml.Value) -> Vec<ProviderConfig> fails { ConfigEr
             "anthropic" => .Some(.Anthropic)
             "none" => .Some(.Disabled)
             _ => fail config_error("$prefix.quota_headers", "expected openai, anthropic, or none")
+        }
+        if base_url.starts_with("http://") && !is_loopback_url_host(base_url) {
+            if !(auth_kind is .None) {
+                fail config_error(
+                    "$prefix.base_url",
+                    "non-loopback http:// base_url is refused when auth_kind is not 'none'; use https:// (with gateway.custom_ca_bundle if needed)",
+                )
+            }
+            if usage_path.is_some() {
+                fail config_error(
+                    "$prefix.usage_path",
+                    "usage_path cannot be used with a non-loopback http:// base_url; use https:// (with gateway.custom_ca_bundle if needed)",
+                )
+            }
         }
         let oauth = parse_provider_oauth(items[i], "$prefix.oauth", base_url, auth_kind)?
         providers.push(ProviderConfig { id, dialect, base_url, auth_kind, extra_headers, usage_path, models, model_metadata, default_tier, quota_headers, oauth })

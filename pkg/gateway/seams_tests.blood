@@ -458,3 +458,168 @@ test "TlsTransport.Memory enforces host policy, custom CA, ALPN, and streams ove
         }
     }
 }
+
+priv fn open_expect_err(req: UpstreamRequest, move auth: UpstreamAuth) -> TransportError needs { UpstreamTransport } {
+    match try UpstreamTransport.open(req, move auth) {
+        .Err(err) => err
+        .Ok(stream) => {
+            UpstreamTransport.close(move stream)
+            assert false
+            .RequestMismatch
+        }
+    }
+}
+
+priv fn sample_auth(kind: arahkan.domain.AuthKind) -> UpstreamAuth {
+    let secret = arahkan.domain.SecretBytes.from_str("secret-credential")
+    match kind {
+        .None => {
+            arahkan.domain.SecretBytes.zeroize(move secret)
+            .None
+        }
+        .Bearer => .Bearer { secret }
+        .Basic => .Basic { secret }
+        .XApiKey => .XApiKey { secret }
+        .XGoogApiKey => .XGoogApiKey { secret }
+    }
+}
+
+priv layer FailIfCalledTransport: UpstreamTransport {
+    fn open(_req: UpstreamRequest, move auth: UpstreamAuth) -> UpstreamStream fails { TransportError } {
+        UpstreamAuth.zeroize(move auth)
+        assert false
+        fail .RequestMismatch
+    }
+
+    fn read_chunk(mut _stream: UpstreamStream) -> Option<Vec<u8>> fails { TransportError } {
+        assert false
+        fail .RequestMismatch
+    }
+
+    fn close(move stream: UpstreamStream) {
+        UpstreamStream.close_inline(move stream)
+        assert false
+    }
+}
+
+priv layer FailIfResolvedDns: std.sys.Dns {
+    fn resolve(_host: str) -> Vec<str> fails { std.sys.DnsError } {
+        assert false
+        []
+    }
+}
+
+@tag("native")
+test "UpstreamTransport.Live refuses credentialed or sensitive non-loopback http before dialing" {
+    provide {
+        std.sim.SimClockStore(),
+        std.sim.SimTapeStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        TlsTransport.Memory(MemoryTlsPolicy {}),
+    } {
+        provide { FailIfResolvedDns, UpstreamTransport.Live(TlsConfig {}) } {
+            // Every non-None UpstreamAuth variant is refused on non-loopback http:// before DNS or TCP connect.
+            for url in [
+                "http://192.0.2.10:8080/v1/chat/completions",
+                "http://192.168.1.10:8080/v1/chat/completions",
+                "http://0.0.0.0:8080/v1/chat/completions",
+                "http://localhost.attacker.example:8080/v1/chat/completions",
+                "http://[::2]:8080/v1/chat/completions",
+                "HTTP://api.example.com/v1/chat/completions",
+            ] {
+                for kind in [
+                    arahkan.domain.AuthKind.Bearer,
+                    arahkan.domain.AuthKind.Basic,
+                    arahkan.domain.AuthKind.XApiKey,
+                    arahkan.domain.AuthKind.XGoogApiKey,
+                ] {
+                    let req = UpstreamRequest { method: .Post, url: url.clone(), headers: [], body: [] }
+                    assert open_expect_err(req, sample_auth(kind)) == .InsecureHttpRefused
+                }
+                // sensitive_body = true (e.g., OAuth form exchange) is also refused with UpstreamAuth.None.
+                let oauth_req = UpstreamRequest {
+                    method: .Post,
+                    url: url.clone(),
+                    headers: [],
+                    body: std.bytes.of_str("client_secret=top-secret"),
+                    sensitive_body: true,
+                }
+                assert open_expect_err(oauth_req, .None) == .InsecureHttpRefused
+            }
+        }
+
+        provide { std.sys.Dns.Memory, UpstreamTransport.Live(TlsConfig {}) } {
+            // Unauthenticated non-sensitive non-loopback http:// is not blocked by the credential guard.
+            let open_lan = UpstreamRequest {
+                method: .Post,
+                url: "http://192.0.2.10:8080/v1/chat/completions",
+                headers: [],
+                body: [],
+            }
+            assert open_expect_err(open_lan, .None) == .ConnectFailed
+
+            // Loopback http:// with credentials or sensitive_body is not blocked by the credential guard.
+            for loop_url in [
+                "http://127.0.0.1:8080/v1/chat/completions",
+                "http://127.0.0.2:8080/v1/chat/completions",
+                "http://[::1]:8080/v1/chat/completions",
+                "http://localhost:8080/v1/chat/completions",
+                "http://LOCALHOST.:8080/v1/chat/completions",
+            ] {
+                let req = UpstreamRequest { method: .Post, url: loop_url.clone(), headers: [], body: [], sensitive_body: true }
+                assert open_expect_err(req, sample_auth(.Bearer)) == .ConnectFailed
+            }
+        }
+    }
+}
+
+@tag("native")
+test "UpstreamTransport.CleartextHttp refuses credentialed or sensitive non-loopback http before dialing" {
+    provide {
+        std.sim.SimClockStore(),
+        std.sim.SimTapeStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        FailIfResolvedDns,
+        UpstreamTransport.CleartextHttp,
+    } {
+        let req = UpstreamRequest {
+            method: .Post,
+            url: "http://192.0.2.10:8080/v1/chat/completions",
+            headers: [],
+            body: [],
+        }
+        assert open_expect_err(req, sample_auth(.Bearer)) == .InsecureHttpRefused
+
+        let sensitive = UpstreamRequest {
+            method: .Post,
+            url: "http://localhost.attacker.example:8080/token",
+            headers: [],
+            body: std.bytes.of_str("grant_type=refresh_token"),
+            sensitive_body: true,
+        }
+        assert open_expect_err(sensitive, .None) == .InsecureHttpRefused
+    }
+}
+
+test "OAuth, usage polling, and Limit Feed endpoints fail closed on cleartext http" {
+    let client = OAuthClient {
+        token_url: "http://issuer.example/token",
+        authorize_url: .Some("http://issuer.example/authorize"),
+        device_url: .Some("http://issuer.example/device"),
+        client_id: "public-client",
+    }
+    let previous = OAuthTokenBundle { access_token: "old", refresh_token: "ref", expires_at: 100 }
+    defer OAuthTokenBundle.zeroize(move previous)
+    provide { FailIfCalledTransport, OAuthClientSecretFixture } {
+        assert (try oauth_authorize_url(client, "http://127.0.0.1:31001/oauth/callback", "chal", "state")) == .Err(.InvalidEndpoint)
+        assert (try oauth_exchange_code(client, "auth-code", "verifier", "http://127.0.0.1:31001/oauth/callback", 1_000)) is .Err(.InvalidEndpoint)
+        assert (try oauth_refresh(client, previous, 1_000)) is .Err(.InvalidEndpoint)
+        assert (try oauth_start_device(client, 1_000)) is .Err(.InvalidEndpoint)
+        assert (try oauth_poll_device(client, "dev-code", 1_000)) is .Err(.InvalidEndpoint)
+    }
+    assert (try usage_url("http://api.example.com", "/usage")) == .Err(.InvalidEndpoint)
+    assert (try metadata_endpoint("http://catalog.example.test/limits.json")) is .Err(.InvalidEndpoint)
+    assert (try metadata_endpoint("http://127.0.0.1:8080/limits.json")) is .Err(.InvalidEndpoint)
+}
