@@ -6,12 +6,12 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import io
-import json
 import os
 from pathlib import Path
 import stat
 import sys
 import tempfile
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -84,12 +84,12 @@ def test_measures_raw_and_stripped_without_mutating_input_and_writes_summary() -
         assert "| OK |" in rendered
 
 
-def test_enforces_soft_warning_and_hard_failure_ceilings() -> None:
+def test_enforces_soft_warning_and_hard_failure_ceilings_on_stdout() -> None:
     reporter = load_reporter()
     with tempfile.TemporaryDirectory() as raw:
         tmp = Path(raw)
         # 2,000 bytes raw; fake stripper trims 1,000 -> 1,000 bytes stripped.
-        # Soft = 800 B (~0.0007629 MiB), Hard = 1,200 B (~0.0011444 MiB) => WARN, exit 0.
+        # Soft = 800 B, Hard = 1,200 B => WARN on stdout, exit 0.
         sample = tmp / "arahkan-daemon"
         sample.write_bytes(b"B" * 2000)
         stripper = make_fake_stripper(tmp, trim_bytes=1000)
@@ -116,10 +116,13 @@ def test_enforces_soft_warning_and_hard_failure_ceilings() -> None:
             stderr=err_warn,
         )
         assert rc_warn == 0, f"soft ceiling must warn without failing (rc={rc_warn})"
-        assert "::warning::" in err_warn.getvalue(), f"expected ::warning:: annotation, got {err_warn.getvalue()!r}"
-        assert "| WARN |" in summary_warn.read_text(encoding="utf-8")
+        assert "::warning::macos-arm64 arahkan-daemon stripped size " in out_warn.getvalue()
+        assert err_warn.getvalue() == ""
+        warn_summary = summary_warn.read_text(encoding="utf-8")
+        assert "| WARN |" in warn_summary
+        assert "::warning::" not in warn_summary
 
-        # Hard = 900 B => stripped 1,000 B exceeds hard ceiling => FAIL, exit 1, summary still written.
+        # Hard = 900 B => stripped 1,000 B exceeds hard ceiling => FAIL on stdout, exit 1.
         summary_fail = tmp / "fail.md"
         out_fail = io.StringIO()
         err_fail = io.StringIO()
@@ -142,12 +145,43 @@ def test_enforces_soft_warning_and_hard_failure_ceilings() -> None:
             stderr=err_fail,
         )
         assert rc_fail == 1, f"hard ceiling breach must fail with exit 1 (rc={rc_fail})"
-        assert "::error::" in err_fail.getvalue(), f"expected ::error:: annotation, got {err_fail.getvalue()!r}"
-        assert "| FAIL |" in summary_fail.read_text(encoding="utf-8")
+        assert "::error::windows-x64 arahkan-daemon.exe stripped size " in out_fail.getvalue()
+        assert err_fail.getvalue() == ""
+        fail_summary = summary_fail.read_text(encoding="utf-8")
+        assert "| FAIL |" in fail_summary
+        assert "::error::" not in fail_summary
 
 
-def test_default_budgets_apply_to_daemon_and_desktop_variants() -> None:
+def test_annotation_reflects_raw_fallback_when_unstripped() -> None:
     reporter = load_reporter()
+    with tempfile.TemporaryDirectory() as raw:
+        tmp = Path(raw)
+        sample = tmp / "arahkan-daemon.exe"
+        sample.write_bytes(b"not-a-real-pe" * 100)
+
+        out = io.StringIO()
+        rc = reporter.main(
+            [
+                "--platform",
+                "windows-x64",
+                "--binary",
+                f"arahkan-daemon.exe={sample}",
+                "--soft-mib",
+                str(500 / reporter.MIB),
+                "--hard-mib",
+                str(1000 / reporter.MIB),
+                "--no-summary",
+            ],
+            stdout=out,
+            stderr=io.StringIO(),
+        )
+        assert rc == 1
+        assert "::error::windows-x64 arahkan-daemon.exe raw size (raw-fallback) " in out.getvalue()
+
+
+def test_default_budgets_and_platform_strip_candidates() -> None:
+    reporter = load_reporter()
+    expected = reporter.SizeBudget.from_mib(12.0, 15.0)
     for name in (
         "arahkan-daemon",
         "arahkan-daemon.exe",
@@ -156,12 +190,30 @@ def test_default_budgets_apply_to_daemon_and_desktop_variants() -> None:
         "arahkan-desktop.exe",
         "arahkan-desktop-baseline",
     ):
-        limits = reporter.resolve_default_budget(name)
-        assert limits == (12.0, 15.0), f"unexpected default budget for {name}: {limits}"
+        assert reporter.resolve_default_budget(name) == expected, name
     assert reporter.resolve_default_budget("libarahkan.so") is None
 
+    fake_which = lambda name: f"/bin/{name}" if name in ("strip", "llvm-strip") else None
+    with mock.patch.object(reporter.shutil, "which", side_effect=fake_which):
+        darwin_cmds = reporter.auto_strip_commands(Path("bin"), host_platform="darwin")
+        assert darwin_cmds == [
+            ["/bin/strip", "-x", "bin"],
+            ["/bin/strip", "-S", "bin"],
+            ["/bin/llvm-strip", "bin"],
+        ], darwin_cmds
+        win_cmds = reporter.auto_strip_commands(Path("bin.exe"), host_platform="win32")
+        assert win_cmds == [
+            ["/bin/llvm-strip", "bin.exe"],
+            ["/bin/strip", "bin.exe"],
+        ], win_cmds
+        linux_cmds = reporter.auto_strip_commands(Path("bin"), host_platform="linux")
+        assert linux_cmds == [
+            ["/bin/strip", "bin"],
+            ["/bin/llvm-strip", "bin"],
+        ], linux_cmds
 
-def test_deterministic_json_and_markdown_regardless_of_argument_order() -> None:
+
+def test_deterministic_markdown_regardless_of_argument_order() -> None:
     reporter = load_reporter()
     with tempfile.TemporaryDirectory() as raw:
         tmp = Path(raw)
@@ -170,10 +222,7 @@ def test_deterministic_json_and_markdown_regardless_of_argument_order() -> None:
         daemon.write_bytes(b"D" * 4096)
         desktop.write_bytes(b"U" * 2048)
 
-        json1 = tmp / "out1.json"
-        json2 = tmp / "out2.json"
         out1, out2 = io.StringIO(), io.StringIO()
-
         rc1 = reporter.main(
             [
                 "--platform",
@@ -185,8 +234,6 @@ def test_deterministic_json_and_markdown_regardless_of_argument_order() -> None:
                 "--strip-tool",
                 "none",
                 "--no-summary",
-                "--json-out",
-                str(json1),
             ],
             stdout=out1,
             stderr=io.StringIO(),
@@ -202,21 +249,13 @@ def test_deterministic_json_and_markdown_regardless_of_argument_order() -> None:
                 "--strip-tool",
                 "none",
                 "--no-summary",
-                "--json-out",
-                str(json2),
             ],
             stdout=out2,
             stderr=io.StringIO(),
         )
         assert rc1 == 0 and rc2 == 0
         assert out1.getvalue() == out2.getvalue(), "markdown output must be deterministic"
-        assert json1.read_bytes() == json2.read_bytes(), "JSON report must be deterministic"
-        parsed = json.loads(json1.read_text(encoding="utf-8"))
-        assert parsed["platform"] == "linux-x64"
-        assert [b["name"] for b in parsed["binaries"]] == ["arahkan-daemon", "arahkan-desktop"]
-        assert parsed["binaries"][0]["raw_bytes"] == 4096
-        assert parsed["binaries"][0]["stripped_bytes"] == 4096
-        assert parsed["binaries"][0]["strip_status"] == "skipped"
+        assert out1.getvalue().index("`arahkan-daemon`") < out1.getvalue().index("`arahkan-desktop`")
 
 
 def test_fails_closed_on_invalid_inputs_and_handles_strip_fallback_and_env_summary() -> None:
@@ -229,85 +268,49 @@ def test_fails_closed_on_invalid_inputs_and_handles_strip_fallback_and_env_summa
         valid = tmp / "arahkan-daemon"
         valid.write_bytes(b"not-an-elf-binary-payload")
 
-        # Missing binary fails closed with exit 2.
-        assert (
-            reporter.main(
-                ["--platform", "linux-x64", "--binary", f"arahkan-daemon={missing}", "--no-summary"],
-                stdout=io.StringIO(),
-                stderr=io.StringIO(),
-            )
-            == 2
-        )
-        # Empty binary fails closed with exit 2.
-        assert (
-            reporter.main(
-                ["--platform", "linux-x64", "--binary", f"arahkan-daemon={empty}", "--no-summary"],
-                stdout=io.StringIO(),
-                stderr=io.StringIO(),
-            )
-            == 2
-        )
-        # soft > hard fails closed with exit 2.
-        assert (
-            reporter.main(
-                [
-                    "--platform",
-                    "linux-x64",
-                    "--binary",
-                    f"arahkan-daemon={valid}",
-                    "--soft-mib",
-                    "16",
-                    "--hard-mib",
-                    "15",
-                    "--strip-tool",
-                    "none",
-                    "--no-summary",
-                ],
-                stdout=io.StringIO(),
-                stderr=io.StringIO(),
-            )
-            == 2
-        )
-        # Non-finite budget fails closed with exit 2.
-        assert (
-            reporter.main(
-                [
-                    "--platform",
-                    "linux-x64",
-                    "--binary",
-                    f"arahkan-daemon={valid}",
-                    "--hard-mib",
-                    "inf",
-                    "--strip-tool",
-                    "none",
-                    "--no-summary",
-                ],
-                stdout=io.StringIO(),
-                stderr=io.StringIO(),
-            )
-            == 2
-        )
-        # Duplicate binary name fails closed with exit 2.
-        assert (
-            reporter.main(
-                [
-                    "--platform",
-                    "linux-x64",
-                    "--binary",
-                    f"arahkan-daemon={valid}",
-                    "--binary",
-                    f"arahkan-daemon={valid}",
-                    "--strip-tool",
-                    "none",
-                    "--no-summary",
-                ],
-                stdout=io.StringIO(),
-                stderr=io.StringIO(),
-            )
-            == 2
-        )
+        for bad_args in (
+            ["--platform", "linux-x64", "--binary", f"arahkan-daemon={missing}", "--no-summary"],
+            ["--platform", "linux-x64", "--binary", f"arahkan-daemon={empty}", "--no-summary"],
+            [
+                "--platform",
+                "linux-x64",
+                "--binary",
+                f"arahkan-daemon={valid}",
+                "--soft-mib",
+                "16",
+                "--hard-mib",
+                "15",
+                "--strip-tool",
+                "none",
+                "--no-summary",
+            ],
+            [
+                "--platform",
+                "linux-x64",
+                "--binary",
+                f"arahkan-daemon={valid}",
+                "--hard-mib",
+                "inf",
+                "--strip-tool",
+                "none",
+                "--no-summary",
+            ],
+            [
+                "--platform",
+                "linux-x64",
+                "--binary",
+                f"arahkan-daemon={valid}",
+                "--binary",
+                f"arahkan-daemon={valid}",
+                "--strip-tool",
+                "none",
+                "--no-summary",
+            ],
+        ):
+            assert (
+                reporter.main(bad_args, stdout=io.StringIO(), stderr=io.StringIO()) == 2
+            ), f"expected exit 2 for {bad_args}"
 
-        # Auto strip on non-ELF synthetic payload falls back cleanly without failing.
         env_summary = tmp / "env-summary.md"
         old_env = os.environ.get("GITHUB_STEP_SUMMARY")
         os.environ["GITHUB_STEP_SUMMARY"] = str(env_summary)
@@ -318,8 +321,7 @@ def test_fails_closed_on_invalid_inputs_and_handles_strip_fallback_and_env_summa
                 stderr=io.StringIO(),
             )
             assert rc == 0
-            text = env_summary.read_text(encoding="utf-8")
-            assert "(raw-fallback)" in text
+            assert "(raw-fallback)" in env_summary.read_text(encoding="utf-8")
         finally:
             if old_env is None:
                 os.environ.pop("GITHUB_STEP_SUMMARY", None)
@@ -329,9 +331,10 @@ def test_fails_closed_on_invalid_inputs_and_handles_strip_fallback_and_env_summa
 
 def main() -> int:
     test_measures_raw_and_stripped_without_mutating_input_and_writes_summary()
-    test_enforces_soft_warning_and_hard_failure_ceilings()
-    test_default_budgets_apply_to_daemon_and_desktop_variants()
-    test_deterministic_json_and_markdown_regardless_of_argument_order()
+    test_enforces_soft_warning_and_hard_failure_ceilings_on_stdout()
+    test_annotation_reflects_raw_fallback_when_unstripped()
+    test_default_budgets_and_platform_strip_candidates()
+    test_deterministic_markdown_regardless_of_argument_order()
     test_fails_closed_on_invalid_inputs_and_handles_strip_fallback_and_env_summary()
     print("binary size telemetry self-tests passed")
     return 0

@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
-import json
 import math
 import os
 from pathlib import Path
@@ -15,29 +14,65 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from typing import TextIO
+from typing import Literal, TextIO
 
 MIB = 1024 * 1024
+
+StripStatus = Literal["stripped", "skipped", "raw-fallback"]
+BudgetStatus = Literal["OK", "WARN", "FAIL"]
+
+
+def _mib_to_bytes(value: float | None, label: str) -> int | None:
+    if value is None:
+        return None
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{label} budget must be a finite positive number")
+    size_bytes = round(value * MIB)
+    if size_bytes <= 0:
+        raise ValueError(f"{label} budget must be positive")
+    return size_bytes
+
+
+@dataclass(frozen=True)
+class SizeBudget:
+    soft_bytes: int | None
+    hard_bytes: int | None
+
+    @classmethod
+    def from_mib(cls, soft_mib: float | None, hard_mib: float | None) -> SizeBudget:
+        soft_bytes = _mib_to_bytes(soft_mib, "soft")
+        hard_bytes = _mib_to_bytes(hard_mib, "hard")
+        if soft_bytes is not None and hard_bytes is not None and soft_bytes > hard_bytes:
+            raise ValueError(
+                f"soft budget ({soft_mib:.2f} MiB) must not exceed hard budget ({hard_mib:.2f} MiB)"
+            )
+        return cls(soft_bytes=soft_bytes, hard_bytes=hard_bytes)
+
+    def evaluate(self, measured_bytes: int) -> BudgetStatus:
+        if self.hard_bytes is not None and measured_bytes > self.hard_bytes:
+            return "FAIL"
+        if self.soft_bytes is not None and measured_bytes > self.soft_bytes:
+            return "WARN"
+        return "OK"
+
 
 # Documented standalone native binary budgets (stripped size in MiB).
 # Keeps standalone binaries below the 15 MiB architectural ceiling while
 # warning early at 12 MiB so gradual footprint growth stays visible in CI.
-DEFAULT_BUDGETS_MIB: dict[str, tuple[float, float]] = {
-    "arahkan-daemon": (12.0, 15.0),
-    "arahkan-desktop": (12.0, 15.0),
+DEFAULT_BUDGETS: dict[str, SizeBudget] = {
+    "arahkan-daemon": SizeBudget.from_mib(12.0, 15.0),
+    "arahkan-desktop": SizeBudget.from_mib(12.0, 15.0),
 }
 
 
 @dataclass(frozen=True)
 class BinaryMeasurement:
     name: str
-    path: Path
     raw_bytes: int
     stripped_bytes: int
-    strip_status: str
-    soft_limit_bytes: int | None
-    hard_limit_bytes: int | None
-    status: str
+    strip_status: StripStatus
+    budget: SizeBudget
+    status: BudgetStatus
 
 
 def format_size(size_bytes: int) -> str:
@@ -64,17 +99,48 @@ def parse_binary_spec(spec: str) -> tuple[str, Path]:
     return path.name, path
 
 
-def resolve_default_budget(name: str) -> tuple[float, float] | None:
+def resolve_default_budget(name: str) -> SizeBudget | None:
     normalized = name.lower()
     if normalized.endswith(".exe"):
         normalized = normalized[:-4]
-    for prefix, limits in DEFAULT_BUDGETS_MIB.items():
+    for prefix, budget in DEFAULT_BUDGETS.items():
         if normalized == prefix or normalized.startswith(f"{prefix}-"):
-            return limits
+            return budget
     return None
 
 
-def measure_stripped_size(path: Path, strip_tool: str) -> tuple[int, str]:
+def auto_strip_commands(copy_path: Path, host_platform: str | None = None) -> list[list[str]]:
+    """Returns ordered candidate strip commands for the host OS.
+
+    macOS Mach-O binaries linking system frameworks reject bare `strip` when
+    indirect symbol table entries are referenced, so `-x` and `-S` are tried
+    first. Windows prefers LLVM's `llvm-strip` over any GNU/MSYS `strip` on PATH.
+    """
+    plat = host_platform or sys.platform
+    target = str(copy_path)
+    candidates: list[list[str]] = []
+
+    if plat == "darwin":
+        if tool := shutil.which("strip"):
+            candidates.append([tool, "-x", target])
+            candidates.append([tool, "-S", target])
+        if tool := shutil.which("llvm-strip"):
+            candidates.append([tool, target])
+    elif plat.startswith("win"):
+        if tool := shutil.which("llvm-strip"):
+            candidates.append([tool, target])
+        if tool := shutil.which("strip"):
+            candidates.append([tool, target])
+    else:
+        if tool := shutil.which("strip"):
+            candidates.append([tool, target])
+        if tool := shutil.which("llvm-strip"):
+            candidates.append([tool, target])
+
+    return candidates
+
+
+def measure_stripped_size(path: Path, strip_tool: str) -> tuple[int, StripStatus]:
     raw_bytes = path.stat().st_size
     if strip_tool == "none":
         return raw_bytes, "skipped"
@@ -84,43 +150,45 @@ def measure_stripped_size(path: Path, strip_tool: str) -> tuple[int, str]:
         resolved = shutil.which(strip_tool) or (strip_tool if Path(strip_tool).is_file() else None)
         if resolved is None:
             raise ValueError(f"strip tool not found: {strip_tool!r}")
-        tool = resolved
-    else:
-        tool = shutil.which("strip") or shutil.which("llvm-strip")
-        if tool is None:
-            return raw_bytes, "raw-fallback"
 
     with tempfile.TemporaryDirectory(prefix="arahkan-size-") as tmp_dir:
         copy_path = Path(tmp_dir) / path.name
-        shutil.copyfile(path, copy_path)
-        copy_path.chmod(0o755)
-        cmd = [tool, str(copy_path)]
-        result = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if result.returncode != 0:
-            if explicit:
-                detail = (result.stderr or result.stdout).strip()
-                raise ValueError(f"strip tool {tool!r} failed ({result.returncode}): {detail}")
+        commands = [[resolved, str(copy_path)]] if explicit else auto_strip_commands(copy_path)
+        if not commands:
             return raw_bytes, "raw-fallback"
-        stripped_bytes = copy_path.stat().st_size
-        if stripped_bytes <= 0 or stripped_bytes > raw_bytes:
-            if explicit:
-                raise ValueError(
-                    f"strip tool {tool!r} produced unexpected size {stripped_bytes} (raw {raw_bytes})"
-                )
-            return raw_bytes, "raw-fallback"
-        return stripped_bytes, "stripped"
+
+        for cmd in commands:
+            shutil.copyfile(path, copy_path)
+            copy_path.chmod(0o755)
+            result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if result.returncode != 0:
+                if explicit:
+                    detail = (result.stderr or result.stdout).strip()
+                    raise ValueError(f"strip tool {cmd[0]!r} failed ({result.returncode}): {detail}")
+                continue
+            stripped_bytes = copy_path.stat().st_size
+            if stripped_bytes <= 0 or stripped_bytes > raw_bytes:
+                if explicit:
+                    raise ValueError(
+                        f"strip tool {cmd[0]!r} produced unexpected size {stripped_bytes} (raw {raw_bytes})"
+                    )
+                continue
+            return stripped_bytes, "stripped"
+
+    return raw_bytes, "raw-fallback"
 
 
-def evaluate_budget(
-    stripped_bytes: int,
-    soft_limit_bytes: int | None,
-    hard_limit_bytes: int | None,
-) -> str:
-    if hard_limit_bytes is not None and stripped_bytes > hard_limit_bytes:
-        return "FAIL"
-    if soft_limit_bytes is not None and stripped_bytes > soft_limit_bytes:
-        return "WARN"
-    return "OK"
+def resolve_budget(
+    name: str,
+    soft_limit_mib: float | None,
+    hard_limit_mib: float | None,
+) -> SizeBudget:
+    default = resolve_default_budget(name)
+    default_soft_mib = (default.soft_bytes / MIB) if (default and default.soft_bytes is not None) else None
+    default_hard_mib = (default.hard_bytes / MIB) if (default and default.hard_bytes is not None) else None
+    eff_soft = soft_limit_mib if soft_limit_mib is not None else default_soft_mib
+    eff_hard = hard_limit_mib if hard_limit_mib is not None else default_hard_mib
+    return SizeBudget.from_mib(eff_soft, eff_hard)
 
 
 def measure_binary(
@@ -137,43 +205,22 @@ def measure_binary(
     if raw_bytes <= 0:
         raise ValueError(f"binary at {path} is empty")
 
-    default_budget = resolve_default_budget(name)
-    eff_soft_mib = soft_limit_mib if soft_limit_mib is not None else (default_budget[0] if default_budget else None)
-    eff_hard_mib = hard_limit_mib if hard_limit_mib is not None else (default_budget[1] if default_budget else None)
-
-    if eff_soft_mib is not None and (not math.isfinite(eff_soft_mib) or eff_soft_mib <= 0):
-        raise ValueError("soft budget must be a finite positive number")
-    if eff_hard_mib is not None and (not math.isfinite(eff_hard_mib) or eff_hard_mib <= 0):
-        raise ValueError("hard budget must be a finite positive number")
-    soft_bytes = round(eff_soft_mib * MIB) if eff_soft_mib is not None else None
-    hard_bytes = round(eff_hard_mib * MIB) if eff_hard_mib is not None else None
-    if soft_bytes is not None and soft_bytes <= 0:
-        raise ValueError("soft budget must be positive")
-    if hard_bytes is not None and hard_bytes <= 0:
-        raise ValueError("hard budget must be positive")
-    if soft_bytes is not None and hard_bytes is not None and soft_bytes > hard_bytes:
-        raise ValueError(
-            f"soft budget ({eff_soft_mib:.2f} MiB) must not exceed hard budget ({eff_hard_mib:.2f} MiB)"
-        )
-
+    budget = resolve_budget(name, soft_limit_mib, hard_limit_mib)
     stripped_bytes, strip_status = measure_stripped_size(path, strip_tool)
-    status = evaluate_budget(stripped_bytes, soft_bytes, hard_bytes)
+    status = budget.evaluate(stripped_bytes)
     return BinaryMeasurement(
         name=name,
-        path=path,
         raw_bytes=raw_bytes,
         stripped_bytes=stripped_bytes,
         strip_status=strip_status,
-        soft_limit_bytes=soft_bytes,
-        hard_limit_bytes=hard_bytes,
+        budget=budget,
         status=status,
     )
 
 
-def render_markdown(platform: str, measurements: list[BinaryMeasurement], title: str | None = None) -> str:
-    heading = title or f"Binary Size Summary (`{platform}`)"
+def render_markdown(platform: str, measurements: list[BinaryMeasurement]) -> str:
     lines = [
-        f"### {heading}",
+        f"### Binary Size Summary (`{platform}`)",
         "",
         "| Binary | Raw | Stripped | Soft Budget | Hard Budget | Status |",
         "| --- | ---: | ---: | ---: | ---: | --- |",
@@ -184,28 +231,15 @@ def render_markdown(platform: str, measurements: list[BinaryMeasurement], title:
             stripped_cell = f"{stripped_cell} ({item.strip_status})"
         lines.append(
             f"| `{item.name}` | {format_size(item.raw_bytes)} | {stripped_cell} | "
-            f"{format_budget(item.soft_limit_bytes)} | {format_budget(item.hard_limit_bytes)} | {item.status} |"
+            f"{format_budget(item.budget.soft_bytes)} | {format_budget(item.budget.hard_bytes)} | {item.status} |"
         )
     return "\n".join(lines) + "\n"
 
 
-def render_json(platform: str, measurements: list[BinaryMeasurement]) -> str:
-    payload = {
-        "platform": platform,
-        "binaries": [
-            {
-                "name": item.name,
-                "raw_bytes": item.raw_bytes,
-                "stripped_bytes": item.stripped_bytes,
-                "strip_status": item.strip_status,
-                "soft_limit_bytes": item.soft_limit_bytes,
-                "hard_limit_bytes": item.hard_limit_bytes,
-                "status": item.status,
-            }
-            for item in sorted(measurements, key=lambda m: m.name)
-        ],
-    }
-    return json.dumps(payload, indent=2, sort_keys=False) + "\n"
+def format_measured_label(strip_status: StripStatus) -> str:
+    if strip_status == "stripped":
+        return "stripped size"
+    return f"raw size ({strip_status})"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -234,8 +268,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Markdown file to append summary to (defaults to $GITHUB_STEP_SUMMARY when set)",
     )
     parser.add_argument("--no-summary", action="store_true", help="Do not append to $GITHUB_STEP_SUMMARY")
-    parser.add_argument("--json-out", type=Path, default=None, help="Optional path for deterministic JSON output")
-    parser.add_argument("--title", default=None, help="Optional Markdown heading override")
     return parser
 
 
@@ -274,12 +306,8 @@ def main(
         print(f"error: {exc}", file=err)
         return 2
 
-    markdown = render_markdown(args.platform, measurements, title=args.title)
+    markdown = render_markdown(args.platform, measurements)
     out.write(markdown)
-
-    if args.json_out is not None:
-        args.json_out.parent.mkdir(parents=True, exist_ok=True)
-        args.json_out.write_text(render_json(args.platform, measurements), encoding="utf-8", newline="\n")
 
     summary_target: Path | None = None
     if not args.no_summary:
@@ -293,23 +321,25 @@ def main(
         with summary_target.open("a", encoding="utf-8", newline="\n") as handle:
             handle.write(markdown)
 
+    # GitHub Actions parses workflow commands (::warning:: / ::error::) from stdout.
     hard_failed = False
     for item in sorted(measurements, key=lambda m: m.name):
+        label = format_measured_label(item.strip_status)
         if item.status == "FAIL":
             hard_failed = True
             print(
-                f"::error::{args.platform} {item.name} stripped size "
+                f"::error::{args.platform} {item.name} {label} "
                 f"{format_size(item.stripped_bytes)} exceeds hard budget "
-                f"{format_budget(item.hard_limit_bytes)}",
-                file=err,
+                f"{format_budget(item.budget.hard_bytes)}",
+                file=out,
             )
         elif item.status == "WARN":
             print(
-                f"::warning::{args.platform} {item.name} stripped size "
+                f"::warning::{args.platform} {item.name} {label} "
                 f"{format_size(item.stripped_bytes)} exceeds soft budget "
-                f"{format_budget(item.soft_limit_bytes)} "
-                f"(hard budget {format_budget(item.hard_limit_bytes)})",
-                file=err,
+                f"{format_budget(item.budget.soft_bytes)} "
+                f"(hard budget {format_budget(item.budget.hard_bytes)})",
+                file=out,
             )
 
     return 1 if hard_failed else 0
