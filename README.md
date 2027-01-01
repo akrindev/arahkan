@@ -29,7 +29,7 @@ npm install -g arahkan
 arahkan
 ```
 
-In a second terminal, run `arahkan ui` and open the link it prints. The Gateway can start before you configure an upstream account. Use `arahkan --init` to create an OpenAI starter configuration when you want to set up inference.
+In a second terminal, run `arahkan ui` and open the link it prints. To save Dashboard changes, run `arahkan --init` in a writable directory and start the Gateway there. This creates an OpenAI starter configuration that you can edit for your providers and routes.
 
 `bun add -g arahkan` also installs the command when Node.js is available. With Bun alone, run `bunx --bun arahkan` and `bunx --bun arahkan ui`. Keep optional dependencies enabled so the package manager installs the native Gateway for your OS and CPU.
 
@@ -40,14 +40,16 @@ Open [GitHub Releases](https://github.com/akrindev/arahkan/releases) and choose 
 | Platform | Desktop or Gateway download |
 | --- | --- |
 | Linux x64 (Ubuntu 26.04 LTS) | Extract the `linux-x64.tar.xz` Gateway archive |
-| macOS 26 (Apple silicon) | Open the `macos-arm64.dmg` and drag Arahkan to Applications |
-| Windows x64 | Run the `windows-x64.msi` and open Arahkan from Start. The `windows-x64.zip` is available for portable use |
+| macOS 26 (Apple silicon) | Open the `macos-arm64.dmg` and drag Arahkan to Applications, or extract the `macos-arm64.tar.xz` CLI archive |
+| Windows x64 | Run the `windows-x64.msi` and open Arahkan from Start, or extract the `windows-x64.zip` portable archive |
 
-Each archive contains the executable and an `arahkan.toml.example` starter configuration. Release assets include `SHA256SUMS.txt` and GitHub build attestations. Merges to `main` publish numbered Gateway previews once the platform checks pass.
+The CLI archives contain `arahkan-daemon` and `arahkan.toml.example`. The macOS desktop app starts its bundled Gateway from `Arahkan.app/Contents/MacOS`. On Windows, the Start shortcut launches Desktop. For a saved routing configuration, start the Gateway with your config file using the CLI steps below, then open Desktop to attach to it.
+
+Release assets include `SHA256SUMS.txt` and GitHub build attestations. Merges to `main` publish numbered Gateway previews once the platform checks pass.
 
 ## Quick start
 
-The starter configuration uses OpenAI and defines a Route called `chat` for `gpt-6-luna`. The default address is `127.0.0.1:8787`. For a standalone download, open a terminal in the extracted folder and run the commands below. For a package-manager install, run `arahkan --init`, set the API key in that terminal, then run `arahkan --config arahkan.toml` from the same directory.
+The starter configuration uses OpenAI and defines a Route called `chat` for `gpt-6-luna`. The default address is `127.0.0.1:8787`. If you downloaded a CLI archive, open a terminal in the extracted folder and run the commands below. For a package-manager install, run `arahkan --init`, set the API key in that terminal, then run `arahkan --config arahkan.toml` from the same directory.
 
 **Linux or macOS**
 
