@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.2](https://github.com/akrindev/arahkan/compare/v0.2.1...v0.2.2) (2027-01-01)
+
+
+### Bug Fixes
+
+* **ci:** disables Bun auto-install in npm CLI smoke tests ([#97](https://github.com/akrindev/arahkan/issues/97)) ([a6bd02e](https://github.com/akrindev/arahkan/commit/a6bd02ed76b163982f025baf2ecb430018013dbf))
+
 ## [0.2.1](https://github.com/akrindev/arahkan/compare/v0.2.0...v0.2.1) (2027-01-01)
 
 
