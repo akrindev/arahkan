@@ -1,4 +1,7 @@
 # Set OPENAI_API_KEY in the environment before starting Arahkan.
+# Built-in Providers (no [[providers]] block required):
+#   Cloud (HTTPS): openai, anthropic, gemini, openrouter, groq, deepseek, mistral, xai, together, fireworks
+#   Local (loopback http://127.0.0.1, no API key): ollama, lmstudio
 [[accounts]]
 id = "openai-main"
 provider = "openai"

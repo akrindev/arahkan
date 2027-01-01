@@ -8,6 +8,7 @@ pub enum QuotaHeaderParser {
 }
 
 /// Built-in inference endpoints and API key auth are trusted independently of the Limit Feed.
+/// Remote Limit Feed updates can never supply or override these endpoints or auth settings (ADR 0009).
 pub fn builtin_provider(id: str) -> Option<ProviderConfig> {
     match id {
         "openai" => .Some(ProviderConfig {
@@ -31,6 +32,70 @@ pub fn builtin_provider(id: str) -> Option<ProviderConfig> {
             auth_kind: .XGoogApiKey,
             // Gemini serves Free and PayAsYouGo accounts at the same endpoint.
             default_tier: .PayAsYouGo,
+        })
+        "openrouter" => .Some(ProviderConfig {
+            id: "openrouter",
+            dialect: .OpenAiChat,
+            base_url: "https://openrouter.ai/api/v1",
+            auth_kind: .Bearer,
+            default_tier: .PayAsYouGo,
+        })
+        "groq" => .Some(ProviderConfig {
+            id: "groq",
+            dialect: .OpenAiChat,
+            base_url: "https://api.groq.com/openai/v1",
+            auth_kind: .Bearer,
+            // Groq serves Free and PayAsYouGo accounts at the same endpoint.
+            default_tier: .PayAsYouGo,
+        })
+        "deepseek" => .Some(ProviderConfig {
+            id: "deepseek",
+            dialect: .OpenAiChat,
+            base_url: "https://api.deepseek.com/v1",
+            auth_kind: .Bearer,
+            default_tier: .PayAsYouGo,
+        })
+        "mistral" => .Some(ProviderConfig {
+            id: "mistral",
+            dialect: .OpenAiChat,
+            base_url: "https://api.mistral.ai/v1",
+            auth_kind: .Bearer,
+            default_tier: .PayAsYouGo,
+        })
+        "xai" => .Some(ProviderConfig {
+            id: "xai",
+            dialect: .OpenAiChat,
+            base_url: "https://api.x.ai/v1",
+            auth_kind: .Bearer,
+            default_tier: .PayAsYouGo,
+        })
+        "together" => .Some(ProviderConfig {
+            id: "together",
+            dialect: .OpenAiChat,
+            base_url: "https://api.together.xyz/v1",
+            auth_kind: .Bearer,
+            default_tier: .PayAsYouGo,
+        })
+        "fireworks" => .Some(ProviderConfig {
+            id: "fireworks",
+            dialect: .OpenAiChat,
+            base_url: "https://api.fireworks.ai/inference/v1",
+            auth_kind: .Bearer,
+            default_tier: .PayAsYouGo,
+        })
+        "ollama" => .Some(ProviderConfig {
+            id: "ollama",
+            dialect: .OpenAiChat,
+            base_url: "http://127.0.0.1:11434/v1",
+            auth_kind: .None,
+            default_tier: .Local,
+        })
+        "lmstudio" => .Some(ProviderConfig {
+            id: "lmstudio",
+            dialect: .OpenAiChat,
+            base_url: "http://127.0.0.1:1234/v1",
+            auth_kind: .None,
+            default_tier: .Local,
         })
         _ => .None
     }

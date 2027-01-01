@@ -912,3 +912,211 @@ device_url = "https://issuer.example/device"
     // Remote Limit Feed URL requires https:// unconditionally (even for loopback).
     assert (try parse_config("[gateway]\nlimit_feed_url = \"http://127.0.0.1:8080/feed.json\"\n")).is_err()
 }
+
+test "builtin_provider exposes all 12 official cloud and loopback presets with strict transport and tier defaults" {
+    let cloud_ids = [
+        "openai",
+        "anthropic",
+        "gemini",
+        "openrouter",
+        "groq",
+        "deepseek",
+        "mistral",
+        "xai",
+        "together",
+        "fireworks",
+    ]
+    for id in cloud_ids {
+        let .Some(provider) = builtin_provider(id) else {
+            assert false
+            return
+        }
+        assert provider.id == id
+        assert provider.base_url.starts_with("https://")
+        assert !(provider.auth_kind is .None)
+        assert provider.default_tier == .PayAsYouGo
+    }
+
+    assert builtin_provider("openrouter") == .Some(ProviderConfig {
+        id: "openrouter",
+        dialect: .OpenAiChat,
+        base_url: "https://openrouter.ai/api/v1",
+        auth_kind: .Bearer,
+        default_tier: .PayAsYouGo,
+    })
+    assert builtin_provider("groq") == .Some(ProviderConfig {
+        id: "groq",
+        dialect: .OpenAiChat,
+        base_url: "https://api.groq.com/openai/v1",
+        auth_kind: .Bearer,
+        default_tier: .PayAsYouGo,
+    })
+    assert builtin_provider("deepseek") == .Some(ProviderConfig {
+        id: "deepseek",
+        dialect: .OpenAiChat,
+        base_url: "https://api.deepseek.com/v1",
+        auth_kind: .Bearer,
+        default_tier: .PayAsYouGo,
+    })
+    assert builtin_provider("mistral") == .Some(ProviderConfig {
+        id: "mistral",
+        dialect: .OpenAiChat,
+        base_url: "https://api.mistral.ai/v1",
+        auth_kind: .Bearer,
+        default_tier: .PayAsYouGo,
+    })
+    assert builtin_provider("xai") == .Some(ProviderConfig {
+        id: "xai",
+        dialect: .OpenAiChat,
+        base_url: "https://api.x.ai/v1",
+        auth_kind: .Bearer,
+        default_tier: .PayAsYouGo,
+    })
+    assert builtin_provider("together") == .Some(ProviderConfig {
+        id: "together",
+        dialect: .OpenAiChat,
+        base_url: "https://api.together.xyz/v1",
+        auth_kind: .Bearer,
+        default_tier: .PayAsYouGo,
+    })
+    assert builtin_provider("fireworks") == .Some(ProviderConfig {
+        id: "fireworks",
+        dialect: .OpenAiChat,
+        base_url: "https://api.fireworks.ai/inference/v1",
+        auth_kind: .Bearer,
+        default_tier: .PayAsYouGo,
+    })
+
+    for local_id in ["ollama", "lmstudio"] {
+        let .Some(provider) = builtin_provider(local_id) else {
+            assert false
+            return
+        }
+        assert provider.id == local_id
+        assert provider.dialect == .OpenAiChat
+        assert provider.base_url.starts_with("http://127.0.0.1:")
+        assert is_loopback_url_host(provider.base_url)
+        assert provider.auth_kind == .None
+        assert provider.default_tier == .Local
+    }
+    assert builtin_provider("ollama") == .Some(ProviderConfig {
+        id: "ollama",
+        dialect: .OpenAiChat,
+        base_url: "http://127.0.0.1:11434/v1",
+        auth_kind: .None,
+        default_tier: .Local,
+    })
+    assert builtin_provider("lmstudio") == .Some(ProviderConfig {
+        id: "lmstudio",
+        dialect: .OpenAiChat,
+        base_url: "http://127.0.0.1:1234/v1",
+        auth_kind: .None,
+        default_tier: .Local,
+    })
+    assert builtin_provider("unknown-vendor").is_none()
+}
+
+test "parse_config resolves accounts for all 12 built-in Providers without explicit [[providers]] and allows local overrides" {
+    let raw = r#"
+[[accounts]]
+id = "acct-openrouter"
+provider = "openrouter"
+secret_ref = "env:OPENROUTER_API_KEY"
+
+[[accounts]]
+id = "acct-groq"
+provider = "groq"
+secret_ref = "env:GROQ_API_KEY"
+tier = "free"
+
+[[accounts]]
+id = "acct-deepseek"
+provider = "deepseek"
+secret_ref = "env:DEEPSEEK_API_KEY"
+
+[[accounts]]
+id = "acct-mistral"
+provider = "mistral"
+secret_ref = "env:MISTRAL_API_KEY"
+
+[[accounts]]
+id = "acct-xai"
+provider = "xai"
+secret_ref = "env:XAI_API_KEY"
+
+[[accounts]]
+id = "acct-together"
+provider = "together"
+secret_ref = "env:TOGETHER_API_KEY"
+
+[[accounts]]
+id = "acct-fireworks"
+provider = "fireworks"
+secret_ref = "env:FIREWORKS_API_KEY"
+
+[[accounts]]
+id = "acct-ollama"
+provider = "ollama"
+
+[[accounts]]
+id = "acct-lmstudio"
+provider = "lmstudio"
+"#
+    let cfg = parse_config(raw)?
+    assert cfg.providers.len() == 9
+    assert cfg.find_provider("openrouter") is .Some(or_p) && or_p.base_url == "https://openrouter.ai/api/v1"
+    assert cfg.find_provider("groq") is .Some(gr_p) && gr_p.base_url == "https://api.groq.com/openai/v1"
+    assert cfg.find_provider("deepseek") is .Some(ds_p) && ds_p.base_url == "https://api.deepseek.com/v1"
+    assert cfg.find_provider("mistral") is .Some(mi_p) && mi_p.base_url == "https://api.mistral.ai/v1"
+    assert cfg.find_provider("xai") is .Some(xa_p) && xa_p.base_url == "https://api.x.ai/v1"
+    assert cfg.find_provider("together") is .Some(to_p) && to_p.base_url == "https://api.together.xyz/v1"
+    assert cfg.find_provider("fireworks") is .Some(fw_p) && fw_p.base_url == "https://api.fireworks.ai/inference/v1"
+    assert cfg.find_provider("ollama") is .Some(ol_p) && ol_p.base_url == "http://127.0.0.1:11434/v1"
+    assert cfg.find_provider("lmstudio") is .Some(lm_p) && lm_p.base_url == "http://127.0.0.1:1234/v1"
+
+    // Local accounts omit secret_ref cleanly and inherit Local tier; cloud accounts default to PayAsYouGo unless overridden.
+    assert cfg.find_account("acct-ollama") is .Some(ol_a) && ol_a.tier == .Local && ol_a.secret_ref.is_empty()
+    assert cfg.find_account("acct-lmstudio") is .Some(lm_a) && lm_a.tier == .Local && lm_a.secret_ref.is_empty()
+    assert cfg.find_account("acct-groq") is .Some(gr_a) && gr_a.tier == .Free
+    assert cfg.find_account("acct-openrouter") is .Some(or_a) && or_a.tier == .PayAsYouGo
+
+    // Cloud built-in Provider still rejects an account missing secret_ref.
+    assert (try parse_config("[[accounts]]\nid = \"bad\"\nprovider = \"groq\"\n")).is_err()
+
+    // User-declared [[providers]] overrides compiled-in defaults while preserving default_tier fallback.
+    let overridden = parse_config(r#"
+[[providers]]
+id = "ollama"
+dialect = "openai_chat"
+base_url = "http://127.0.0.1:22434/v1"
+auth_kind = "none"
+
+[[providers]]
+id = "groq"
+dialect = "openai_chat"
+base_url = "https://proxy.example.com/groq/v1"
+auth_kind = "bearer"
+
+[[accounts]]
+id = "local"
+provider = "ollama"
+
+[[accounts]]
+id = "cloud"
+provider = "groq"
+secret_ref = "env:GROQ_API_KEY"
+"#)?
+    assert overridden.find_provider("ollama") is .Some(ol_ov) && ol_ov.base_url == "http://127.0.0.1:22434/v1" && ol_ov.default_tier == .Local
+    assert overridden.find_account("local") is .Some(loc_ov) && loc_ov.tier == .Local
+    assert overridden.find_provider("groq") is .Some(gr_ov) && gr_ov.base_url == "https://proxy.example.com/groq/v1"
+
+    // Overriding a built-in Provider with non-loopback cleartext HTTP + credentials still fails closed.
+    let insecure_override = r#"
+[[providers]]
+id = "groq"
+dialect = "openai_chat"
+base_url = "http://192.168.1.25:8080/v1"
+auth_kind = "bearer"
+"#
+    assert (try parse_config(insecure_override)).is_err()
+}

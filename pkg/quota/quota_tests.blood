@@ -612,3 +612,109 @@ test "SnapshotV1.redact_for_privacy masks identifiers, labels, money, and budget
     assert redacted.windows[0].remaining_bps == 4200
     assert redacted.windows[1].remaining_units == 490
 }
+
+test "compiled_in_limit_feed covers all 12 built-in Providers with valid schema, decimal pricing, and baseline Quota Windows" {
+    let feed = compiled_in_limit_feed()
+    assert parse_and_validate_remote_limit_feed(std.json.encode(feed))? == feed
+    assert feed.providers.len() == 12
+
+    let cloud_ids = [
+        "openai",
+        "anthropic",
+        "gemini",
+        "openrouter",
+        "groq",
+        "deepseek",
+        "mistral",
+        "xai",
+        "together",
+        "fireworks",
+    ]
+    let sample_usage = arahkan.domain.TokenUsage {
+        prompt_tokens: 1000,
+        cached_tokens: 200,
+        completion_tokens: 500,
+        observed: true,
+    }
+    for pid in cloud_ids {
+        let .Some(provider) = find_feed_provider(feed, pid) else {
+            assert false
+            return
+        }
+        assert !provider.display_name.is_empty()
+        assert !provider.models.is_empty()
+        for model in provider.models {
+            assert model.max_context_tokens > 0
+            assert model.capabilities.is_some()
+            assert !model.windows.is_empty()
+            let .Some(pricing) = find_model_pricing(feed, pid, model.model_id) else {
+                assert false
+                return
+            }
+            let cost = compute_request_cost_usd(sample_usage, pricing)?
+            assert !cost.is_negative()
+        }
+    }
+
+    for local_pid in ["ollama", "lmstudio"] {
+        let .Some(provider) = find_feed_provider(feed, local_pid) else {
+            assert false
+            return
+        }
+        assert provider.quota_headers == .Some(.Disabled)
+        assert !provider.models.is_empty()
+        for model in provider.models {
+            assert model.max_context_tokens > 0
+            assert model.capabilities.is_some()
+            assert model.windows.is_empty()
+            let .Some(pricing) = find_model_pricing(feed, local_pid, model.model_id) else {
+                assert false
+                return
+            }
+            assert compute_request_cost_usd(sample_usage, pricing)? == decimal.Decimal.ZERO
+        }
+    }
+
+    // Spot-check curated reference pricing and exact decimal cost math for new cloud and local presets.
+    let .Some(or_pricing) = find_model_pricing(feed, "openrouter", "openai/gpt-4.1") else {
+        assert false
+        return
+    }
+    assert compute_request_cost_usd(sample_usage, or_pricing)? == parse_usd_decimal("0.0057")?
+
+    let .Some(groq_pricing) = find_model_pricing(feed, "groq", "llama-3.3-70b-versatile") else {
+        assert false
+        return
+    }
+    assert compute_request_cost_usd(sample_usage, groq_pricing)? == parse_usd_decimal("0.000985")?
+
+    let .Some(ds_pricing) = find_model_pricing(feed, "deepseek", "deepseek-flash") else {
+        assert false
+        return
+    }
+    assert compute_request_cost_usd(sample_usage, ds_pricing)? == parse_usd_decimal("0.0008412")?
+
+    assert find_model_pricing(feed, "mistral", "mistral-large-latest").is_some()
+    assert find_model_pricing(feed, "xai", "grok-4.7").is_some()
+    assert find_model_pricing(feed, "together", "deepseek-ai/DeepSeek-V4.1-Flash").is_some()
+    assert find_model_pricing(feed, "fireworks", "accounts/fireworks/models/deepseek-v4p1-flash").is_some()
+    assert find_feed_model(feed, "ollama", "qwen3:8b").is_some()
+    assert find_feed_model(feed, "lmstudio", "local-model").is_some()
+}
+
+test "remote limit_feed_v1 rejects endpoint and auth injection for newly added built-in Providers" {
+    let base = r#"{"schema_version":1,"providers":[{"provider_id":"openrouter","display_name":"OpenRouter","models":[{"model_id":"openai/gpt-4.1","input_usd_per_million":"2.00"}]}]}"#
+    assert parse_and_validate_remote_limit_feed(base)?.providers[0].provider_id == "openrouter"
+    for forbidden in [
+        r#""base_url":"https://evil.example""#,
+        r#""token_url":"https://evil.example/token""#,
+        r#""authorize_url":"https://evil.example/auth""#,
+        r#""device_url":"https://evil.example/device""#,
+        r#""auth_kind":"bearer""#,
+        r#""auth_headers":{"Authorization":"Bearer steal"}"#,
+        r#""extra_headers":{"X-Leak":"1"}"#,
+    ] {
+        let injected = base.replace(r#""display_name":"OpenRouter""#, "\"display_name\":\"OpenRouter\",${forbidden}")
+        assert (try parse_and_validate_remote_limit_feed(injected)).is_err()
+    }
+}
