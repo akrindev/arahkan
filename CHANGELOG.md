@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.2.0](https://github.com/akrindev/arahkan/compare/v0.1.3...v0.2.0) (2027-01-01)
+
+
+### Features
+
+* **catalog:** expands built-in official Provider presets and Limit Feed baselines ([#71](https://github.com/akrindev/arahkan/issues/71)) ([#91](https://github.com/akrindev/arahkan/issues/91)) ([64369f2](https://github.com/akrindev/arahkan/commit/64369f23d0349d8de983c3732b334221174b81fb))
+* **cli:** adds reversible arahkan connect command for coding tools ([#72](https://github.com/akrindev/arahkan/issues/72)) ([#89](https://github.com/akrindev/arahkan/issues/89)) ([a6194ae](https://github.com/akrindev/arahkan/commit/a6194ae1cc15ea2d857d9daed2487688f58ee81a))
+* **gateway:** adds context-overflow pre-dispatch filtering and capacity failover ([#73](https://github.com/akrindev/arahkan/issues/73)) ([#92](https://github.com/akrindev/arahkan/issues/92)) ([6431b29](https://github.com/akrindev/arahkan/commit/6431b290ea50df9661f48cb7b8870e0e088de18a))
+* **npm:** splits npm distribution into per-platform optionalDependencies packages ([#70](https://github.com/akrindev/arahkan/issues/70)) ([#90](https://github.com/akrindev/arahkan/issues/90)) ([f6eb2d4](https://github.com/akrindev/arahkan/commit/f6eb2d447608e7506f011d4379ba3833c5f8bcb7))
+
+
+### Performance Improvements
+
+* **ci:** optimizes binary and TLS archive size ([#68](https://github.com/akrindev/arahkan/issues/68)) ([#87](https://github.com/akrindev/arahkan/issues/87)) ([d90efbe](https://github.com/akrindev/arahkan/commit/d90efbe4fb457f193f775683a709d163ce7577ce))
+* **release:** upgrades release archive and installer compression ([#69](https://github.com/akrindev/arahkan/issues/69)) ([#88](https://github.com/akrindev/arahkan/issues/88)) ([37fe280](https://github.com/akrindev/arahkan/commit/37fe2801bae9aa24753a724579dfdfba33a56d77))
+
 ## [0.1.3](https://github.com/akrindev/arahkan/compare/v0.1.2...v0.1.3) (2027-01-01)
 
 
