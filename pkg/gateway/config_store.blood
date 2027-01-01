@@ -28,11 +28,7 @@ priv fn resolve_config_target_in(
             .Other => fail std.sys.io(.Invalid, current)
             .Symlink => {
                 let link = std.sys.Fs.read_link(current)?
-                current = if std.path.is_abs_in(flavor, link) {
-                    link.clone()
-                } else {
-                    join_config_parent(flavor, std.path.parent_in(flavor, current) ?? "", link)
-                }
+                current = join_config_parent(flavor, std.path.parent_in(flavor, current) ?? "", link)
             }
         }
     }
@@ -45,24 +41,17 @@ pub fn persist_config_toml(path: str, toml: str) needs { std.sys.Fs } fails { st
 }
 
 /// Writes text atomically with owner-only permissions (0600 on POSIX);
-/// see write_bytes_atomic_mode.
+/// see write_bytes_atomic_mode_in.
 pub fn write_owner_only_atomic(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    write_bytes_atomic_mode(path, std.bytes.of_str(text).view_of(), 0o600u32)?
+    write_bytes_atomic_mode_in(std.path.host_flavor(), path, std.bytes.of_str(text).view_of(), 0o600u32)?
 }
 
-/// Writes bytes atomically with the given POSIX file mode: an exclusive
-/// temp file in the same directory is written, synced, closed, and renamed
-/// over the target, then the directory is synced. Any failure before the
-/// rename removes the temp file and leaves the previous file intact. A
-/// symlinked target is followed to the file it names, never replaced itself.
-priv fn write_bytes_atomic_mode(
-    path: str,
-    bytes: [u8],
-    mode: u32,
-) needs { std.sys.Fs } fails { std.sys.IoError } {
-    write_bytes_atomic_mode_in(std.path.host_flavor(), path, bytes, mode)?
-}
-
+/// Writes bytes atomically with the given POSIX file mode under `flavor`:
+/// an exclusive temp file in the same directory is written, synced, closed,
+/// and renamed over the target, then the directory is synced. Any failure
+/// before the rename removes the temp file and leaves the previous file
+/// intact. A symlinked target is followed to the file it names, never
+/// replaced itself.
 priv fn write_bytes_atomic_mode_in(
     flavor: std.path.PathFlavor,
     path: str,
