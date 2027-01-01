@@ -6,8 +6,9 @@ Stage 0 releases follow ADR 0008.
   `.release-please-manifest.json`, generic release type) maintains the
   Release PR titled `chore: releases <version>` and `CHANGELOG.md`
   from Conventional Commit history. It stamps the full version into
-  `pkg/domain/version.blood` (generic marker) and
-  `distribution/npm/package.json` (JSON extra-file). The macOS
+  `pkg/domain/version.blood` (generic marker) and the split npm
+  manifests under `distribution/npm/` (`package.json` and
+  `packages/arahkan-*/package.json`, JSON extra-files). The macOS
   `Info.plist` and the WiX MSI accept numeric `x.y.z` only, so
   packaging stamps them with the core version derived from the
   release version instead of a release-please marker.

@@ -5,17 +5,21 @@ const { constants, copyFileSync, existsSync } = require("node:fs");
 const { constants: { signals } } = require("node:os");
 const { join } = require("node:path");
 
-const binaries = {
-  "linux-x64": "linux-x64/arahkan-daemon",
-  "darwin-arm64": "macos-arm64/arahkan-daemon",
-  "win32-x64": "windows-x64/arahkan-daemon.exe",
+const PLATFORM_PACKAGES = {
+  "linux-x64": { pkg: "arahkan-linux-x64", bin: "bin/arahkan-daemon" },
+  "darwin-arm64": { pkg: "arahkan-darwin-arm64", bin: "bin/arahkan-daemon" },
+  "win32-x64": { pkg: "arahkan-win32-x64", bin: "bin/arahkan-daemon.exe" },
 };
 
 function main(args) {
   const platform = `${process.platform}-${process.arch}`;
-  const binary = binaries[platform];
-  if (!binary) {
-    console.error(`Arahkan has no build for ${platform}. Supported platforms are Linux x64, macOS arm64, and Windows x64.`);
+  const entry = PLATFORM_PACKAGES[platform];
+  if (!entry) {
+    console.error(
+      `Arahkan has no npm package for ${platform}. ` +
+      "Supported platforms are Linux x64 (arahkan-linux-x64), macOS arm64 (arahkan-darwin-arm64), and Windows x64 (arahkan-win32-x64). " +
+      "Download a standalone archive from https://github.com/akrindev/arahkan/releases or build from source.",
+    );
     process.exitCode = 1;
     return;
   }
@@ -31,18 +35,42 @@ function main(args) {
     return;
   }
 
+  let binaryPath;
+  try {
+    binaryPath = require.resolve(`${entry.pkg}/${entry.bin}`);
+  } catch {
+    console.error(
+      `Arahkan platform package "${entry.pkg}" is not installed for ${platform}. ` +
+      "This occurs when optional dependencies are skipped (for example with --no-optional or --omit=optional). " +
+      `Reinstall with optional dependencies enabled ("bun add -g arahkan") or install "${entry.pkg}" directly.`,
+    );
+    process.exitCode = 1;
+    return;
+  }
+  if (!existsSync(binaryPath)) {
+    console.error(
+      `Arahkan platform binary "${binaryPath}" from "${entry.pkg}" is missing. ` +
+      `Reinstall "arahkan" or "${entry.pkg}" to restore the executable.`,
+    );
+    process.exitCode = 1;
+    return;
+  }
+
   const env = { ...process.env };
   const webRoot = join(__dirname, "web");
   if (!env.ARAHKAN_WEB_ROOT && existsSync(join(webRoot, "index.html"))) {
     env.ARAHKAN_WEB_ROOT = webRoot;
   }
-  const child = spawn(join(__dirname, "native", binary), args, { stdio: "inherit", env });
+  const child = spawn(binaryPath, args, { stdio: "inherit", env });
   // Windows delivers console interrupts directly to the daemon.
   if (process.platform !== "win32") {
     process.on("SIGINT", () => child.kill("SIGINT"));
     process.on("SIGTERM", () => child.kill("SIGTERM"));
   }
-  child.on("error", (error) => console.error(`Could not start Arahkan: ${error.message}`));
+  child.on("error", (error) => {
+    console.error(`Could not start Arahkan: ${error.message}`);
+    process.exitCode = 1;
+  });
   child.on("close", (code, signal) => {
     process.exitCode = code ?? (signal ? 128 + signals[signal] : 1);
   });

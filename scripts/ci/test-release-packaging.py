@@ -23,6 +23,7 @@ def load(name: str, relative: str):
 
 packaging = load("package_release", "scripts/ci/package-release.py")
 preview = load("gateway_preview", "scripts/ci/gateway-preview.py")
+verify_npm = load("verify_npm_packages", "scripts/ci/verify-npm-packages.py")
 alignment = load("check_elf_alignment", "scripts/ci/check-elf-alignment.py")
 
 
@@ -166,21 +167,163 @@ def main() -> int:
             else:
                 raise AssertionError("4 KiB PT_LOAD alignment must be rejected")
 
-            # The npm package must carry the Dashboard bundle next to the
-            # native binaries, and the CLI must point the daemon at it.
+            # The split npm packages must isolate native binaries into per-platform
+            # optionalDependencies packages while keeping the root package free of
+            # native binaries and carrying the Web Dashboard bundle + cli.cjs.
             preview_dir = tmp / "preview"
             for platform in preview.ARCHIVES:
                 preview.package(platform, binary, preview_dir)
             npm_out = tmp / "npm"
             preview.stage_npm("0.1.0-preview.1", preview_dir, npm_out)
-            for name in ("index.html", "arahkan-host.js", "dashboard-session.js", "styles.css", "surface.wasm"):
-                staged = npm_out / "web" / name
-                assert staged.is_file() and staged.stat().st_size > 0, staged
+
             import json as _json
-            manifest = _json.loads((npm_out / "package.json").read_text(encoding="utf-8"))
-            assert "web/" in manifest["files"], manifest["files"]
+            import stat as _stat
+
+            root_dir = npm_out / "arahkan"
+            for name in ("index.html", "arahkan-host.js", "dashboard-session.js", "styles.css", "surface.wasm", "ui.wgsl"):
+                staged = root_dir / "web" / name
+                assert staged.is_file() and staged.stat().st_size > 0, staged
+            assert (root_dir / "cli.cjs").is_file()
+            assert (root_dir / "arahkan.toml.example").is_file()
+            assert not (root_dir / "native").exists(), "root npm package must not contain native/"
+            for path in root_dir.rglob("*"):
+                assert path.name not in ("arahkan-daemon", "arahkan-daemon.exe"), path
+
+            root_manifest = _json.loads((root_dir / "package.json").read_text(encoding="utf-8"))
+            assert root_manifest["name"] == "arahkan"
+            assert root_manifest["version"] == "0.1.0-preview.1"
+            assert root_manifest["files"] == ["cli.cjs", "web/", "arahkan.toml.example"], root_manifest["files"]
+            expected_platforms = {
+                "arahkan-linux-x64": (["linux"], ["x64"], "bin/arahkan-daemon", True),
+                "arahkan-darwin-arm64": (["darwin"], ["arm64"], "bin/arahkan-daemon", True),
+                "arahkan-win32-x64": (["win32"], ["x64"], "bin/arahkan-daemon.exe", False),
+            }
+            assert root_manifest["optionalDependencies"] == {
+                pkg: "0.1.0-preview.1" for pkg in expected_platforms
+            }, root_manifest["optionalDependencies"]
+
+            for pkg_name, (exp_os, exp_cpu, rel_bin, check_exec) in expected_platforms.items():
+                pkg_dir = npm_out / pkg_name
+                pkg_manifest = _json.loads((pkg_dir / "package.json").read_text(encoding="utf-8"))
+                assert pkg_manifest["name"] == pkg_name
+                assert pkg_manifest["version"] == "0.1.0-preview.1"
+                assert pkg_manifest["os"] == exp_os, pkg_manifest
+                assert pkg_manifest["cpu"] == exp_cpu, pkg_manifest
+                assert pkg_manifest["files"] == ["bin/"], pkg_manifest
+                staged_bin = pkg_dir / rel_bin
+                assert staged_bin.is_file() and staged_bin.stat().st_size > 0, staged_bin
+                if check_exec:
+                    assert staged_bin.stat().st_mode & _stat.S_IXUSR, staged_bin
+                assert (pkg_dir / "LICENSE").is_file()
+
+            # Checked-in npm manifests must stay synchronized with release-please manifest.
+            manifest_ver = _json.loads(
+                (ROOT / ".release-please-manifest.json").read_text(encoding="utf-8")
+            )["."]
+            checked_root = _json.loads(
+                (ROOT / "distribution/npm/package.json").read_text(encoding="utf-8")
+            )
+            assert checked_root["version"] == manifest_ver
+            assert checked_root["optionalDependencies"] == {
+                pkg: manifest_ver for pkg in expected_platforms
+            }
+            for pkg_name in expected_platforms:
+                checked_plat = _json.loads(
+                    (ROOT / "distribution/npm/packages" / pkg_name / "package.json").read_text(
+                        encoding="utf-8"
+                    )
+                )
+                assert checked_plat["version"] == manifest_ver
+
+            rp_config = _json.loads(
+                (ROOT / "release-please-config.json").read_text(encoding="utf-8")
+            )
+            extra_entries = {
+                (item["path"], item.get("jsonpath"))
+                for item in rp_config["packages"]["."]["extra-files"]
+            }
+            assert ("distribution/npm/package.json", "$.version") in extra_entries
+            for pkg_name in expected_platforms:
+                assert (
+                    "distribution/npm/package.json",
+                    f"$.optionalDependencies['{pkg_name}']",
+                ) in extra_entries
+                assert (
+                    f"distribution/npm/packages/{pkg_name}/package.json",
+                    "$.version",
+                ) in extra_entries
+
             cli = (ROOT / "distribution/npm/cli.cjs").read_text(encoding="utf-8")
-            assert "ARAHKAN_WEB_ROOT" in cli and '"web"' in cli
+            assert "require.resolve" in cli and "ARAHKAN_WEB_ROOT" in cli and '"web"' in cli
+
+            # Tarball verification must accept valid split tarballs and fail closed on
+            # native binaries in the root tarball or oversized root tarballs (>500 KiB).
+            def make_npm_tgz(src_dir: Path, dest_tgz: Path) -> None:
+                with tarfile.open(dest_tgz, "w:gz") as tf:
+                    for item in sorted(src_dir.rglob("*")):
+                        if item.is_file():
+                            tf.add(item, arcname=f"package/{item.relative_to(src_dir).as_posix()}")
+
+            tgz_dir = tmp / "npm-tgz"
+            tgz_dir.mkdir()
+            for pkg_name in ("arahkan", *expected_platforms):
+                make_npm_tgz(npm_out / pkg_name, tgz_dir / f"{pkg_name}-0.1.0-preview.1.tgz")
+            report = verify_npm.verify_tarballs(tgz_dir, "0.1.0-preview.1")
+            assert report["root_bytes"] < verify_npm.MAX_ROOT_TARBALL_BYTES
+
+            # Injecting a native ELF binary into the root tarball must fail closed.
+            bad_root_dir = tmp / "bad-root"
+            bad_root_dir.mkdir()
+            for item in (npm_out / "arahkan").rglob("*"):
+                rel = item.relative_to(npm_out / "arahkan")
+                dst = bad_root_dir / rel
+                if item.is_dir():
+                    dst.mkdir(parents=True, exist_ok=True)
+                else:
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    dst.write_bytes(item.read_bytes())
+            (bad_root_dir / "native").mkdir()
+            (bad_root_dir / "native" / "arahkan-daemon").write_bytes(synthetic_elf(16384))
+            bad_tgz_dir = tmp / "bad-tgz"
+            bad_tgz_dir.mkdir()
+            for pkg_name in expected_platforms:
+                (bad_tgz_dir / f"{pkg_name}-0.1.0-preview.1.tgz").write_bytes(
+                    (tgz_dir / f"{pkg_name}-0.1.0-preview.1.tgz").read_bytes()
+                )
+            make_npm_tgz(bad_root_dir, bad_tgz_dir / "arahkan-0.1.0-preview.1.tgz")
+            try:
+                verify_npm.verify_tarballs(bad_tgz_dir, "0.1.0-preview.1")
+            except ValueError as error:
+                assert "native" in str(error).lower() or "binary" in str(error).lower(), error
+            else:
+                raise AssertionError("root tarball carrying a native binary must fail verification")
+
+            # Oversized root tarball (>= 500 KiB) must fail closed.
+            big_tgz_dir = tmp / "big-tgz"
+            big_tgz_dir.mkdir()
+            for pkg_name in expected_platforms:
+                (big_tgz_dir / f"{pkg_name}-0.1.0-preview.1.tgz").write_bytes(
+                    (tgz_dir / f"{pkg_name}-0.1.0-preview.1.tgz").read_bytes()
+                )
+            big_root = tmp / "big-root"
+            big_root.mkdir()
+            for item in (npm_out / "arahkan").rglob("*"):
+                rel = item.relative_to(npm_out / "arahkan")
+                dst = big_root / rel
+                if item.is_dir():
+                    dst.mkdir(parents=True, exist_ok=True)
+                else:
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    dst.write_bytes(item.read_bytes())
+            import os as _os
+            (big_root / "web" / "padding.bin").write_bytes(_os.urandom(600 * 1024))
+            make_npm_tgz(big_root, big_tgz_dir / "arahkan-0.1.0-preview.1.tgz")
+            try:
+                verify_npm.verify_tarballs(big_tgz_dir, "0.1.0-preview.1")
+            except ValueError as error:
+                assert "500" in str(error) or "size" in str(error).lower(), error
+            else:
+                raise AssertionError("oversized root tarball must fail verification")
         finally:
             packaging.WEB_BUNDLE = old_packaging_bundle
             preview.WEB_BUNDLE = old_preview_bundle

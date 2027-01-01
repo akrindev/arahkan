@@ -13,8 +13,12 @@
   },
   "files": [
     "cli.cjs",
-    "native/",
     "web/",
     "arahkan.toml.example"
-  ]
+  ],
+  "optionalDependencies": {
+    "arahkan-linux-x64": "0.1.3",
+    "arahkan-darwin-arm64": "0.1.3",
+    "arahkan-win32-x64": "0.1.3"
+  }
 }
