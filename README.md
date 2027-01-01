@@ -38,8 +38,8 @@ Open [GitHub Releases](https://github.com/akrindev/arahkan/releases), select the
 
 | Platform | Download |
 | --- | --- |
-| Linux x64 (Ubuntu 26.04 LTS) | `arahkan-linux-x64.tar.gz` |
-| macOS 26 (Apple silicon) | `arahkan-macos-arm64.tar.gz` |
+| Linux x64 (Ubuntu 26.04 LTS) | `arahkan-linux-x64.tar.xz` |
+| macOS 26 (Apple silicon) | `arahkan-macos-arm64.tar.xz` |
 | Windows x64 | `arahkan-windows-x64.zip` |
 
 Each archive contains the executable and an `arahkan.toml.example` starter configuration. Release assets include `SHA256SUMS.txt` and GitHub build attestations. Merges to `main` publish numbered Gateway previews once the platform checks pass.

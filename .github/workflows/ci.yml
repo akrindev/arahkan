@@ -162,10 +162,10 @@ jobs:
           LC_ALL=C grep -aizvE -e '^(pkg/platform-shell-windows/|pkg/platform-android/|apps/android/|apps/web/|scripts/ci/check-(adr-guardrails\.sh|voice\.py)$|scripts/ci/test-guardrails\.sh$|\.githooks/)' -- "$CODE_FILE" > "$MACOS_FILE" 2>/dev/null || true
           LC_ALL=C grep -aizvE -e '^(pkg/platform-shell-macos/|pkg/platform-android/|apps/android/|apps/web/|scripts/ci/check-(adr-guardrails\.sh|voice\.py)$|scripts/ci/test-guardrails\.sh$|\.githooks/)' -- "$CODE_FILE" > "$WIN_FILE" 2>/dev/null || true
 
-          if match_scope "$MACOS_FILE" -e '^(workspace\.blood$|package\.lock$|pkg/|apps/|native/|distribution/npm/|scripts/build-tls-ffi\.(sh|ps1)$|\.github/(actions/(setup-blood|package-gateway)/|workflows/ci\.yml$)|scripts/ci/(smoke-daemon\.sh|gateway-preview\.py|report-binary-size\.py)$)'; then
+          if match_scope "$MACOS_FILE" -e '^(workspace\.blood$|package\.lock$|pkg/|apps/|native/|distribution/npm/|scripts/build-tls-ffi\.(sh|ps1)$|\.github/(actions/(setup-blood|package-gateway)/|workflows/ci\.yml$)|scripts/ci/(smoke-daemon\.sh|gateway-preview\.py|package-release\.py|report-binary-size\.py)$)'; then
             OUT_MACOS=true
           fi
-          if match_scope "$WIN_FILE" -e '^(\.gitattributes$|workspace\.blood$|package\.lock$|pkg/|apps/|native/|distribution/npm/|scripts/build-tls-ffi\.(sh|ps1)$|\.github/(actions/(setup-blood|package-gateway)/|workflows/ci\.yml$)|scripts/ci/(gateway-preview\.py|report-binary-size\.py)$)'; then
+          if match_scope "$WIN_FILE" -e '^(\.gitattributes$|workspace\.blood$|package\.lock$|pkg/|apps/|native/|distribution/npm/|scripts/build-tls-ffi\.(sh|ps1)$|\.github/(actions/(setup-blood|package-gateway)/|workflows/ci\.yml$)|scripts/ci/(gateway-preview|package-release|report-binary-size)\.py$)'; then
             OUT_WINDOWS=true
           fi
 
@@ -1023,7 +1023,7 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
-            gateway-preview/*.tar.gz
+            gateway-preview/*.tar.xz
             gateway-preview/*.zip
             gateway-preview/*.tgz
             gateway-preview/SHA256SUMS.txt
@@ -1051,7 +1051,7 @@ jobs:
           if gh release view "$tag" --repo "$repo" --json isDraft,targetCommitish,assets > "$details" 2>/dev/null; then
             if jq -e '.isDraft == false' "$details" >/dev/null; then
               [[ "$(gh api "repos/$repo/commits/$tag" --jq .sha)" == "$GITHUB_SHA" ]]
-              jq -e --arg npm_archive "$npm_archive" '([.assets[].name] | sort) == (["SHA256SUMS.txt","arahkan-linux-x64.tar.gz","arahkan-macos-arm64.tar.gz","arahkan-windows-x64.zip",$npm_archive] | sort)' "$details" >/dev/null
+              jq -e --arg npm_archive "$npm_archive" '([.assets[].name] | sort) == (["SHA256SUMS.txt","arahkan-linux-x64.tar.xz","arahkan-macos-arm64.tar.xz","arahkan-windows-x64.zip",$npm_archive] | sort)' "$details" >/dev/null
               echo "$tag is already published"
               exit 0
             fi
@@ -1063,7 +1063,7 @@ jobs:
           fi
 
           gh release upload "$tag" --repo "$repo" --clobber \
-            gateway-preview/*.tar.gz gateway-preview/*.zip "gateway-preview/$npm_archive" gateway-preview/SHA256SUMS.txt
+            gateway-preview/*.tar.xz gateway-preview/*.zip "gateway-preview/$npm_archive" gateway-preview/SHA256SUMS.txt
           gh release edit "$tag" --repo "$repo" --draft=false --latest=false
           [[ "$(gh api "repos/$repo/commits/$tag" --jq .sha)" == "$GITHUB_SHA" ]]
 
