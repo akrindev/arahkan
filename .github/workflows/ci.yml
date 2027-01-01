@@ -162,10 +162,10 @@ jobs:
           LC_ALL=C grep -aizvE -e '^(pkg/platform-shell-windows/|pkg/platform-android/|apps/android/|apps/web/|scripts/ci/check-(adr-guardrails\.sh|voice\.py)$|scripts/ci/test-guardrails\.sh$|\.githooks/)' -- "$CODE_FILE" > "$MACOS_FILE" 2>/dev/null || true
           LC_ALL=C grep -aizvE -e '^(pkg/platform-shell-macos/|pkg/platform-android/|apps/android/|apps/web/|scripts/ci/check-(adr-guardrails\.sh|voice\.py)$|scripts/ci/test-guardrails\.sh$|\.githooks/)' -- "$CODE_FILE" > "$WIN_FILE" 2>/dev/null || true
 
-          if match_scope "$MACOS_FILE" -e '^(workspace\.blood$|package\.lock$|pkg/|apps/|native/|distribution/npm/|scripts/build-tls-ffi\.(sh|ps1)$|\.github/(actions/(setup-blood|package-gateway)/|workflows/ci\.yml$)|scripts/ci/(smoke-daemon\.sh|gateway-preview\.py)$)'; then
+          if match_scope "$MACOS_FILE" -e '^(workspace\.blood$|package\.lock$|pkg/|apps/|native/|distribution/npm/|scripts/build-tls-ffi\.(sh|ps1)$|\.github/(actions/(setup-blood|package-gateway)/|workflows/ci\.yml$)|scripts/ci/(smoke-daemon\.sh|gateway-preview\.py|report-binary-size\.py)$)'; then
             OUT_MACOS=true
           fi
-          if match_scope "$WIN_FILE" -e '^(\.gitattributes$|workspace\.blood$|package\.lock$|pkg/|apps/|native/|distribution/npm/|scripts/build-tls-ffi\.(sh|ps1)$|\.github/(actions/(setup-blood|package-gateway)/|workflows/ci\.yml$)|scripts/ci/gateway-preview\.py$)'; then
+          if match_scope "$WIN_FILE" -e '^(\.gitattributes$|workspace\.blood$|package\.lock$|pkg/|apps/|native/|distribution/npm/|scripts/build-tls-ffi\.(sh|ps1)$|\.github/(actions/(setup-blood|package-gateway)/|workflows/ci\.yml$)|scripts/ci/(gateway-preview\.py|report-binary-size\.py)$)'; then
             OUT_WINDOWS=true
           fi
 
@@ -225,6 +225,9 @@ jobs:
 
       - name: Run release packaging and ELF alignment self-tests
         run: python3 scripts/ci/test-release-packaging.py
+
+      - name: Run binary size telemetry self-tests
+        run: python3 scripts/ci/test-binary-size.py
 
   web:
     name: Web WASM Dashboard (zero-import and ABI parity)
@@ -329,7 +332,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p target
-          blood build arahkan.desktop.main -o target/arahkan-desktop
+          blood build --opt z arahkan.desktop.main -o target/arahkan-desktop
           ver="$(./target/arahkan-desktop --version)"
           if [ -n "${ARAHKAN_PREVIEW_VERSION:-}" ]; then
             [ "$ver" = "arahkan-desktop ${ARAHKAN_PREVIEW_VERSION}" ]
@@ -337,6 +340,13 @@ jobs:
             [[ "$ver" == arahkan-desktop\ * ]]
           fi
           ./target/arahkan-desktop --headless-check
+
+      - name: Report Linux binary sizes and enforce budgets
+        run: |
+          python3 scripts/ci/report-binary-size.py \
+            --platform linux-x64 \
+            --binary arahkan-daemon=target/arahkan-daemon \
+            --binary arahkan-desktop=target/arahkan-desktop
 
       - name: Package Gateway preview
         if: env.ARAHKAN_PREVIEW_BUILD == 'true'
@@ -448,7 +458,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p target
-          blood build arahkan.desktop.main -o target/arahkan-desktop
+          blood build --opt z arahkan.desktop.main -o target/arahkan-desktop
           ver="$(./target/arahkan-desktop --version)"
           if [ -n "${ARAHKAN_PREVIEW_VERSION:-}" ]; then
             [ "$ver" = "arahkan-desktop ${ARAHKAN_PREVIEW_VERSION}" ]
@@ -456,6 +466,13 @@ jobs:
             [[ "$ver" == arahkan-desktop\ * ]]
           fi
           ./target/arahkan-desktop --headless-check
+
+      - name: Report macOS binary sizes and enforce budgets
+        run: |
+          python3 scripts/ci/report-binary-size.py \
+            --platform macos-arm64 \
+            --binary arahkan-daemon=target/arahkan-daemon \
+            --binary arahkan-desktop=target/arahkan-desktop
 
       - name: Package Gateway preview
         if: env.ARAHKAN_PREVIEW_BUILD == 'true'
@@ -611,7 +628,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force -Path "target" | Out-Null
-          blood build arahkan.daemon.main -o target/arahkan-daemon.exe
+          blood build --opt z arahkan.daemon.main -o target/arahkan-daemon.exe
           if ($LASTEXITCODE -ne 0) { throw "blood build failed ($LASTEXITCODE)" }
 
           $exe = (Resolve-Path "target/arahkan-daemon.exe").Path
@@ -696,7 +713,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force -Path "target" | Out-Null
-          blood build arahkan.desktop.main -o target/arahkan-desktop.exe
+          blood build --opt z arahkan.desktop.main -o target/arahkan-desktop.exe
           if ($LASTEXITCODE -ne 0) { throw "blood build arahkan.desktop.main failed ($LASTEXITCODE)" }
 
           $desktopExe = (Resolve-Path "target/arahkan-desktop.exe").Path
@@ -728,6 +745,15 @@ jobs:
 
           & $desktopExe --headless-check
           if ($LASTEXITCODE -ne 0) { throw "arahkan-desktop --headless-check failed ($LASTEXITCODE)" }
+
+      - name: Report Windows binary sizes and enforce budgets
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python scripts/ci/report-binary-size.py `
+            --platform windows-x64 `
+            --binary arahkan-daemon.exe=target/arahkan-daemon.exe `
+            --binary arahkan-desktop.exe=target/arahkan-desktop.exe
+          if ($LASTEXITCODE -ne 0) { throw "binary size check failed ($LASTEXITCODE)" }
 
       - name: Download verified Dashboard surface.wasm
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
