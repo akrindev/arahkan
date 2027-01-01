@@ -17,7 +17,8 @@ rustls-pki-types = "1"
 rustls-platform-verifier = "0.5"
 
 [profile.release]
+# Preserve unwind semantics so catch_unwind guards across the C ABI boundary remain sound.
 panic = "unwind"
-opt-level = 3
-lto = false
+opt-level = "z"
+lto = "fat"
 codegen-units = 1

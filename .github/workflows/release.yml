@@ -125,15 +125,21 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p target dist
-          blood build arahkan.daemon.main -o target/arahkan-daemon
+          blood build --opt z arahkan.daemon.main -o target/arahkan-daemon
           [[ "$(target/arahkan-daemon --version)" == "arahkan-daemon $RELEASE_VERSION" ]]
-          blood build arahkan.desktop.main -o target/arahkan-desktop
+          blood build --opt z arahkan.desktop.main -o target/arahkan-desktop
           [[ "$(target/arahkan-desktop --version)" == "arahkan-desktop $RELEASE_VERSION" ]]
-          python3 scripts/ci/package-release.py binary "$RELEASE_VERSION" linux-x64 target/arahkan-daemon dist --desktop target/arahkan-desktop
-          BLOOD_CPU=generic blood build arahkan.daemon.main -o target/arahkan-daemon-baseline
+          BLOOD_CPU=generic blood build --opt z arahkan.daemon.main -o target/arahkan-daemon-baseline
           [[ "$(target/arahkan-daemon-baseline --version)" == "arahkan-daemon $RELEASE_VERSION" ]]
-          BLOOD_CPU=generic blood build arahkan.desktop.main -o target/arahkan-desktop-baseline
+          BLOOD_CPU=generic blood build --opt z arahkan.desktop.main -o target/arahkan-desktop-baseline
           [[ "$(target/arahkan-desktop-baseline --version)" == "arahkan-desktop $RELEASE_VERSION" ]]
+          python3 scripts/ci/report-binary-size.py \
+            --platform linux-x64 \
+            --binary arahkan-daemon=target/arahkan-daemon \
+            --binary arahkan-desktop=target/arahkan-desktop \
+            --binary arahkan-daemon-baseline=target/arahkan-daemon-baseline \
+            --binary arahkan-desktop-baseline=target/arahkan-desktop-baseline
+          python3 scripts/ci/package-release.py binary "$RELEASE_VERSION" linux-x64 target/arahkan-daemon dist --desktop target/arahkan-desktop
           python3 scripts/ci/package-release.py binary "$RELEASE_VERSION" linux-x64-baseline target/arahkan-daemon-baseline dist --desktop target/arahkan-desktop-baseline
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -172,10 +178,14 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p target dist
-          blood build arahkan.daemon.main -o target/arahkan-daemon
+          blood build --opt z arahkan.daemon.main -o target/arahkan-daemon
           [[ "$(target/arahkan-daemon --version)" == "arahkan-daemon $RELEASE_VERSION" ]]
-          blood build arahkan.desktop.main -o target/arahkan-desktop
+          blood build --opt z arahkan.desktop.main -o target/arahkan-desktop
           [[ "$(target/arahkan-desktop --version)" == "arahkan-desktop $RELEASE_VERSION" ]]
+          python3 scripts/ci/report-binary-size.py \
+            --platform linux-arm64 \
+            --binary arahkan-daemon=target/arahkan-daemon \
+            --binary arahkan-desktop=target/arahkan-desktop
           python3 scripts/ci/package-release.py binary "$RELEASE_VERSION" linux-arm64 target/arahkan-daemon dist --desktop target/arahkan-desktop
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -282,7 +292,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p target dist
-          blood build arahkan.daemon.main --target "$BLOOD_TARGET" -o target/arahkan-daemon
+          blood build --opt z arahkan.daemon.main --target "$BLOOD_TARGET" -o target/arahkan-daemon
           file target/arahkan-daemon
           if readelf -l target/arahkan-daemon | grep -q INTERP; then
             echo "::error::musl binary has a PT_INTERP segment; expected a static binary"
@@ -293,6 +303,9 @@ jobs:
             exit 1
           fi
           [[ "$(target/arahkan-daemon --version)" == "arahkan-daemon $RELEASE_VERSION" ]]
+          python3 scripts/ci/report-binary-size.py \
+            --platform "$PLATFORM" \
+            --binary arahkan-daemon=target/arahkan-daemon
           python3 scripts/ci/package-release.py binary "$RELEASE_VERSION" "$PLATFORM" target/arahkan-daemon dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -332,10 +345,14 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p target dist
-          blood build arahkan.daemon.main -o target/arahkan-daemon
+          blood build --opt z arahkan.daemon.main -o target/arahkan-daemon
           [[ "$(target/arahkan-daemon --version)" == "arahkan-daemon $RELEASE_VERSION" ]]
-          blood build arahkan.desktop.main -o target/arahkan-desktop
+          blood build --opt z arahkan.desktop.main -o target/arahkan-desktop
           [[ "$(target/arahkan-desktop --version)" == "arahkan-desktop $RELEASE_VERSION" ]]
+          python3 scripts/ci/report-binary-size.py \
+            --platform macos-arm64 \
+            --binary arahkan-daemon=target/arahkan-daemon \
+            --binary arahkan-desktop=target/arahkan-desktop
           python3 scripts/ci/package-release.py macos "$RELEASE_VERSION" target/arahkan-daemon dist "$RUNNER_TEMP/macos-package" --desktop target/arahkan-desktop
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -419,18 +436,23 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force -Path "target", "dist" | Out-Null
-          blood build arahkan.daemon.main -o target/arahkan-daemon.exe
+          blood build --opt z arahkan.daemon.main -o target/arahkan-daemon.exe
           if ($LASTEXITCODE -ne 0) { throw "blood build failed ($LASTEXITCODE)" }
           $version = & target/arahkan-daemon.exe --version
           if ($LASTEXITCODE -ne 0 -or $version -ne "arahkan-daemon $env:RELEASE_VERSION") {
             throw "Unexpected daemon version: $version"
           }
-          blood build arahkan.desktop.main -o target/arahkan-desktop.exe
+          blood build --opt z arahkan.desktop.main -o target/arahkan-desktop.exe
           if ($LASTEXITCODE -ne 0) { throw "blood build desktop failed ($LASTEXITCODE)" }
           $desktopVersion = & target/arahkan-desktop.exe --version
           if ($LASTEXITCODE -ne 0 -or $desktopVersion -ne "arahkan-desktop $env:RELEASE_VERSION") {
             throw "Unexpected desktop version: $desktopVersion"
           }
+          python scripts/ci/report-binary-size.py `
+            --platform windows-x64 `
+            --binary arahkan-daemon.exe=target/arahkan-daemon.exe `
+            --binary arahkan-desktop.exe=target/arahkan-desktop.exe
+          if ($LASTEXITCODE -ne 0) { throw "binary size check failed ($LASTEXITCODE)" }
           python scripts/ci/package-release.py binary $env:RELEASE_VERSION windows-x64 target/arahkan-daemon.exe dist --desktop target/arahkan-desktop.exe
           if ($LASTEXITCODE -ne 0) { throw "portable zip packaging failed ($LASTEXITCODE)" }
       - name: Build WiX installer
