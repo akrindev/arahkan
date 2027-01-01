@@ -156,11 +156,7 @@ test "estimate_input_tokens covers system, messages, tools, tool calls, tool res
 
 test "estimate_input_tokens scales conservatively with long text prompts" {
     let chunk = "0123456789abcdef0123456789abcdef" // 32 bytes
-    let buf = std.bytes.Bytes.with_capacity(32 * 4000)
-    for _ in 0..4000 {
-        buf.push_str(chunk)
-    }
-    let big_text = buf.to_str() ?? ""
+    let big_text = std.text.repeat(chunk, 4000)
     assert big_text.len() == 128_000
     let req = CanonicalRequest {
         model: "test",

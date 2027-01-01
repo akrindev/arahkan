@@ -1,7 +1,6 @@
 namespace arahkan.protocol
 
-pub const IMAGE_TOKEN_ESTIMATE: u64 = 1024
-
+priv const IMAGE_TOKEN_ESTIMATE: u64 = 1024
 priv const BYTES_PER_TOKEN_DIVISOR: u64 = 3
 priv const MESSAGE_OVERHEAD_TOKENS: u64 = 4
 priv const TOOL_DEF_OVERHEAD_TOKENS: u64 = 8
@@ -77,19 +76,6 @@ pub fn estimate_input_tokens(req: CanonicalRequest) -> u64 {
     total
 }
 
-priv fn ascii_lowercase(raw: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(raw.len())
-    for i in 0..raw.len() {
-        let b = raw.byte(i)
-        if b >= 'A' && b <= 'Z' {
-            out.push_byte(b + 32u8)
-        } else {
-            out.push_byte(b)
-        }
-    }
-    out.to_str() ?? ""
-}
-
 priv struct ErrorPayloadFields {
     priv code: str
     priv err_type: str
@@ -97,7 +83,13 @@ priv struct ErrorPayloadFields {
     priv message: str
 }
 
-priv fn read_error_fields(err_obj: std.json.Cursor) -> Option<ErrorPayloadFields> {
+priv fn read_error_fields(root: std.json.Cursor) -> Option<ErrorPayloadFields> {
+    if !cur_is_object(root) {
+        return .None
+    }
+    let .Some(err_obj) = json_opt_field(root, "error") else {
+        return .None
+    }
     if !cur_is_object(err_obj) {
         return .None
     }
@@ -118,23 +110,14 @@ priv fn extract_error_fields(
     }
     let cur = std.json.Cursor.new(body)
     if cur_is_object(cur) {
-        let .Some(err_obj) = json_opt_field(cur, "error") else {
-            return .None
-        }
-        return read_error_fields(err_obj)
+        return read_error_fields(cur)
     }
     if dialect is .Gemini && cur_is_array(cur) {
         let it = cur
         let .Some(first) = cur_next_elem(mut it) else {
             return .None
         }
-        if !cur_is_object(first) {
-            return .None
-        }
-        let .Some(err_obj) = json_opt_field(first, "error") else {
-            return .None
-        }
-        return read_error_fields(err_obj)
+        return read_error_fields(first)
     }
     .None
 }
@@ -183,27 +166,28 @@ pub fn is_context_overflow_error(
                 || fields.err_type.eq_ignore_ascii_case("context_length_exceeded") {
                 return true
             }
-            if !fields.err_type.is_empty() && !fields.err_type.eq_ignore_ascii_case("invalid_request_error") {
+            if !fields.err_type.is_empty()
+                && !fields.err_type.eq_ignore_ascii_case("invalid_request_error")
+                && !fields.err_type.eq_ignore_ascii_case("badrequesterror") {
                 return false
             }
             if !fields.code.is_empty()
                 && !fields.code.eq_ignore_ascii_case("invalid_request_error")
-                && !fields.code.eq_ignore_ascii_case("bad_request") {
+                && !fields.code.eq_ignore_ascii_case("bad_request")
+                && fields.code != "400" {
                 return false
             }
-            message_indicates_context_overflow(ascii_lowercase(fields.message))
         }
         .AnthropicMessages => {
             if !fields.err_type.is_empty() && !fields.err_type.eq_ignore_ascii_case("invalid_request_error") {
                 return false
             }
-            message_indicates_context_overflow(ascii_lowercase(fields.message))
         }
         .Gemini => {
             if !fields.status.is_empty() && !fields.status.eq_ignore_ascii_case("INVALID_ARGUMENT") {
                 return false
             }
-            message_indicates_context_overflow(ascii_lowercase(fields.message))
         }
     }
+    message_indicates_context_overflow(std.text.ascii_lower_str(fields.message))
 }

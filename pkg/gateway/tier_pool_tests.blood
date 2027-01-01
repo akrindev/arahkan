@@ -358,14 +358,6 @@ tier_pools = ["free-pool", "paid-pool"]
     arahkan.domain.parse_config(raw)?
 }
 
-priv fn repeat_text(piece: str, times: u64) -> str {
-    let out = std.bytes.Bytes.with_capacity(piece.len() * times)
-    for _ in 0..times {
-        out.push_str(piece)
-    }
-    out.to_str() ?? ""
-}
-
 priv layer ContextOverflowVmSecrets: SecretStore {
     fn get(secret_ref: str) -> arahkan.domain.SecretBytes fails { SecretError } {
         memory_secret_lookup(
@@ -494,7 +486,7 @@ priv layer ContextOverflowVmTransport(sc: ContextOverflowVmScenario): UpstreamTr
 
 test "VM: large prompt skips 32k Target pre-dispatch and selects 200k Target directly" {
     let cfg = context_overflow_tier_pool_config("")?
-    let big_prompt = repeat_text("abcdefghij", 10_500) // 105,000 bytes -> ~35,000 estimated tokens > 32,000
+    let big_prompt = std.text.repeat("abcdefghij", 10_500) // 105,000 bytes -> ~35,000 estimated tokens > 32,000
     let req_body = r#"{"model":"smart","max_tokens":2048,"messages":[{"role":"user","content":""#
     req_body.push(big_prompt)
     req_body.push(r#""}]}"#)
@@ -509,7 +501,7 @@ test "VM: large prompt skips 32k Target pre-dispatch and selects 200k Target dir
         assert obs.model_id == "large-200k"
     }
 
-    // Saturating arithmetic on u64::MAX max_tokens must not trap and fails closed on free pool.
+    // Saturating arithmetic on std.u64.MAX max_tokens must not trap and fails closed on free pool.
     let overflow_req = r#"{"model":"smart","max_tokens":18446744073709551615,"messages":[{"role":"user","content":"hi"}]}"#
     provide { OAuthRuntime.Off, ContextOverflowVmSecrets, ContextOverflowVmTransport(.PreDispatchSkipSmall) } {
         let res = dispatch_request(cfg, .Post, "/v1/chat/completions", std.bytes.of_str(overflow_req).view_of())
@@ -641,7 +633,7 @@ test "VM: free-only Tier Pool with allow_paid_spillover=false refuses paid spill
     let cfg = free_only_small_vs_paid_large_config("")?
 
     // Pre-dispatch: large prompt exceeds free-32k; must fail closed without contacting paid-200k.
-    let big_prompt = repeat_text("abcdefghij", 10_500)
+    let big_prompt = std.text.repeat("abcdefghij", 10_500)
     let big_req = r#"{"model":"smart","messages":[{"role":"user","content":""#
     big_req.push(big_prompt)
     big_req.push(r#""}]}"#)
@@ -663,7 +655,11 @@ test "VM: free-only Tier Pool with allow_paid_spillover=false refuses paid spill
 @tag("native")
 test "Gateway context-overflow HTTP 400 fails over without tripping circuit breaker and respects allow_paid_spillover" {
     let cfg = context_overflow_tier_pool_config("")?
-    let rt = RouterRuntime.from_config(cfg)
+    let rt = RouterRuntime.new(cfg.default_profile, arahkan.router.CircuitBreakerConfig {
+        failure_threshold: 1,
+        cooldown_ms: 15_000,
+        max_cooldown_ms: 300_000,
+    })
     let rt_inspect = RouterRuntime.share(rt)
     defer RouterRuntime.release(move rt_inspect)
 
@@ -688,35 +684,39 @@ test "Gateway context-overflow HTTP 400 fails over without tripping circuit brea
         )
         assert r0.status == 200
 
-        // Next request: small-32k returns HTTP 400 context overflow -> skips sibling-32k -> succeeds on large-200k.
+        // Repeat HTTP 400 context overflow twice with failure_threshold = 1 to prove no failure counter increments.
         std.sys.Clock.Test.set_step(std.time.millis(5))
-        UpstreamTransportCtrl.push_auth_response(
-            .Bearer, "sk-free",
-            UpstreamResponseHead { status: 400, content_type: "application/json", headers: [] },
-            [std.bytes.of_str(r#"{"error":{"message":"This model's maximum context length is 32000 tokens.","type":"invalid_request_error","code":"context_length_exceeded"}}"#)],
-        )
-        UpstreamTransportCtrl.push_auth_response(
-            .Bearer, "sk-free",
-            UpstreamResponseHead { status: 200, content_type: "application/json", headers: [] },
-            [std.bytes.of_str(r#"{"id":"cmpl-big","choices":[]}"#)],
-        )
-        let r1 = http.call_exchange(
-            http.TestReq.post("/v1/chat/completions")
-                .body_json(r#"{"model":"smart","messages":[{"role":"user","content":"short"}]}"#),
-        )
-        assert r1.status == 200
-        assert (r1.header("x-arahkan-warnings") ?? "").contains("context_overflow")
+        for _ in 0..2 {
+            UpstreamTransportCtrl.push_auth_response(
+                .Bearer, "sk-free",
+                UpstreamResponseHead { status: 400, content_type: "application/json", headers: [] },
+                [std.bytes.of_str(r#"{"error":{"message":"This model's maximum context length is 32000 tokens.","type":"invalid_request_error","code":"context_length_exceeded"}}"#)],
+            )
+            UpstreamTransportCtrl.push_auth_response(
+                .Bearer, "sk-free",
+                UpstreamResponseHead { status: 200, content_type: "application/json", headers: [] },
+                [std.bytes.of_str(r#"{"id":"cmpl-big","choices":[]}"#)],
+            )
+            let r1 = http.call_exchange(
+                http.TestReq.post("/v1/chat/completions")
+                    .body_json(r#"{"model":"smart","messages":[{"role":"user","content":"short"}]}"#),
+            )
+            assert r1.status == 200
+            assert (r1.header("x-arahkan-warnings") ?? "").contains("context_overflow")
+        }
 
-        // Circuit breakers for Provider, Account, and Target remain Closed.
+        // Circuit breakers for Provider, Account, and Target remain Closed despite failure_threshold = 1.
         let now_ms = std.sys.Clock.Test.reading() / 1_000_000
         assert rt_inspect.circuit_snapshot(.Provider, "custom", now_ms) == .Closed
         assert rt_inspect.circuit_snapshot(.Account, "free-acct", now_ms) == .Closed
         assert rt_inspect.circuit_snapshot(.Target, "free-acct:small-32k", now_ms) == .Closed
 
         let sent1 = UpstreamTransportCtrl.recorded_requests()
-        assert sent1.len() == 3
+        assert sent1.len() == 5
         assert (std.text.from_utf8_slice(sent1[1].body) ?? "").contains(r#""model":"small-32k""#)
         assert (std.text.from_utf8_slice(sent1[2].body) ?? "").contains(r#""model":"large-200k""#)
+        assert (std.text.from_utf8_slice(sent1[3].body) ?? "").contains(r#""model":"small-32k""#)
+        assert (std.text.from_utf8_slice(sent1[4].body) ?? "").contains(r#""model":"large-200k""#)
 
         // Subsequent small request still dispatches to small-32k because its circuit was not tripped.
         UpstreamTransportCtrl.push_auth_response(
@@ -730,8 +730,8 @@ test "Gateway context-overflow HTTP 400 fails over without tripping circuit brea
         )
         assert r2.status == 200
         let sent2 = UpstreamTransportCtrl.recorded_requests()
-        assert sent2.len() == 4
-        assert (std.text.from_utf8_slice(sent2[3].body) ?? "").contains(r#""model":"small-32k""#)
+        assert sent2.len() == 6
+        assert (std.text.from_utf8_slice(sent2[5].body) ?? "").contains(r#""model":"small-32k""#)
     }
 
     // With allow_paid_spillover = true, context overflow on free-32k spills over to paid-200k cleanly.

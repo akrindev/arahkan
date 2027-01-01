@@ -647,18 +647,87 @@ priv fn handle_openai_models(config: arahkan.domain.GatewayConfig, method: http.
     }
 }
 
+pub struct ContextOverflowState {
+    priv floor: Option<u64> = .None
+    priv warnings: Vec<arahkan.domain.DiagnosticWarning> = []
+    priv overflowed_targets: Set<str> = Set.new<str>()
+    priv fallback_catalog: Option<Map<str, Vec<arahkan.domain.RoutingModel>>> = .None
+}
+
+priv fn lookup_catalog_max_context(
+    catalog: Map<str, Vec<arahkan.domain.RoutingModel>>,
+    provider_id: str,
+    model_id: str,
+) -> u64 {
+    let .Some(models) = catalog.get_view(provider_id) else { return 0 }
+    for m in models {
+        if m.id == model_id {
+            return m.max_context_tokens
+        }
+    }
+    0
+}
+
+priv fn ContextOverflowState.max_context_of(
+    st: ContextOverflowState,
+    target: arahkan.router.ResolvedTarget,
+) -> u64 {
+    if target.max_context_tokens > 0 {
+        return target.max_context_tokens
+    }
+    if st.fallback_catalog is .Some(cat) {
+        return lookup_catalog_max_context(cat, target.provider_id, target.model_id)
+    }
+    0
+}
+
+pub fn ContextOverflowState.should_skip(
+    st: ContextOverflowState,
+    target: arahkan.router.ResolvedTarget,
+) -> bool {
+    let .Some(min_known) = st.floor else { return false }
+    let key = arahkan.router.metrics_key(target.account_id, target.model_id)
+    if st.overflowed_targets.contains(key) {
+        return true
+    }
+    let max_ctx = st.max_context_of(target)
+    max_ctx > 0 && max_ctx <= min_known
+}
+
+priv fn ContextOverflowState.record_overflow(
+    mut st: ContextOverflowState,
+    failed: arahkan.router.ResolvedTarget,
+) {
+    let failed_max_ctx = st.max_context_of(failed)
+    st.floor = .Some(std.num.max(st.floor ?? 0, failed_max_ctx))
+    let _ = st.overflowed_targets.insert(arahkan.router.metrics_key(failed.account_id, failed.model_id))
+    let reason = if failed_max_ctx > 0 {
+        "failed over from ${failed.provider_id}/${failed.model_id} (max_context_tokens=${failed_max_ctx}) after HTTP 400 context overflow"
+    } else {
+        "failed over from ${failed.provider_id}/${failed.model_id} after HTTP 400 context overflow"
+    }
+    st.warnings.push(arahkan.domain.DiagnosticWarning {
+        field: "context_overflow",
+        source_dialect: failed.dialect,
+        target_dialect: failed.dialect,
+        reason: move reason,
+    })
+}
+
 priv linear enum TargetAttempt {
     Buffered {
         result: DispatchResult
         failure: Option<arahkan.router.FailureKind>
     }
     Streaming(ActiveSseStream)
+    ContextOverflow {
+        response: http.Response
+    }
     PreFirstByteFailure {
         response: http.Response
         failure: Option<arahkan.router.FailureKind>
         status: u16 = 0
         resp_headers: Vec<arahkan.domain.HeaderPair> = []
-        context_overflow: bool = false
     }
 }
 
@@ -1046,17 +1115,13 @@ priv fn attempt_target(
                 }
                 if status == 400 && arahkan.protocol.is_context_overflow_error(target.dialect, status, drained.body.view_of()) {
                     let final_headers = build_client_header_pairs(resp_headers, false, warnings)
-                    return .PreFirstByteFailure {
+                    return .ContextOverflow {
                         response: http.Response {
                             status,
                             content_type,
                             headers: format_header_lines(final_headers),
                             body: .Bytes(move drained.body),
                         },
-                        failure: .None,
-                        status,
-                        resp_headers,
-                        context_overflow: true,
                     }
                 }
                 let fkind = classify_http_failure(status, resp_headers)
@@ -1227,25 +1292,24 @@ priv fn handle_inference_stateless(
     }
     let last_failure: Option<http.Response> = .None
     let rate_limited = Set.new<str>()
-    let failed_healthy_targets = Set.new<str>()
+    let prior_failed_targets: Vec<arahkan.router.ResolvedTarget> = []
     let prior_tier: Option<arahkan.domain.BillingTier> = .None
     let retry_at: Option<u64> = .None
-    let overflow_floor: Option<u64> = .None
-    let overflow_warnings: Vec<arahkan.domain.DiagnosticWarning> = []
-    let fallback_catalog: Option<Map<str, Vec<arahkan.domain.RoutingModel>>> = .None
+    let overflow = ContextOverflowState {}
     for target in move targets {
         let account_id = target.account_id.clone()
-        let target_key = arahkan.router.metrics_key(target.account_id, target.model_id)
         if from_pools && prior_tier.is_some() && prior_tier != .Some(target.tier) {
-            if !failed_healthy_targets.is_empty() { break }
-            failed_healthy_targets = Set.new<str>()
+            let earlier_target_healthy = for failed in prior_failed_targets {
+                if !rate_limited.contains(failed.account_id) && !overflow.should_skip(failed) {
+                    break true
+                }
+            } else { false }
+            if earlier_target_healthy { break }
+            prior_failed_targets.clear()
         }
         prior_tier = .Some(target.tier)
         if from_pools && rate_limited.contains(account_id) { continue }
-        if overflow_floor.is_some() {
-            let max_ctx = target_max_context_tokens(target, fallback_catalog)
-            if !target_exceeds_overflow_floor(max_ctx, overflow_floor) { continue }
-        }
+        if overflow.should_skip(target) { continue }
         match attempt_target(
             target.clone(),
             client_dialect,
@@ -1255,24 +1319,24 @@ priv fn handle_inference_stateless(
             connect_timeout_ms,
             idle_timeout_ms,
             0,
-            overflow_warnings,
+            overflow.warnings,
         ) {
             .Buffered { result, .. } => return .Buffered(result)
             .Streaming(active) => return .Streaming(move active)
-            .PreFirstByteFailure { response, status, resp_headers, context_overflow, .. } => {
-                if context_overflow {
-                    if !from_pools && fallback_catalog.is_none() {
-                        fallback_catalog = .Some(default_tier_pool_catalog(config))
-                    }
-                    let failed_max_ctx = target_max_context_tokens(target, fallback_catalog)
-                    overflow_floor = .Some(std.num.max(overflow_floor ?? 0u64, failed_max_ctx))
-                    overflow_warnings.push(context_overflow_warning(target, failed_max_ctx, client_dialect))
-                } else if from_pools && status == 429 {
-                    let delay = parse_retry_after_ms(resp_headers) ?? 30_000u64
+            .ContextOverflow { response } => {
+                if !from_pools && overflow.fallback_catalog.is_none() {
+                    overflow.fallback_catalog = .Some(default_tier_pool_catalog(config))
+                }
+                overflow.record_overflow(target)
+                last_failure = .Some(move response)
+            }
+            .PreFirstByteFailure { response, status, resp_headers, .. } => {
+                if from_pools && status == 429 {
+                    let delay = parse_retry_after_ms(resp_headers) ?? 30_000
                     if delay > 0 { let _ = rate_limited.insert(account_id.clone()) }
                     retry_at = earlier_retry(retry_at, .Some(delay))
                 } else if from_pools {
-                    let _ = failed_healthy_targets.insert(move target_key)
+                    prior_failed_targets.push(target.clone())
                 }
                 last_failure = .Some(move response)
             }
@@ -1360,22 +1424,16 @@ priv fn handle_inference_with_runtime(
     let retry_at: Option<u64> = .None
     let prior_tier: Option<arahkan.domain.BillingTier> = .None
     let prior_pool_targets: Vec<arahkan.router.ResolvedTarget> = []
-    let overflow_floor: Option<u64> = .None
-    let overflow_warnings: Vec<arahkan.domain.DiagnosticWarning> = []
-    let overflowed_targets = Set.new<str>()
-    let fallback_catalog: Option<Map<str, Vec<arahkan.domain.RoutingModel>>> = .None
+    let overflow = ContextOverflowState {}
     for target in move targets {
         let attempt_ms = QuotaRuntime.current_wall_ms(now_ms)
         if from_pools && prior_tier.is_some() && prior_tier != .Some(target.tier) {
-            if any_pool_target_still_healthy(rt, prior_pool_targets, attempt_ms, overflow_floor, overflowed_targets) { break }
+            if any_pool_target_still_healthy(rt, prior_pool_targets, attempt_ms, overflow) { break }
             prior_pool_targets.clear()
         }
         prior_tier = .Some(target.tier)
         if from_pools { prior_pool_targets.push(target.clone()) }
-        if overflow_floor.is_some() {
-            let max_ctx = target_max_context_tokens(target, fallback_catalog)
-            if !target_exceeds_overflow_floor(max_ctx, overflow_floor) { continue }
-        }
+        if overflow.should_skip(target) { continue }
         if target.oauth && OAuthRuntime.needs_reauth(target.account_id) { continue }
         match QuotaRuntime.check_budget_before_dispatch(target.account_id, now_ms) {
             .GlobalHardCapped => {
@@ -1412,7 +1470,7 @@ priv fn handle_inference_with_runtime(
             connect_timeout_ms,
             idle_timeout_ms,
             attempt_ms,
-            overflow_warnings,
+            overflow.warnings,
         )
         let end_ms = QuotaRuntime.current_wall_ms(attempt_ms)
         let latency_ms = end_ms.saturating_sub(attempt_ms)
@@ -1435,17 +1493,16 @@ priv fn handle_inference_with_runtime(
                 rt.record_success(target.provider_id, target.account_id, target.model_id, latency_ms, end_ms)
                 return .Streaming(move active)
             }
-            .PreFirstByteFailure { response, failure, status, resp_headers, context_overflow } => {
-                if context_overflow {
-                    rt.release_probe(target.provider_id, target.account_id, target.model_id)
-                    if !from_pools && fallback_catalog.is_none() {
-                        fallback_catalog = .Some(QuotaRuntime.tier_pool_catalog(config))
-                    }
-                    let failed_max_ctx = target_max_context_tokens(target, fallback_catalog)
-                    overflow_floor = .Some(std.num.max(overflow_floor ?? 0u64, failed_max_ctx))
-                    let _ = overflowed_targets.insert(arahkan.router.metrics_key(target.account_id, target.model_id))
-                    overflow_warnings.push(context_overflow_warning(target, failed_max_ctx, client_dialect))
-                } else if status == 429 {
+            .ContextOverflow { response } => {
+                rt.release_probe(target.provider_id, target.account_id, target.model_id)
+                if !from_pools && overflow.fallback_catalog.is_none() {
+                    overflow.fallback_catalog = .Some(QuotaRuntime.tier_pool_catalog(config))
+                }
+                overflow.record_overflow(target)
+                last_failure = .Some(move response)
+            }
+            .PreFirstByteFailure { response, failure, status, resp_headers } => {
+                if status == 429 {
                     let quota = QuotaRuntime.observe_rate_limit(target.provider_id, target.account_id, target.model_id, resp_headers, end_ms)
                     let delay: Option<u64> = match parse_retry_after_ms(resp_headers, .Some(end_ms)) {
                         .Some(ms) => .Some(ms)

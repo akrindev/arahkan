@@ -127,67 +127,14 @@ priv fn pool_retry_at(
     active
 }
 
-priv fn lookup_catalog_max_context(
-    catalog: Map<str, Vec<arahkan.domain.RoutingModel>>,
-    provider_id: str,
-    model_id: str,
-) -> u64 {
-    let .Some(models) = catalog.get_view(provider_id) else { return 0u64 }
-    for m in models {
-        if m.id == model_id {
-            return m.max_context_tokens
-        }
-    }
-    0u64
-}
-
-priv fn target_max_context_tokens(
-    target: arahkan.router.ResolvedTarget,
-    catalog: Option<Map<str, Vec<arahkan.domain.RoutingModel>>>,
-) -> u64 {
-    if target.max_context_tokens > 0 {
-        return target.max_context_tokens
-    }
-    if catalog is .Some(cat) {
-        return lookup_catalog_max_context(cat, target.provider_id, target.model_id)
-    }
-    0u64
-}
-
-priv fn target_exceeds_overflow_floor(max_context_tokens: u64, floor: Option<u64>) -> bool {
-    let .Some(min_known) = floor else { return true }
-    max_context_tokens == 0 || max_context_tokens > min_known
-}
-
-priv fn context_overflow_warning(
-    failed: arahkan.router.ResolvedTarget,
-    failed_max_context: u64,
-    client_dialect: arahkan.domain.Dialect,
-) -> arahkan.domain.DiagnosticWarning {
-    let reason = if failed_max_context > 0 {
-        "failed over from ${failed.provider_id}/${failed.model_id} (max_context_tokens=${failed_max_context}) after HTTP 400 context overflow"
-    } else {
-        "failed over from ${failed.provider_id}/${failed.model_id} after HTTP 400 context overflow"
-    }
-    arahkan.domain.DiagnosticWarning {
-        field: "context_overflow",
-        source_dialect: failed.dialect,
-        target_dialect: client_dialect,
-        reason: move reason,
-    }
-}
-
 priv fn any_pool_target_still_healthy(
     rt: RouterRuntime,
     targets: [arahkan.router.ResolvedTarget],
     now_ms: u64,
-    overflow_floor: Option<u64>,
-    overflowed_targets: Set<str>,
+    overflow: ContextOverflowState,
 ) -> bool needs { QuotaRuntime, OAuthRuntime } {
     for target in targets {
-        let key = arahkan.router.metrics_key(target.account_id, target.model_id)
-        if overflowed_targets.contains(key)
-            || !target_exceeds_overflow_floor(target.max_context_tokens, overflow_floor) {
+        if overflow.should_skip(target) {
             continue
         }
         if rt.can_attempt(target, now_ms)

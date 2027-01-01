@@ -40,7 +40,7 @@ priv fn provider_model_max_context(provider: arahkan.domain.ProviderConfig, mode
             return m.max_context_tokens
         }
     }
-    0u64
+    0
 }
 
 priv fn resolved_target(
