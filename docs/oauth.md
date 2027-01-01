@@ -61,6 +61,6 @@ Account status changes appear on the Control Plane event stream. The snapshot's 
 
 ## Use a Provider with an API key
 
-An account can reference `openai`, `anthropic`, or `gemini` without a local Provider entry. Set the account's `secret_ref` to its API key reference and omit `[accounts.oauth]`. The Gateway supplies the endpoint and the correct API key header.
+An account can reference any built-in Provider (`openai`, `anthropic`, `gemini`, `openrouter`, `groq`, `deepseek`, `mistral`, `xai`, `together`, `fireworks`, `ollama`, or `lmstudio`) without a local Provider entry. For cloud Providers, set the account's `secret_ref` to its API key reference and omit `[accounts.oauth]`; the Gateway supplies the official HTTPS endpoint and API key header. Loopback Providers (`ollama`, `lmstudio`) default to `http://127.0.0.1`, `auth_kind = "none"`, and `tier = "local"`. See [Built-in Providers](providers.md) for the full catalog.
 
 Declare a custom endpoint under `[[providers]]` with an ID, dialect, `base_url`, and optional `auth_kind`. Local `models` and `quota_headers` override the Limit Feed metadata for that Provider. The supported quota-header settings are `openai`, `anthropic`, and `none`.

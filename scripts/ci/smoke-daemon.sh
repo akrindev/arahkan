@@ -10,7 +10,7 @@ if [[ ! "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] || (( PORT > 65535 )); then
 fi
 
 mkdir -p "$(dirname "$BIN")"
-blood build arahkan.daemon.main -o "$BIN"
+blood build --opt z arahkan.daemon.main -o "$BIN"
 
 SMOKE_DIR=$(mktemp -d "${RUNNER_TEMP:-/tmp}/arahkan-smoke.XXXXXX")
 CONFIG="${SMOKE_DIR}/arahkan.toml"

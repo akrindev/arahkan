@@ -7,8 +7,8 @@ timestamps and modes so identical inputs produce identical bytes.
 """
 
 import argparse
-import gzip
 import hashlib
+import lzma
 from pathlib import Path
 import re
 import shutil
@@ -19,6 +19,8 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 VERSION_RE = re.compile(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?")
+XZ_PRESET = 6
+ZIP_DEFLATE_LEVEL = 9
 PLATFORMS = {
     "linux-x64",
     "linux-x64-baseline",
@@ -84,15 +86,21 @@ def require_file(path: Path, label: str) -> Path:
     return path
 
 
-def write_tar_gz(archive: Path, files: list[tuple[str, Path, int]]) -> None:
+def write_tar_xz(archive: Path, files: list[tuple[str, Path, int]]) -> None:
     archive.parent.mkdir(parents=True, exist_ok=True)
     with archive.open("wb") as raw:
-        with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=6) as compressed:
+        with lzma.LZMAFile(
+            raw, mode="wb", format=lzma.FORMAT_XZ, preset=XZ_PRESET
+        ) as compressed:
             with tarfile.open(fileobj=compressed, mode="w") as bundle:
                 for name, path, mode in files:
                     entry = tarfile.TarInfo(name)
                     entry.mode = mode
                     entry.mtime = 0
+                    entry.uid = 0
+                    entry.gid = 0
+                    entry.uname = ""
+                    entry.gname = ""
                     entry.size = path.stat().st_size
                     with path.open("rb") as content:
                         bundle.addfile(entry, content)
@@ -104,8 +112,14 @@ def write_zip(archive: Path, files: list[tuple[str, Path, int]]) -> None:
     with zipfile.ZipFile(archive, "w") as bundle:
         for name, path, mode in files:
             entry = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
-            entry.external_attr = mode << 16
-            bundle.writestr(entry, path.read_bytes(), zipfile.ZIP_DEFLATED, compresslevel=6)
+            entry.create_system = 3
+            entry.external_attr = (mode & 0xFFFF) << 16
+            bundle.writestr(
+                entry,
+                path.read_bytes(),
+                zipfile.ZIP_DEFLATED,
+                compresslevel=ZIP_DEFLATE_LEVEL,
+            )
     write_sidecar(archive)
 
 
@@ -155,15 +169,45 @@ def package_binary(
     if platform not in PLATFORMS:
         raise ValueError(f"unknown release platform {platform!r}")
     windows = platform == "windows-x64"
-    suffix = "zip" if windows else "tar.gz"
+    suffix = "zip" if windows else "tar.xz"
     archive = output / f"arahkan-{version}-{platform}.{suffix}"
     files = daemon_files(binary, windows, desktop=desktop)
     if windows:
         write_zip(archive, files)
     else:
-        write_tar_gz(archive, files)
+        write_tar_xz(archive, files)
     print(archive.name)
     return archive
+
+
+def verify_macos_dmg(dmg: Path, mount_point: Path) -> None:
+    """Verifies a macOS disk image, mounts it read-only, and checks Arahkan.app."""
+    subprocess.run(["hdiutil", "verify", str(dmg)], check=True)
+    mount_point.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            "hdiutil",
+            "attach",
+            "-nobrowse",
+            "-readonly",
+            "-mountpoint",
+            str(mount_point),
+            str(dmg),
+        ],
+        check=True,
+    )
+    try:
+        mounted_app = mount_point / "Arahkan.app"
+        if not mounted_app.is_dir():
+            raise ValueError(f"mounted disk image is missing {mounted_app}")
+        subprocess.run(
+            ["codesign", "--verify", "--deep", "--strict", str(mounted_app)],
+            check=True,
+        )
+    finally:
+        detach = subprocess.run(["hdiutil", "detach", str(mount_point)], check=False)
+        if detach.returncode != 0:
+            subprocess.run(["hdiutil", "detach", "-force", str(mount_point)], check=True)
 
 
 def package_macos_app(
@@ -203,9 +247,10 @@ def package_macos_app(
     shutil.copytree(app, staging / "Arahkan.app", symlinks=True)
     subprocess.run(
         ["hdiutil", "create", "-volname", "Arahkan", "-srcfolder", str(staging),
-         "-ov", "-format", "UDZO", str(dmg)],
+         "-ov", "-format", "ULMO", str(dmg)],
         check=True,
     )
+    verify_macos_dmg(dmg, work / "dmg-mount")
     write_sidecar(dmg)
     cli = package_binary(version, "macos-arm64", binary, output, desktop=desktop)
     print(dmg.name)
@@ -225,13 +270,16 @@ def package_web(version: str, bundle_dir: Path, output: Path) -> Path:
         raise ValueError(
             f"standalone Web bundle is missing {missing} under {bundle_dir}"
         )
-    files = [
-        (path.relative_to(bundle_dir).as_posix(), path, 0o644)
-        for path in sorted(bundle_dir.rglob("*"))
-        if path.is_file()
-    ]
-    archive = output / f"arahkan-{version}-web.tar.gz"
-    write_tar_gz(archive, files)
+    files = sorted(
+        (
+            (path.relative_to(bundle_dir).as_posix(), path, 0o644)
+            for path in bundle_dir.rglob("*")
+            if path.is_file()
+        ),
+        key=lambda item: item[0],
+    )
+    archive = output / f"arahkan-{version}-web.tar.xz"
+    write_tar_xz(archive, files)
     print(archive.name)
     return archive
 

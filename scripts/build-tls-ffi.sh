@@ -23,7 +23,7 @@ if [[ -n "${TARGET}" ]]; then
   BUILT_LIB="${REPO_ROOT}/native/arahkan-tls-ffi/target/${TARGET}/release/libarahkan_tls_ffi.a"
 fi
 
-AWS_LC_SYS_CMAKE_BUILDER=0 cargo "${CARGO_ARGS[@]}"
+AWS_LC_SYS_CMAKE_BUILDER=0 AWS_LC_SYS_SMALL=1 cargo "${CARGO_ARGS[@]}"
 
 mkdir -p "${OUT_DIR}"
 cp "${BUILT_LIB}" "${OUT_LIB}"
