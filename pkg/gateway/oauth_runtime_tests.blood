@@ -236,7 +236,7 @@ test "OAuth inference retries one 401 and publishes a redacted event when a late
     provide { std.sys.MemFs,
         std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(), OAuthRuntime.Live(config), OAuthLogin.Off,
         arahkan.ledger.QuotaStore.Memory(), WidgetSnapshotSink.Memory(), http.SseHub.None,
-        QuotaRuntime.Live(config, move rt_q, feed), ControlPlane.Off, GatewayExchangeWithRuntime(config, move rt, false),
+        QuotaRuntime.Live(config, move rt_q, feed), ControlPlane.Off, ControlCrypto.Off, GatewayExchangeWithRuntime(config, move rt, false),
     } {
         std.sys.Clock.Test.set_step(std.time.nanos(0))
         seed_primary_oauth(wall_ms() + 3_600_000)?
@@ -298,7 +298,7 @@ test "OAuth status changes update queued quota deltas while retaining quota obse
     provide { std.sys.MemFs,
         std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(), OAuthRuntime.Live(config), OAuthLogin.Off,
         arahkan.ledger.QuotaStore.Memory(), WidgetSnapshotSink.Memory(), http.SseHub.None,
-        QuotaRuntime.Live(config, move rt_q, feed), ControlPlane.Off, GatewayExchangeWithRuntime(config, move rt, false),
+        QuotaRuntime.Live(config, move rt_q, feed), ControlPlane.Off, ControlCrypto.Off, GatewayExchangeWithRuntime(config, move rt, false),
     } {
         std.sys.Clock.Test.set_step(std.time.nanos(0))
         let start = wall_ms()

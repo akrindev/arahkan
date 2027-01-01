@@ -175,6 +175,7 @@ pub struct GatewayConfig {
     pub custom_ca_bundle: Option<str> = .None
     pub control_secret_ref: Option<str> = .None
     pub inference_secret_ref: Option<str> = .None
+    pub client_api_keys: Vec<ClientApiKey> = []
     pub tls_cert_path: Option<str> = .None
     pub tls_key_path: Option<str> = .None
     pub privacy_mode: bool = false
@@ -419,17 +420,18 @@ pub fn headless_config_error(config: GatewayConfig, vault_configured: bool) -> O
     let .Some(control_ref) = config.control_secret_ref else {
         return .Some("headless mode requires gateway.control_secret_ref for admin authentication")
     }
-    let .Some(inference_ref) = config.inference_secret_ref else {
-        return .Some("headless mode requires gateway.inference_secret_ref for inference authentication")
-    }
-    if control_ref.trim_view() == inference_ref.trim_view() {
-        return .Some("gateway.control_secret_ref and gateway.inference_secret_ref must differ")
-    }
     if headless_ref_error(control_ref, vault_configured, "gateway.control_secret_ref") is .Some(msg) {
         return .Some(msg)
     }
-    if headless_ref_error(inference_ref, vault_configured, "gateway.inference_secret_ref") is .Some(msg) {
-        return .Some(msg)
+    if config.inference_secret_ref is .Some(inference_ref) {
+        if control_ref.trim_view() == inference_ref.trim_view() {
+            return .Some("gateway.control_secret_ref and gateway.inference_secret_ref must differ")
+        }
+        if headless_ref_error(inference_ref, vault_configured, "gateway.inference_secret_ref") is .Some(msg) {
+            return .Some(msg)
+        }
+    } else if !has_enabled_client_key(config.client_api_keys.view_of()) {
+        return .Some("headless mode requires gateway.inference_secret_ref or an enabled Client API Key")
     }
     for account in config.accounts {
         if !account.enabled { continue }
@@ -1255,7 +1257,7 @@ pub fn parse_config(text: str) -> GatewayConfig fails { ConfigError } {
             fail ConfigError { path: "arahkan.toml", message: msg, line, col }
         }
     }
-    reject_unknown_keys(doc, ["gateway", "control_plane", "providers", "accounts", "routes", "budgets", "limit_overrides", "tier_pools", "route_profiles"], "")?
+    reject_unknown_keys(doc, ["gateway", "control_plane", "providers", "accounts", "routes", "budgets", "limit_overrides", "tier_pools", "route_profiles", "client_api_keys"], "")?
     let host = DEFAULT_BIND_HOST.clone()
     let port: u16 = DEFAULT_BIND_PORT
     let default_profile: RouteProfile = .Balanced
@@ -1409,6 +1411,7 @@ pub fn parse_config(text: str) -> GatewayConfig fails { ConfigError } {
         custom_ca_bundle,
         control_secret_ref,
         inference_secret_ref,
+        client_api_keys: parse_client_api_keys(doc)?,
         tls_cert_path,
         tls_key_path,
         privacy_mode,
@@ -1691,5 +1694,6 @@ pub fn serialize_config_toml(config: GatewayConfig) -> str {
             }
         }
     }
+    push_client_api_keys(mut out, config.client_api_keys.view_of())
     out
 }

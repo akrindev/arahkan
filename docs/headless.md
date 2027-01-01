@@ -7,8 +7,9 @@ below holds; there is no degraded mode.
 ## Requirements
 
 - `gateway.control_secret_ref` names the admin token reference.
-- `gateway.inference_secret_ref` names a different inference token
-  reference. The resolved values must also differ.
+- Configure `gateway.inference_secret_ref` or at least one enabled,
+  unexpired Client API Key. The admin token must differ from all
+  inference credentials.
 - Every enabled Upstream Account secret (and OAuth client secret, when
   configured) resolves to a non-empty value at startup.
 - Secret references use an explicit headless backend:
@@ -40,11 +41,43 @@ Control Plane access exists only through the TLS-terminating socket.
 The certificate and key are validated as a matching pair before any
 listener binds, and a failed handshake never falls back to plaintext.
 
-Inference requests (except `GET /health`) require the inference token
-as `Authorization: Bearer <token>` or `x-api-key: <token>` whenever
-`inference_secret_ref` is configured, in headless and local mode alike.
-Control Plane requests require the admin token (or a session token) as
-before.
+Inference requests other than `GET /health` accept the configured
+inference token or a Client API Key through `Authorization: Bearer`
+or `x-api-key`. The Control Plane uses its own admin and session tokens.
+
+## Client API Keys
+
+Start the Gateway with a writable configuration file. For a new headless
+instance, bootstrap it with `gateway.inference_secret_ref` and create a
+Client API Key before removing the legacy inference token from the
+configuration.
+
+Send the admin token to `GET /api/v1/keys` to obtain the current `seq`
+and masked key metadata. Create a key with `POST /api/v1/keys` over
+loopback or HTTPS. Use the current sequence as `expected_seq` and set
+the allowed Route names and Tier Pool names in the request body.
+
+```json
+{
+  "expected_seq": 0,
+  "label": "IDE",
+  "allowed_routes": ["chat"],
+  "allowed_tier_pools": []
+}
+```
+
+Use the `key` from the creation response as the client's credential.
+This is the only response containing the full `ark_…` value. The
+configuration stores its salted digest. A key can use a listed Route
+only when its scope covers the eligible Tier Pools, including those
+selected by the active Route Profile. The example grants a Route with
+static Targets.
+
+Use `PATCH /api/v1/keys/{id}` to edit the label, scopes, `enabled`,
+or `expires_at_ms` (Unix epoch milliseconds). Use `clear_expiry: true`
+to remove an expiry. `DELETE /api/v1/keys/{id}` permanently revokes a
+key. A revoked identifier remains in the configuration to keep the
+listener protected after the last key is revoked.
 
 ## Example
 

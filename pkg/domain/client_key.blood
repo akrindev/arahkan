@@ -1,0 +1,112 @@
+namespace arahkan.domain
+
+pub const CLIENT_KEY_PREFIX: str = "ark_"
+
+@derive(Eq, Show)
+pub struct ClientApiKey {
+    pub key_id: str
+    pub label: str
+    pub digest: str
+    pub allowed_routes: Vec<str> = []
+    pub allowed_tier_pools: Vec<str> = []
+    pub enabled: bool = true
+    pub expires_at_ms: Option<u64> = .None
+    pub revoked: bool = false
+}
+
+pub enum ClientPrincipal {
+    Anonymous
+    Legacy
+    Scoped(ClientApiKey)
+}
+
+pub fn ClientApiKey.active(key: ClientApiKey, now_ms: u64) -> bool {
+    key.enabled && !key.revoked && !(key.expires_at_ms is .Some(expiry) && expiry <= now_ms)
+}
+
+priv fn has_enabled_client_key(keys: [ClientApiKey]) -> bool {
+    for key in keys {
+        if key.enabled && !key.revoked { return true }
+    }
+    false
+}
+
+priv fn client_key_component(value: str) -> bool {
+    if value.is_empty() || value.len() > 64 { return false }
+    for byte in 0..value.len() {
+        let ch = value.byte(byte)
+        if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+            || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_') {
+            return false
+        }
+    }
+    true
+}
+
+pub fn client_key_id(token: str) -> Option<str> {
+    if !token.starts_with(CLIENT_KEY_PREFIX) || token.len() > 133 { return .None }
+    let separator = (try token.find(".")).ok() ?? return .None
+    let id = token[CLIENT_KEY_PREFIX.len()..separator]
+    let secret = token[separator + 1..token.len()]
+    if !client_key_component(id) || !client_key_component(secret) { return .None }
+    .Some(id.clone())
+}
+
+priv fn parse_client_api_keys(doc: toml.Value) -> Vec<ClientApiKey> fails { ConfigError } {
+    let .Some(value) = doc.get("client_api_keys") else { return [] }
+    let .Array { items } = value else {
+        fail config_error("client_api_keys", "expected array of tables [[client_api_keys]]")
+    }
+    let keys: Vec<ClientApiKey> = []
+    let seen = Set.new<str>()
+    for i in 0..items.len() {
+        let item = items[i]
+        let path = "client_api_keys[$i]"
+        reject_unknown_keys(item, ["key_id", "label", "digest", "allowed_routes", "allowed_tier_pools", "enabled", "expires_at_ms", "revoked"], path)?
+        let key_id = require_str(item, "key_id", "$path.key_id")?
+        if !client_key_component(key_id) || !seen.insert(key_id.clone()) {
+            fail config_error("$path.key_id", "expected a unique URL-safe Client API Key identifier")
+        }
+        let label = require_str(item, "label", "$path.label")?
+        if label.len() > 128 { fail config_error("$path.label", "label must be at most 128 bytes") }
+        let revoked = optional_bool(item, "revoked", false, "$path.revoked")?
+        let enabled = optional_bool(item, "enabled", true, "$path.enabled")?
+        let digest = optional_str(item, "digest", "", "$path.digest")?
+        if revoked {
+            if enabled || !digest.is_empty() {
+                fail config_error(path, "a revoked Client API Key must be disabled and have no digest")
+            }
+        } else if digest.len() != 43 || !client_key_component(digest) {
+            fail config_error("$path.digest", "expected a SHA-256 digest in unpadded base64url")
+        }
+        let expiry: Option<u64> = if item.get("expires_at_ms").is_some() {
+            .Some(parse_nonneg_u64(item, "expires_at_ms", 0, "$path.expires_at_ms")?)
+        } else { .None }
+        keys.push(ClientApiKey {
+            key_id, label, digest, revoked, enabled, expires_at_ms: expiry,
+            allowed_routes: string_list(item, "allowed_routes", "$path.allowed_routes")? ?? [],
+            allowed_tier_pools: string_list(item, "allowed_tier_pools", "$path.allowed_tier_pools")? ?? [],
+        })
+    }
+    keys
+}
+
+priv fn push_client_api_keys(mut out: str, keys: [ClientApiKey]) {
+    for key in keys {
+        out.push("\n[[client_api_keys]]\nkey_id = ")
+        push_toml_str(mut out, key.key_id)
+        out.push("\nlabel = ")
+        push_toml_str(mut out, key.label)
+        if !key.revoked {
+            out.push("\ndigest = ")
+            push_toml_str(mut out, key.digest)
+        }
+        out.push("\nallowed_routes = ")
+        push_toml_str_array(mut out, key.allowed_routes.view_of())
+        out.push("\nallowed_tier_pools = ")
+        push_toml_str_array(mut out, key.allowed_tier_pools.view_of())
+        out.push("\nenabled = ${key.enabled}\n")
+        if key.revoked { out.push("revoked = true\n") }
+        if key.expires_at_ms is .Some(expiry) { out.push("expires_at_ms = $expiry\n") }
+    }
+}

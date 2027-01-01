@@ -1,0 +1,139 @@
+namespace arahkan.gateway
+
+test "Client API Keys use salted token identifiers and expire at their deadline" {
+    assert arahkan.domain.client_key_id("ark_id.secret") == .Some("id")
+    assert arahkan.domain.client_key_id("ark_.secret").is_none()
+    assert arahkan.domain.client_key_id("ark_id.").is_none()
+    assert arahkan.domain.client_key_id("ark_id.with.dot").is_none()
+    let key = arahkan.domain.ClientApiKey { key_id: "id", label: "IDE", digest: "", expires_at_ms: .Some(100) }
+    assert key.active(99)
+    assert !key.active(100)
+    key.expires_at_ms = .None
+    key.enabled = false
+    assert !key.active(0)
+    let throttled = arahkan.domain.GatewayConfig { control_secret_ref: .Some("env:ADMIN"), client_api_keys: [key.clone()] }
+    assert arahkan.domain.headless_config_error(throttled, false).is_some()
+    key.enabled = true
+    throttled.client_api_keys = [key]
+    assert arahkan.domain.headless_config_error(throttled, false).is_none()
+}
+
+test "Client API Key scope also constrains an active profile's Tier Pools" {
+    let cfg = tier_pool_config("")?
+    cfg.routes[0].tier_policy = arahkan.domain.TierPoolPolicy { pools: ["paid"], allow_paid_spillover: true }
+    cfg.route_profiles.push(arahkan.domain.RouteProfileConfig {
+        profile: .Fastest,
+        tier_policy: arahkan.domain.TierPoolPolicy { pools: ["free-tools"] },
+    })
+    let key = arahkan.domain.ClientApiKey {
+        key_id: "id", label: "IDE", digest: "", allowed_routes: ["smart"], allowed_tier_pools: ["paid"],
+    }
+    assert principal_allows_route(.Scoped(key.clone()), cfg, "smart", .Balanced)
+    assert !principal_allows_route(.Scoped(key.clone()), cfg, "smart", .Fastest)
+    assert !principal_allows_route(.Scoped(key.clone()), cfg, "other", .Balanced)
+}
+
+@tag("native")
+test "Client API Key management persists only digests and enforces scopes and revocation" {
+    let cfg = tier_pool_config("allow_paid_spillover = true\n")?
+    cfg.inference_secret_ref = .Some("env:INFERENCE")
+    let rt = RouterRuntime.from_config(cfg)
+    let quota_rt = RouterRuntime.share(rt)
+    provide {
+        std.sys.Clock.Test, std.sys.MemFs, SecretStore.Memory(), UpstreamTransport.Memory(),
+        OAuthRuntime.Off, OAuthLogin.Off, arahkan.ledger.QuotaStore.Memory(),
+        WidgetSnapshotSink.Memory(), http.SseHub.None,
+        QuotaRuntime.Live(cfg, move quota_rt, arahkan.quota.compiled_in_limit_feed()),
+        ControlCrypto.Memory("client"), ControlPlane.Live(cfg, "admin", "http://127.0.0.1:8787", .Some("arahkan.toml"), true, .None),
+        GatewayExchangeWithRuntime(cfg, move rt, false),
+    } {
+        SecretStore.put("env:INFERENCE", arahkan.domain.SecretBytes.from_str("ark_legacy.credential"))?
+        SecretStore.put("free-key", arahkan.domain.SecretBytes.from_str("free-test"))?
+        assert http.call_exchange(http.TestReq.get("/v1/models").bearer("ark_legacy.credential")).status == 200
+        assert http.call_exchange(http.TestReq.get("/api/v1/keys")).status == 401
+        let paired = http.call_exchange(http.TestReq.post("/api/v1/auth/pair").bearer("admin")
+            .body_json("{}")).json<arahkan.domain.AuthPairResponse>()?
+        let pair_json = std.json.encode(arahkan.domain.AuthExchangeRequest { code: paired.code.clone() })
+        let session = http.call_exchange(http.TestReq.post("/api/v1/auth/exchange").body_json(pair_json))
+            .json<arahkan.domain.AuthExchangeResponse>()?
+        assert http.call_exchange(http.TestReq.get("/api/v1/keys").bearer(session.access_token)).status == 403
+        assert http.call_exchange(http.TestReq.post("/api/v1/keys").bearer(session.access_token).body_json("{}")).status == 403
+
+        let initial = http.call_exchange(http.TestReq.get("/api/v1/keys").bearer("admin"))
+            .json<ClientKeysResponse>()?
+        let body = "{\"expected_seq\":${initial.seq},\"label\":\"IDE\",\"allowed_routes\":[\"smart\"],\"allowed_tier_pools\":[\"free-tools\"]}"
+        assert http.call_exchange(http.TestReq.post("/api/v1/keys").bearer("admin").body_json(r#"{"label":"IDE"}"#)).status == 400
+        assert http.call_exchange(http.TestReq.post("/api/v1/keys").bearer("admin")
+            .host("127.0.0.1:8787").header("Origin", "http://untrusted.example").body_json(body)).status == 403
+        let reply = http.call_exchange(http.TestReq.post("/api/v1/keys").bearer("admin")
+            .host("127.0.0.1:8787").body_json(body))
+        assert reply.status == 201
+        assert reply.header("Cache-Control") == .Some("no-store")
+        let issued = reply.json<ClientKeyCreated>()?
+        assert issued.key.starts_with("ark_")
+        assert http.call_exchange(http.TestReq.post("/api/v1/keys").bearer("admin")
+            .host("127.0.0.1:8787").body_json(body)).status == 409
+        let clean_config = std.sys.Fs.read_text("arahkan.toml")?
+        assert !clean_config.contains(issued.key)
+        let stored = arahkan.domain.parse_config(clean_config)?
+        assert stored.client_api_keys.len() == 1
+        let digest = stored.client_api_keys[0].digest
+        assert digest == ControlCrypto.client_key_digest(issued.key)?
+        for path in ["/api/v1/keys", "/api/v1/config", "/api/v1/snapshot"] {
+            let listed = http.call_exchange(http.TestReq.get(path).bearer("admin")).body_text()?
+            assert !listed.contains(issued.key) && !listed.contains(digest)
+        }
+        let item_path = "/api/v1/keys/${issued.metadata.key_id}"
+        let request = r#"{"model":"smart","messages":[]}"#
+        let route_denied = http.call_exchange(http.TestReq.post("/v1/chat/completions").bearer(issued.key)
+            .body_json(r#"{"model":"other","messages":[]}"#))
+        assert route_denied.status == 403
+        assert route_denied.body_text()?.contains("client_key_scope_denied")
+        assert http.call_exchange(http.TestReq.post("/v1/chat/completions").bearer(issued.key)
+            .body_json(request)).status == 403
+        assert UpstreamTransportCtrl.recorded_requests().is_empty()
+        let good = http.call_exchange(http.TestReq.patch(item_path).bearer("admin")
+            .body_json(r#"{"allowed_tier_pools":["free-tools","paid"]}"#))
+        assert good.status == 200
+        tier_pool_upstream_response("free-test", 200, [])
+        assert http.call_exchange(http.TestReq.post("/v1/chat/completions").header("x-api-key", issued.key)
+            .body_json(request)).status == 200
+        assert UpstreamTransportCtrl.recorded_requests().len() == 1
+        let forged = "${issued.metadata.prefix}different"
+        assert http.call_exchange(http.TestReq.get("/v1/models").bearer(forged)).status == 401
+        assert http.call_exchange(http.TestReq.patch(item_path).bearer("admin").body_json(r#"{"enabled":false}"#)).status == 200
+        let disabled = http.call_exchange(http.TestReq.get("/v1/models").bearer(issued.key))
+        assert disabled.status == 401 && disabled.header("WWW-Authenticate") == .Some("Bearer")
+        assert http.call_exchange(http.TestReq.patch(item_path).bearer("admin")
+            .body_json(r#"{"enabled":true,"expires_at_ms":0}"#)).status == 200
+        assert http.call_exchange(http.TestReq.get("/v1/models").bearer(issued.key)).status == 401
+        assert http.call_exchange(http.TestReq.patch(item_path).bearer("admin").body_json(r#"{"clear_expiry":true}"#)).status == 200
+        assert http.call_exchange(http.TestReq.get("/v1/models").bearer(issued.key)).status == 200
+        assert http.call_exchange(http.TestReq.delete(item_path).bearer("admin")).status == 200
+        assert http.call_exchange(http.TestReq.get("/v1/models").bearer(issued.key)).status == 401
+        assert http.call_exchange(http.TestReq.get("/v1/models").bearer("ark_legacy.credential")).status == 200
+        assert http.call_exchange(http.TestReq.patch(item_path).bearer("admin").body_json(r#"{"enabled":true}"#)).status == 404
+        let tombstone = arahkan.domain.parse_config(std.sys.Fs.read_text("arahkan.toml")?)?.client_api_keys[0].clone()
+        assert tombstone.revoked && tombstone.digest.is_empty()
+    }
+}
+
+@tag("native")
+test "Client API Key revocation keeps a Gateway without a legacy token protected" {
+    let cfg = arahkan.domain.GatewayConfig {
+        client_api_keys: [arahkan.domain.ClientApiKey {
+            key_id: "old", label: "Former IDE", digest: "", enabled: false, revoked: true,
+        }],
+    }
+    let rt = RouterRuntime.from_config(cfg)
+    provide {
+        std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(),
+        QuotaRuntime.Off, OAuthRuntime.Off, OAuthLogin.Off, ControlPlane.Off, ControlCrypto.Off,
+        GatewayExchangeWithRuntime(cfg, move rt, true),
+    } {
+        assert http.call_exchange(http.TestReq.get("/health")).status == 200
+        assert http.call_exchange(http.TestReq.get("/v1/models")).status == 401
+        assert http.call_exchange(http.TestReq.get("/v1/models").bearer("ark_old.revoked")).status == 401
+        assert http.call_exchange(http.TestReq.get("/api/v1/keys")).status == 404
+    }
+}
