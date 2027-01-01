@@ -8,6 +8,7 @@ $OutLib = Join-Path $OutDir "arahkan_tls_ffi.lib"
 
 $env:AWS_LC_SYS_CMAKE_BUILDER = "0"
 $env:AWS_LC_SYS_PREBUILT_NASM = "1"
+$env:AWS_LC_SYS_SMALL = "1"
 
 cargo build --manifest-path $Manifest --release --locked
 if ($LASTEXITCODE -ne 0) {
