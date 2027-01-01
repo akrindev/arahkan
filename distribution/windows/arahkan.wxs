@@ -15,7 +15,7 @@
            UpgradeCode="8f2c6d4a-5b1e-4c9a-9d3f-2a7b6c1e5f40"
            Scope="perMachine">
     <MajorUpgrade DowngradeErrorMessage="A newer version of Arahkan is already installed." />
-    <MediaTemplate EmbedCab="yes" />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="Arahkan">
         <Component Id="DaemonComponent" Guid="1b9e4f72-3a6d-4e8c-b5a1-7c2d9e0f6a83">

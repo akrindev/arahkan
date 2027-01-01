@@ -38,8 +38,8 @@ Open [GitHub Releases](https://github.com/akrindev/arahkan/releases), select the
 
 | Platform | Download |
 | --- | --- |
-| Linux x64 (Ubuntu 26.04 LTS) | `arahkan-linux-x64.tar.gz` |
-| macOS 26 (Apple silicon) | `arahkan-macos-arm64.tar.gz` |
+| Linux x64 (Ubuntu 26.04 LTS) | `arahkan-linux-x64.tar.xz` |
+| macOS 26 (Apple silicon) | `arahkan-macos-arm64.tar.xz` |
 | Windows x64 | `arahkan-windows-x64.zip` |
 
 Each archive contains the executable and an `arahkan.toml.example` starter configuration. Release assets include `SHA256SUMS.txt` and GitHub build attestations. Merges to `main` publish numbered Gateway previews once the platform checks pass.
@@ -89,7 +89,7 @@ Invoke-RestMethod http://127.0.0.1:8787/v1/chat/completions -Method Post -Conten
 
 ## Configure routing
 
-Edit `arahkan.toml` to add Upstream Accounts, change the models behind a Route, or select a routing strategy. Use Tier Pools to select Targets by billing tier, account tags, and model capabilities. Free Tier Pools require explicit opt-in before falling through to a paid tier. [Tier Pool configuration](docs/tier-pools.md) · [API keys and OAuth](docs/oauth.md)
+Edit `arahkan.toml` to add Upstream Accounts, change the models behind a Route, or select a routing strategy. Use Tier Pools to select Targets by billing tier, account tags, and model capabilities. Free Tier Pools require explicit opt-in before falling through to a paid tier. [Built-in Providers](docs/providers.md) · [Tier Pool configuration](docs/tier-pools.md) · [API keys and OAuth](docs/oauth.md)
 
 ## Control Plane API
 

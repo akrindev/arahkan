@@ -28,17 +28,17 @@ Stage 0 releases follow ADR 0008.
 
 | Artifact | Notes |
 | --- | --- |
-| `arahkan-<ver>-linux-x64.tar.gz` | glibc |
-| `arahkan-<ver>-linux-x64-baseline.tar.gz` | glibc, `BLOOD_CPU=generic` |
-| `arahkan-<ver>-linux-arm64.tar.gz` | glibc |
-| `arahkan-<ver>-linux-x64-musl.tar.gz` | static musl, verified no `PT_INTERP`/`DT_NEEDED` |
-| `arahkan-<ver>-linux-arm64-musl.tar.gz` | static musl |
+| `arahkan-<ver>-linux-x64.tar.xz` | glibc, deterministic LZMA2 (`.tar.xz`) |
+| `arahkan-<ver>-linux-x64-baseline.tar.xz` | glibc, `BLOOD_CPU=generic`, deterministic LZMA2 |
+| `arahkan-<ver>-linux-arm64.tar.xz` | glibc, deterministic LZMA2 |
+| `arahkan-<ver>-linux-x64-musl.tar.xz` | static musl, verified no `PT_INTERP`/`DT_NEEDED` |
+| `arahkan-<ver>-linux-arm64-musl.tar.xz` | static musl |
 | `ghcr.io/akrindev/arahkan:<ver>` | multi-arch `linux/amd64` + `linux/arm64`, scratch |
-| `arahkan-<ver>-macos-arm64.dmg` | `Arahkan.app`, ad-hoc `codesign -` |
-| `arahkan-<ver>-macos-arm64.tar.gz` | CLI tarball |
-| `arahkan-<ver>-windows-x64.zip` | portable |
-| `arahkan-<ver>-windows-x64.msi` | WiX installer, unsigned in Stage 0 |
-| `arahkan-<ver>-web.tar.gz` | standalone Web bundle; absent until the Dashboard lands (issue #32), never a placeholder |
+| `arahkan-<ver>-macos-arm64.dmg` | `Arahkan.app`, `ULMO` (LZMA), ad-hoc `codesign -` |
+| `arahkan-<ver>-macos-arm64.tar.xz` | CLI tarball, deterministic LZMA2 |
+| `arahkan-<ver>-windows-x64.zip` | portable, deterministic maximum DEFLATE (level 9) |
+| `arahkan-<ver>-windows-x64.msi` | WiX installer (`CompressionLevel="high"` LZX), unsigned in Stage 0 |
+| `arahkan-<ver>-web.tar.xz` | standalone Web bundle, deterministic LZMA2, never a placeholder |
 | `SHA256SUMS.txt` | digests for every published asset |
 
 CI also cross-compiles the isolated Android `arm64-v8a` library seam
