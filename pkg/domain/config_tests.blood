@@ -1013,11 +1013,26 @@ test "builtin_provider exposes all 12 official cloud and loopback presets with s
         auth_kind: .None,
         default_tier: .Local,
     })
-    assert builtin_provider("unknown-vendor").is_none()
+    assert builtin_provider("unknown-provider").is_none()
 }
 
 test "parse_config resolves accounts for all 12 built-in Providers without explicit [[providers]] and allows local overrides" {
     let raw = r#"
+[[accounts]]
+id = "acct-openai"
+provider = "openai"
+secret_ref = "env:OPENAI_API_KEY"
+
+[[accounts]]
+id = "acct-anthropic"
+provider = "anthropic"
+secret_ref = "env:ANTHROPIC_API_KEY"
+
+[[accounts]]
+id = "acct-gemini"
+provider = "gemini"
+secret_ref = "env:GEMINI_API_KEY"
+
 [[accounts]]
 id = "acct-openrouter"
 provider = "openrouter"
@@ -1063,7 +1078,10 @@ id = "acct-lmstudio"
 provider = "lmstudio"
 "#
     let cfg = parse_config(raw)?
-    assert cfg.providers.len() == 9
+    assert cfg.providers.len() == 12
+    assert cfg.find_provider("openai") is .Some(oa_p) && oa_p.base_url == "https://api.openai.com"
+    assert cfg.find_provider("anthropic") is .Some(an_p) && an_p.base_url == "https://api.anthropic.com"
+    assert cfg.find_provider("gemini") is .Some(gm_p) && gm_p.base_url == "https://generativelanguage.googleapis.com"
     assert cfg.find_provider("openrouter") is .Some(or_p) && or_p.base_url == "https://openrouter.ai/api/v1"
     assert cfg.find_provider("groq") is .Some(gr_p) && gr_p.base_url == "https://api.groq.com/openai/v1"
     assert cfg.find_provider("deepseek") is .Some(ds_p) && ds_p.base_url == "https://api.deepseek.com/v1"

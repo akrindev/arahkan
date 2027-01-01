@@ -1160,10 +1160,10 @@ model = "local-model"
     let feed = arahkan.quota.compiled_in_limit_feed()
     let cases = [
         ("route-or", "openrouter", "openai/gpt-4.1", 6000i64),
-        ("route-groq", "groq", "llama-3.3-70b-versatile", 985i64),
-        ("route-ds", "deepseek", "deepseek-flash", 900i64),
-        ("route-ollama", "ollama", "qwen3:8b", 0i64),
-        ("route-lmstudio", "lmstudio", "local-model", 0i64),
+        ("route-groq", "groq", "llama-3.3-70b-versatile", 985),
+        ("route-ds", "deepseek", "deepseek-flash", 900),
+        ("route-ollama", "ollama", "qwen3:8b", 0),
+        ("route-lmstudio", "lmstudio", "local-model", 0),
     ]
     provide { OAuthRuntime.Off, BuiltinCatalogVmSecrets, BuiltinCatalogVmTransport } {
         for (route_name, provider_id, model_id, expected_micros) in cases {

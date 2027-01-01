@@ -121,6 +121,13 @@ priv fn validate_model(model: LimitFeedModel) fails { Error } {
     }
 }
 
+priv fn fixed_minute_windows(rpm: u64, tpm: u64) -> Vec<LimitFeedWindowDef> {
+    [
+        LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: rpm },
+        LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: tpm },
+    ]
+}
+
 /// Curated baseline Limit Feed metadata for the 12 built-in official Providers.
 /// Token pricing and Quota Window values are reference baselines intended to be
 /// refined by cached HTTPS Limit Feed updates or local `[[limit_overrides]]`.
@@ -144,10 +151,7 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                         input_usd_per_million: .Some("0.10"),
                         output_usd_per_million: .Some("0.50"),
                         cached_input_usd_per_million: .Some("0.01"),
-                        windows: [
-                            LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 500 },
-                            LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 200_000 },
-                        ],
+                        windows: fixed_minute_windows(500, 200_000),
                     },
                     LimitFeedModel {
                         model_id: "gpt-4.1",
@@ -156,10 +160,7 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                         input_usd_per_million: .Some("2.00"),
                         output_usd_per_million: .Some("8.00"),
                         cached_input_usd_per_million: .Some("0.50"),
-                        windows: [
-                            LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 500 },
-                            LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 30_000 },
-                        ],
+                        windows: fixed_minute_windows(500, 30_000),
                     },
                     LimitFeedModel {
                         model_id: "gpt-4.1-mini",
@@ -168,10 +169,7 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                         input_usd_per_million: .Some("0.40"),
                         output_usd_per_million: .Some("1.60"),
                         cached_input_usd_per_million: .Some("0.10"),
-                        windows: [
-                            LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 500 },
-                            LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 200_000 },
-                        ],
+                        windows: fixed_minute_windows(500, 200_000),
                     },
                     LimitFeedModel {
                         model_id: "gpt-4o",
@@ -180,10 +178,7 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                         input_usd_per_million: .Some("2.50"),
                         output_usd_per_million: .Some("10.00"),
                         cached_input_usd_per_million: .Some("1.25"),
-                        windows: [
-                            LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 500 },
-                            LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 30_000 },
-                        ],
+                        windows: fixed_minute_windows(500, 30_000),
                     },
                 ],
             },
@@ -212,10 +207,7 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                         input_usd_per_million: .Some("0.80"),
                         output_usd_per_million: .Some("4.00"),
                         cached_input_usd_per_million: .Some("0.08"),
-                        windows: [
-                            LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 50 },
-                            LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 50_000 },
-                        ],
+                        windows: fixed_minute_windows(50, 50_000),
                     },
                 ],
             },
@@ -232,10 +224,7 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                         input_usd_per_million: .Some("1.25"),
                         output_usd_per_million: .Some("10.00"),
                         cached_input_usd_per_million: .Some("0.3125"),
-                        windows: [
-                            LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 150 },
-                            LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 250_000 },
-                        ],
+                        windows: fixed_minute_windows(150, 250_000),
                     },
                     LimitFeedModel {
                         model_id: "gemini-2.5-flash",
@@ -246,10 +235,7 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                         input_usd_per_million: .Some("0.15"),
                         output_usd_per_million: .Some("0.60"),
                         cached_input_usd_per_million: .Some("0.0375"),
-                        windows: [
-                            LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 1000 },
-                            LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 1_000_000 },
-                        ],
+                        windows: fixed_minute_windows(1000, 1_000_000),
                     },
                 ],
             },
@@ -266,10 +252,7 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                         input_usd_per_million: .Some("2.00"),
                         output_usd_per_million: .Some("8.00"),
                         cached_input_usd_per_million: .Some("0.50"),
-                        windows: [
-                            LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 200 },
-                            LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 200_000 },
-                        ],
+                        windows: fixed_minute_windows(200, 200_000),
                     },
                     LimitFeedModel {
                         model_id: "anthropic/claude-sonnet-4",
@@ -278,10 +261,7 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                         input_usd_per_million: .Some("3.00"),
                         output_usd_per_million: .Some("15.00"),
                         cached_input_usd_per_million: .Some("0.30"),
-                        windows: [
-                            LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 200 },
-                            LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 200_000 },
-                        ],
+                        windows: fixed_minute_windows(200, 200_000),
                     },
                     LimitFeedModel {
                         model_id: "google/gemini-2.5-flash",
@@ -292,10 +272,7 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                         input_usd_per_million: .Some("0.15"),
                         output_usd_per_million: .Some("0.60"),
                         cached_input_usd_per_million: .Some("0.0375"),
-                        windows: [
-                            LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 200 },
-                            LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 200_000 },
-                        ],
+                        windows: fixed_minute_windows(200, 200_000),
                     },
                 ],
             },
@@ -311,10 +288,7 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                         input_usd_per_million: .Some("0.59"),
                         output_usd_per_million: .Some("0.79"),
                         cached_input_usd_per_million: .Some("0.59"),
-                        windows: [
-                            LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 30 },
-                            LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 12_000 },
-                        ],
+                        windows: fixed_minute_windows(30, 12_000),
                     },
                     LimitFeedModel {
                         model_id: "llama-3.1-8b-instant",
@@ -323,10 +297,7 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                         input_usd_per_million: .Some("0.05"),
                         output_usd_per_million: .Some("0.08"),
                         cached_input_usd_per_million: .Some("0.05"),
-                        windows: [
-                            LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 30 },
-                            LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 6_000 },
-                        ],
+                        windows: fixed_minute_windows(30, 6_000),
                     },
                 ],
             },
@@ -345,10 +316,7 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                         input_usd_per_million: .Some("0.30"),
                         output_usd_per_million: .Some("1.20"),
                         cached_input_usd_per_million: .Some("0.006"),
-                        windows: [
-                            LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 60 },
-                            LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 100_000 },
-                        ],
+                        windows: fixed_minute_windows(60, 100_000),
                     },
                     LimitFeedModel {
                         model_id: "deepseek-v4-pro",
@@ -359,10 +327,7 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                         input_usd_per_million: .Some("1.32"),
                         output_usd_per_million: .Some("3.96"),
                         cached_input_usd_per_million: .Some("0.044"),
-                        windows: [
-                            LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 60 },
-                            LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 100_000 },
-                        ],
+                        windows: fixed_minute_windows(60, 100_000),
                     },
                 ],
             },
@@ -378,10 +343,7 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                         input_usd_per_million: .Some("0.70"),
                         output_usd_per_million: .Some("2.10"),
                         cached_input_usd_per_million: .Some("0.07"),
-                        windows: [
-                            LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 60 },
-                            LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 500_000 },
-                        ],
+                        windows: fixed_minute_windows(60, 500_000),
                     },
                     LimitFeedModel {
                         model_id: "mistral-small-latest",
@@ -390,10 +352,7 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                         input_usd_per_million: .Some("0.15"),
                         output_usd_per_million: .Some("0.60"),
                         cached_input_usd_per_million: .Some("0.15"),
-                        windows: [
-                            LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 60 },
-                            LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 500_000 },
-                        ],
+                        windows: fixed_minute_windows(60, 500_000),
                     },
                     LimitFeedModel {
                         model_id: "codestral-latest",
@@ -402,10 +361,7 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                         input_usd_per_million: .Some("0.30"),
                         output_usd_per_million: .Some("0.90"),
                         cached_input_usd_per_million: .Some("0.30"),
-                        windows: [
-                            LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 60 },
-                            LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 500_000 },
-                        ],
+                        windows: fixed_minute_windows(60, 500_000),
                     },
                 ],
             },
@@ -423,10 +379,7 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                         input_usd_per_million: .Some("2.00"),
                         output_usd_per_million: .Some("6.00"),
                         cached_input_usd_per_million: .Some("0.50"),
-                        windows: [
-                            LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 60 },
-                            LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 200_000 },
-                        ],
+                        windows: fixed_minute_windows(60, 200_000),
                     },
                     LimitFeedModel {
                         model_id: "grok-4.3",
@@ -437,10 +390,7 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                         input_usd_per_million: .Some("1.25"),
                         output_usd_per_million: .Some("2.50"),
                         cached_input_usd_per_million: .Some("0.20"),
-                        windows: [
-                            LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 60 },
-                            LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 200_000 },
-                        ],
+                        windows: fixed_minute_windows(60, 200_000),
                     },
                 ],
             },
@@ -458,10 +408,7 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                         input_usd_per_million: .Some("0.30"),
                         output_usd_per_million: .Some("1.20"),
                         cached_input_usd_per_million: .Some("0.006"),
-                        windows: [
-                            LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 60 },
-                            LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 180_000 },
-                        ],
+                        windows: fixed_minute_windows(60, 180_000),
                     },
                     LimitFeedModel {
                         model_id: "Qwen/Qwen3.5-9B",
@@ -470,10 +417,7 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                         input_usd_per_million: .Some("0.17"),
                         output_usd_per_million: .Some("0.25"),
                         cached_input_usd_per_million: .Some("0.17"),
-                        windows: [
-                            LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 60 },
-                            LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 180_000 },
-                        ],
+                        windows: fixed_minute_windows(60, 180_000),
                     },
                 ],
             },
@@ -482,19 +426,17 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                 display_name: "Fireworks AI",
                 quota_headers: .Some(.OpenAi),
                 models: [
+                    // Standard serverless reference rate for the unpinned model ID.
                     LimitFeedModel {
                         model_id: "accounts/fireworks/models/deepseek-v4p1-flash",
                         max_context_tokens: 1_048_576,
                         capabilities: .Some(LimitFeedCapabilities {
                             tools: true, structured_output: true, reasoning: true,
                         }),
-                        input_usd_per_million: .Some("0.15"),
-                        output_usd_per_million: .Some("0.60"),
-                        cached_input_usd_per_million: .Some("0.003"),
-                        windows: [
-                            LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 60 },
-                            LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 200_000 },
-                        ],
+                        input_usd_per_million: .Some("0.30"),
+                        output_usd_per_million: .Some("1.20"),
+                        cached_input_usd_per_million: .Some("0.006"),
+                        windows: fixed_minute_windows(60, 200_000),
                     },
                     LimitFeedModel {
                         model_id: "accounts/fireworks/models/qwen4-max",
@@ -505,10 +447,7 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                         input_usd_per_million: .Some("1.50"),
                         output_usd_per_million: .Some("4.50"),
                         cached_input_usd_per_million: .Some("0.075"),
-                        windows: [
-                            LimitFeedWindowDef { scope: .Model, metric: .Requests, kind: .Fixed, period_sec: 60, limit_units: 60 },
-                            LimitFeedWindowDef { scope: .Model, metric: .Tokens, kind: .Fixed, period_sec: 60, limit_units: 200_000 },
-                        ],
+                        windows: fixed_minute_windows(60, 200_000),
                     },
                 ],
             },
@@ -517,7 +456,7 @@ pub fn compiled_in_limit_feed() -> LimitFeedV1 {
                 display_name: "Ollama",
                 quota_headers: .Some(.Disabled),
                 models: [
-                    // Local loopback runtimes have zero token cost and no vendor-imposed Quota Windows.
+                    // Local loopback runtimes have zero token cost and no Provider-imposed Quota Windows.
                     LimitFeedModel {
                         model_id: "qwen3:8b",
                         max_context_tokens: 32_768,
