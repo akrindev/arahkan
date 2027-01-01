@@ -467,6 +467,7 @@ jobs:
             -d "Version=$coreVersion" `
             -d "BinaryPath=$((Resolve-Path target/arahkan-daemon.exe).Path)" `
             -d "DesktopBinaryPath=$((Resolve-Path target/arahkan-desktop.exe).Path)" `
+            -d "IconPath=$((Resolve-Path distribution/windows/arahkan.ico).Path)" `
             -d "ExampleConfigPath=$((Resolve-Path docs/examples/arahkan.toml).Path)" `
             -d "LicensePath=$((Resolve-Path LICENSE).Path)" `
             -d "WebBundlePath=$((Resolve-Path apps/web/web).Path)" `

@@ -187,6 +187,7 @@ priv fn register_control_routes(mut b: http.RouterBuilder) fails { http.RouteCon
     b.add(.Get, "/surface.wasm", 44)?
     b.add(.Get, "/ui.wgsl", 45)?
     b.add(.Get, "/dashboard-session.js", 46)?
+    b.add(.Get, "/favicon.png", 47)?
     let option_id: u32 = 100
     for path in [
         "/api/v1/snapshot",

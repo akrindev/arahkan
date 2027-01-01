@@ -1,4 +1,4 @@
-#!/usr/bin/env bun
+#!/usr/bin/env node
 
 const { spawn } = require("node:child_process");
 const { constants, copyFileSync, existsSync } = require("node:fs");
@@ -42,7 +42,7 @@ function main(args) {
     console.error(
       `Arahkan platform package "${entry.pkg}" is not installed for ${platform}. ` +
       "This occurs when optional dependencies are skipped (for example with --no-optional or --omit=optional). " +
-      `Reinstall with optional dependencies enabled ("bun add -g arahkan") or install "${entry.pkg}" directly.`,
+      `Reinstall with optional dependencies enabled ("npm install -g arahkan") or install "${entry.pkg}" directly.`,
     );
     process.exitCode = 1;
     return;

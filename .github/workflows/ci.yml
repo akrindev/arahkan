@@ -804,7 +804,7 @@ jobs:
         with:
           bun-version: '1.5.0'
 
-      - name: Pack the split npm packages and smoke-test with Bun
+      - name: Pack the split packages and smoke-test with npm and Bun
         env:
           RELEASE_VERSION: ${{ needs.linux.outputs.preview_version }}
         run: |
