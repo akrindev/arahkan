@@ -1,0 +1,418 @@
+namespace arahkan.daemon
+
+priv enum ConnectAction {
+    Help
+    List
+    Apply {
+        tool: arahkan.domain.ConnectTool
+        route_opt: Option<str>
+        base_url_opt: Option<str>
+        token: arahkan.domain.ConnectToken
+        print_only: bool
+    }
+    Restore {
+        tool: arahkan.domain.ConnectTool
+    }
+}
+
+priv struct ConnectCommandOutput {
+    priv exit_code: u8
+    priv stdout: str
+    priv stderr: str
+}
+
+priv fn connect_usage_text() -> str {
+    let tools = arahkan.domain.ConnectTool.supported_slugs_text()
+    """
+Usage:
+  arahkan connect --list
+  arahkan connect <tool> [--route <name>] [--base-url <url>] [--token-env <VAR> | --token <val>] [--print-only | --dry-run]
+  arahkan connect <tool> --restore
+
+Supported tools:
+  $tools
+"""
+}
+
+priv fn parse_connect_flag_value(
+    args: Vec<str>,
+    idx: u64,
+    flag: str,
+) -> (str, u64) fails { CliError } {
+    let prefix = "$flag="
+    let arg = args[idx]
+    if arg.starts_with(prefix) {
+        let val = arg[prefix.len()..arg.len()].clone()
+        if val.trim_view().is_empty() {
+            fail CliError { message: "$flag requires a non-empty value" }
+        }
+        return (val, idx + 1)
+    }
+    if idx + 1 >= args.len() || args[idx + 1].trim_view().is_empty() {
+        fail CliError { message: "$flag requires a non-empty value" }
+    }
+    let next = args[idx + 1].clone()
+    if next.starts_with("-") {
+        fail CliError {
+            message: "$flag requires a value (got flag '$next'; use $flag=<value> if the value starts with '-')",
+        }
+    }
+    (next, idx + 2)
+}
+
+priv fn parse_connect_args(args: Vec<str>) -> ConnectAction fails { CliError } {
+    if args.len() <= 1 {
+        fail CliError { message: "connect requires a tool name or --list (run 'arahkan connect --help' for usage)" }
+    }
+    let list_mode = false
+    let help_mode = false
+    let restore_mode = false
+    let print_only = false
+    let tool_name: Option<str> = .None
+    let route_opt: Option<str> = .None
+    let base_url_opt: Option<str> = .None
+    let token_env_opt: Option<str> = .None
+    let token_lit_opt: Option<str> = .None
+
+    let idx: u64 = 1
+    while idx < args.len() {
+        let arg = args[idx]
+        if arg == "--help" || arg == "-h" {
+            help_mode = true
+            idx += 1
+        } else if arg == "--list" {
+            list_mode = true
+            idx += 1
+        } else if arg == "--print-only" || arg == "--dry-run" {
+            print_only = true
+            idx += 1
+        } else if arg == "--restore" {
+            restore_mode = true
+            idx += 1
+        } else if arg == "--route" || arg.starts_with("--route=") {
+            let (v, next_idx) = parse_connect_flag_value(args, idx, "--route")?
+            route_opt = .Some(v)
+            idx = next_idx
+        } else if arg == "--base-url" || arg.starts_with("--base-url=") {
+            let (v, next_idx) = parse_connect_flag_value(args, idx, "--base-url")?
+            base_url_opt = .Some(v)
+            idx = next_idx
+        } else if arg == "--token-env" || arg.starts_with("--token-env=") {
+            let (v, next_idx) = parse_connect_flag_value(args, idx, "--token-env")?
+            token_env_opt = .Some(v)
+            idx = next_idx
+        } else if arg == "--token" || arg.starts_with("--token=") {
+            let (v, next_idx) = parse_connect_flag_value(args, idx, "--token")?
+            token_lit_opt = .Some(v)
+            idx = next_idx
+        } else if arg.starts_with("-") {
+            fail CliError { message: "unknown connect option '$arg'" }
+        } else {
+            if tool_name.is_some() {
+                fail CliError { message: "unexpected extra positional argument '$arg'" }
+            }
+            tool_name = .Some(arg.clone())
+            idx += 1
+        }
+    }
+
+    if help_mode {
+        return .Help
+    }
+    if list_mode {
+        if tool_name.is_some() || restore_mode || print_only || route_opt.is_some() || base_url_opt.is_some()
+            || token_env_opt.is_some() || token_lit_opt.is_some() {
+            fail CliError { message: "--list cannot be combined with a tool name or other connect flags" }
+        }
+        return .List
+    }
+    let .Some(raw_tool) = tool_name else {
+        fail CliError {
+            message: "connect requires a tool name (${arahkan.domain.ConnectTool.supported_slugs_text()}) or --list",
+        }
+    }
+    let tool = arahkan.domain.ConnectTool.parse(raw_tool) catch {
+        err => fail CliError { message: err.describe() }
+    }
+    if restore_mode {
+        if print_only || route_opt.is_some() || base_url_opt.is_some() || token_env_opt.is_some() || token_lit_opt.is_some() {
+            fail CliError { message: "--restore cannot be combined with --route, --base-url, --token, --token-env, or --print-only" }
+        }
+        return .Restore { tool }
+    }
+    if token_env_opt.is_some() && token_lit_opt.is_some() {
+        fail CliError { message: "--token and --token-env are mutually exclusive" }
+    }
+    let token = match (token_env_opt, token_lit_opt) {
+        (.Some(name), .None) => arahkan.domain.ConnectToken.EnvVar { name }
+        (.None, .Some(value)) => arahkan.domain.ConnectToken.Literal { value }
+        _ => arahkan.domain.ConnectToken.None
+    }
+    .Apply { tool, route_opt, base_url_opt, token, print_only }
+}
+
+priv fn format_connect_mode_label(mode: arahkan.domain.ConnectTargetMode) -> str {
+    match mode {
+        .File => "file"
+        .UiInstructionsOnly => "ui-only"
+    }
+}
+
+priv fn format_connect_list(statuses: Vec<arahkan.gateway.ConnectToolStatus>) -> str {
+    let lines: Vec<str> = ["Supported coding tools:"]
+    for st in statuses {
+        let slug = st.tool.slug()
+        let name = st.tool.display_name()
+        let mode = format_connect_mode_label(st.mode)
+        let path_str = st.target_path ?? "(path env unavailable)"
+        let state = if st.config_exists && st.has_backup {
+            "exists, backup available"
+        } else if st.config_exists {
+            "exists"
+        } else if st.has_backup {
+            "not found, backup available"
+        } else {
+            "not found"
+        }
+        lines.push("  $slug ($name) [$mode]: $path_str ($state)")
+    }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+priv fn format_connect_preview(result: arahkan.gateway.ConnectApplyResult) -> str {
+    let out = ""
+    let slug = result.tool.slug()
+    match result.outcome {
+        .UiInstructionsOnly => {
+            out.push("Preview ($slug): UI instructions only (no files will be modified)\n")
+            out.push("Detected settings path: ${result.target_path}\n")
+        }
+        .AlreadyConfigured | .Updated | .Created => {
+            let verb = match result.outcome {
+                .AlreadyConfigured => "already configured (no changes needed)"
+                .Updated => "would update"
+                .Created => "would create"
+                .UiInstructionsOnly => ""
+            }
+            out.push("Preview ($slug): $verb ${result.target_path}\n")
+            if result.rendered_content is .Some(rendered) {
+                out.push("--- ${result.target_path} ---\n")
+                out.push(rendered)
+                if !rendered.ends_with("\n") {
+                    out.push("\n")
+                }
+            }
+        }
+    }
+    if !result.instructions.is_empty() {
+        out.push("Instructions:\n")
+        for line in result.instructions {
+            out.push("  $line\n")
+        }
+    }
+    out
+}
+
+priv fn format_connect_apply(result: arahkan.gateway.ConnectApplyResult) -> str {
+    let out = ""
+    let slug = result.tool.slug()
+    match result.outcome {
+        .UiInstructionsOnly => {
+            out.push("Connected ($slug): UI configuration required (no files modified)\n")
+        }
+        .AlreadyConfigured => {
+            out.push("Connected ($slug): ${result.target_path} is already configured (no changes made)\n")
+        }
+        .Updated | .Created => {
+            let verb = if result.outcome is .Updated { "Updated" } else { "Created" }
+            out.push("Connected ($slug): $verb ${result.target_path}\n")
+            if result.backup_file_path is .Some(bak) {
+                out.push("Backup saved: $bak\n")
+            } else if result.backup_record_path is .Some(meta) {
+                out.push("Restore metadata saved: $meta\n")
+            }
+        }
+    }
+    if !result.instructions.is_empty() {
+        out.push("Next steps:\n")
+        for line in result.instructions {
+            out.push("  $line\n")
+        }
+    }
+    out
+}
+
+priv fn format_connect_restore(result: arahkan.gateway.ConnectRestoreResult) -> str {
+    let out = ""
+    let slug = result.tool.slug()
+    match result.outcome {
+        .NoFilesModified => {
+            out.push("Restore ($slug): no files were modified by Arahkan\n")
+        }
+        .RestoredBackup => {
+            out.push("Restored ($slug): ${result.target_path} restored from most recent backup\n")
+        }
+        .RemovedCreatedFile => {
+            out.push("Restored ($slug): removed ${result.target_path} (file did not exist before connect)\n")
+        }
+    }
+    if !result.instructions.is_empty() {
+        for line in result.instructions {
+            out.push("  $line\n")
+        }
+    }
+    out
+}
+
+priv fn load_connect_config(explicit: Option<str>) -> arahkan.domain.GatewayConfig needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let config_path = resolve_config_path(explicit)?
+    match config_path {
+        .Some(path) => arahkan.gateway.load_config_file(path) catch {
+            arahkan.gateway.LoadConfigError.ReadFailed { path: p, message } => {
+                fail CliError { message: "failed to read config '$p': $message" }
+            }
+            arahkan.gateway.LoadConfigError.InvalidUtf8 { path: p } => {
+                fail CliError { message: "config '$p' is not valid UTF-8" }
+            }
+            arahkan.gateway.LoadConfigError.InvalidConfig { err } => {
+                if err.line > 0 {
+                    fail CliError {
+                        message: "invalid config at ${err.path} (line ${err.line}, col ${err.col}): ${err.message}",
+                    }
+                }
+                fail CliError { message: "invalid config at ${err.path}: ${err.message}" }
+            }
+        }
+        .None => arahkan.domain.GatewayConfig.default()
+    }
+}
+
+priv fn execute_connect_command(
+    args: Vec<str>,
+    config: arahkan.domain.GatewayConfig,
+    platform: arahkan.domain.ConnectPlatform,
+    env: arahkan.domain.ConnectPathEnv,
+) -> ConnectCommandOutput needs { std.sys.Fs, std.sys.Clock } {
+    let action = try {
+        parse_connect_args(args)?
+    } catch {
+        CliError { message } => return ConnectCommandOutput {
+            exit_code: 1u8,
+            stdout: "",
+            stderr: "arahkan-daemon: $message",
+        }
+    }
+    execute_connect_action(move action, config, platform, env)
+}
+
+priv fn execute_connect_action(
+    move action: ConnectAction,
+    config: arahkan.domain.GatewayConfig,
+    platform: arahkan.domain.ConnectPlatform,
+    env: arahkan.domain.ConnectPathEnv,
+) -> ConnectCommandOutput needs { std.sys.Fs, std.sys.Clock } {
+    match action {
+        .Help => ConnectCommandOutput { exit_code: 0u8, stdout: connect_usage_text(), stderr: "" }
+        .List => {
+            let statuses = arahkan.gateway.list_connect_tools(platform, env)
+            ConnectCommandOutput { exit_code: 0u8, stdout: format_connect_list(statuses), stderr: "" }
+        }
+        .Apply { tool, route_opt, base_url_opt, token, print_only } => {
+            let options = arahkan.domain.ConnectOptions {
+                route: (move route_opt) ?? arahkan.domain.default_connect_route(config),
+                base_url: (move base_url_opt) ?? arahkan.domain.default_connect_base_url(config),
+                token: move token,
+            }
+            if print_only {
+                let res = try {
+                    arahkan.gateway.preview_connect_tool(tool, options, platform, env)?
+                } catch {
+                    err => return ConnectCommandOutput {
+                        exit_code: 1u8,
+                        stdout: "",
+                        stderr: "arahkan-daemon: ${err.describe()}",
+                    }
+                }
+                ConnectCommandOutput { exit_code: 0u8, stdout: format_connect_preview(res), stderr: "" }
+            } else {
+                let res = try {
+                    arahkan.gateway.apply_connect_tool(tool, options, platform, env)?
+                } catch {
+                    err => return ConnectCommandOutput {
+                        exit_code: 1u8,
+                        stdout: "",
+                        stderr: "arahkan-daemon: ${err.describe()}",
+                    }
+                }
+                ConnectCommandOutput { exit_code: 0u8, stdout: format_connect_apply(res), stderr: "" }
+            }
+        }
+        .Restore { tool } => {
+            let res = try {
+                arahkan.gateway.restore_connect_tool(tool, platform, env)?
+            } catch {
+                err => return ConnectCommandOutput {
+                    exit_code: 1u8,
+                    stdout: "",
+                    stderr: "arahkan-daemon: ${err.describe()}",
+                }
+            }
+            ConnectCommandOutput { exit_code: 0u8, stdout: format_connect_restore(res), stderr: "" }
+        }
+    }
+}
+
+priv fn execute_connect_cli(
+    args: Vec<str>,
+    explicit_config: Option<str>,
+    platform: arahkan.domain.ConnectPlatform,
+    env: arahkan.domain.ConnectPathEnv,
+) -> ConnectCommandOutput needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let action = try {
+        parse_connect_args(args)?
+    } catch {
+        CliError { message } => return ConnectCommandOutput {
+            exit_code: 1u8,
+            stdout: "",
+            stderr: "arahkan-daemon: $message",
+        }
+    }
+    let needs_config = match action {
+        .Help | .List | .Restore { .. } => explicit_config.is_some()
+        .Apply { route_opt, base_url_opt, .. } => {
+            explicit_config.is_some() || route_opt.is_none() || base_url_opt.is_none()
+        }
+    }
+    let config = if needs_config {
+        try {
+            load_connect_config(explicit_config)?
+        } catch {
+            CliError { message } => return ConnectCommandOutput {
+                exit_code: 1u8,
+                stdout: "",
+                stderr: "arahkan-daemon: $message",
+            }
+        }
+    } else {
+        arahkan.domain.GatewayConfig.default()
+    }
+    execute_connect_action(move action, config, platform, env)
+}
+
+priv fn run_connect_command(
+    args: Vec<str>,
+    explicit_config: Option<str>,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let platform = arahkan.gateway.current_connect_platform()
+    let env = arahkan.gateway.read_connect_path_env()
+    let out = execute_connect_cli(args, explicit_config, platform, env)
+    if !out.stdout.is_empty() {
+        if (try std.sys.Stdio.write_out(std.bytes.of_str(out.stdout))).is_err() {
+            return 1u8
+        }
+    }
+    if !out.stderr.is_empty() {
+        std.sys.Stdio.eprintln(out.stderr)
+    }
+    out.exit_code
+}

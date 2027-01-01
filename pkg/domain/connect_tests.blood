@@ -1,0 +1,468 @@
+namespace arahkan.domain
+
+test "connect tool parsing covers all seven coding tools and rejects unknown names" {
+    let tools = ConnectTool.all()
+    assert tools.len() == 7
+    assert ConnectTool.parse("claude-code")? == .ClaudeCode
+    assert ConnectTool.parse("codex")? == .Codex
+    assert ConnectTool.parse("aider")? == .Aider
+    assert ConnectTool.parse("cursor")? == .Cursor
+    assert ConnectTool.parse("cline")? == .Cline
+    assert ConnectTool.parse("opencode")? == .OpenCode
+    assert ConnectTool.parse("zed")? == .Zed
+    assert (try ConnectTool.parse("unknown-tool")) is .Err(.UnsupportedTool { .. })
+    assert ConnectTool.supported_slugs_text() == "claude-code, codex, aider, cursor, cline, opencode, zed"
+}
+
+test "connect resolves cross-platform default paths across Linux, macOS, and Windows" {
+    let linux_env = ConnectPathEnv {
+        home: .Some("/home/dev"),
+        xdg_config_home: .Some("/home/dev/.xdg"),
+    }
+    assert resolve_connect_target_path(.ClaudeCode, .Linux, linux_env)? == "/home/dev/.claude/settings.json"
+    assert resolve_connect_target_path(.Codex, .Linux, linux_env)? == "/home/dev/.codex/config.toml"
+    assert resolve_connect_target_path(.Aider, .Linux, linux_env)? == "/home/dev/.aider.conf.yml"
+    assert resolve_connect_target_path(.Cursor, .Linux, linux_env)? == "/home/dev/.xdg/Cursor/User/settings.json"
+    assert resolve_connect_target_path(.Cline, .Linux, linux_env)? == "/home/dev/.xdg/Code/User/settings.json"
+    assert resolve_connect_target_path(.OpenCode, .Linux, linux_env)? == "/home/dev/.xdg/opencode/opencode.json"
+    assert resolve_connect_target_path(.Zed, .Linux, linux_env)? == "/home/dev/.xdg/zed/settings.json"
+    assert resolve_connect_backup_dir(.Linux, linux_env)? == "/home/dev/.xdg/arahkan/connect-backups"
+
+    let mac_env = ConnectPathEnv {
+        home: .Some("/Users/dev"),
+    }
+    assert resolve_connect_target_path(.ClaudeCode, .MacOs, mac_env)? == "/Users/dev/.claude/settings.json"
+    assert resolve_connect_target_path(.Cursor, .MacOs, mac_env)? == "/Users/dev/Library/Application Support/Cursor/User/settings.json"
+    assert resolve_connect_target_path(.Cline, .MacOs, mac_env)? == "/Users/dev/Library/Application Support/Code/User/settings.json"
+    assert resolve_connect_target_path(.OpenCode, .MacOs, mac_env)? == "/Users/dev/.config/opencode/opencode.json"
+    assert resolve_connect_target_path(.Zed, .MacOs, mac_env)? == "/Users/dev/.config/zed/settings.json"
+    assert resolve_connect_backup_dir(.MacOs, mac_env)? == "/Users/dev/Library/Application Support/Arahkan/connect-backups"
+
+    let win_env = ConnectPathEnv {
+        appdata: .Some(r"C:\Users\dev\AppData\Roaming"),
+        userprofile: .Some(r"C:\Users\dev"),
+    }
+    assert resolve_connect_target_path(.ClaudeCode, .Windows, win_env)? == r"C:\Users\dev\.claude\settings.json"
+    assert resolve_connect_target_path(.Codex, .Windows, win_env)? == r"C:\Users\dev\.codex\config.toml"
+    assert resolve_connect_target_path(.Aider, .Windows, win_env)? == r"C:\Users\dev\.aider.conf.yml"
+    assert resolve_connect_target_path(.Cursor, .Windows, win_env)? == r"C:\Users\dev\AppData\Roaming\Cursor\User\settings.json"
+    assert resolve_connect_target_path(.Cline, .Windows, win_env)? == r"C:\Users\dev\AppData\Roaming\Code\User\settings.json"
+    assert resolve_connect_target_path(.OpenCode, .Windows, win_env)? == r"C:\Users\dev\.config\opencode\opencode.json"
+    assert resolve_connect_target_path(.Zed, .Windows, win_env)? == r"C:\Users\dev\AppData\Roaming\Zed\settings.json"
+    assert resolve_connect_backup_dir(.Windows, win_env)? == r"C:\Users\dev\AppData\Roaming\Arahkan\connect-backups"
+
+    let win_xdg_env = ConnectPathEnv {
+        userprofile: .Some(r"C:\Users\dev"),
+        xdg_config_home: .Some(r"C:\Users\dev\.xdg"),
+    }
+    assert resolve_connect_target_path(.OpenCode, .Windows, win_xdg_env)? == r"C:\Users\dev\.xdg\opencode\opencode.json"
+}
+
+test "connect derives default route and base URL from GatewayConfig" {
+    let empty_cfg = GatewayConfig.default()
+    assert default_connect_route(empty_cfg) == "chat"
+    assert default_connect_base_url(empty_cfg) == "http://127.0.0.1:8787"
+
+    let custom_cfg = GatewayConfig {
+        host: "0.0.0.0",
+        port: 9090,
+        routes: [RouteConfig { name: "coding" }],
+    }
+    assert default_connect_route(custom_cfg) == "coding"
+    assert default_connect_base_url(custom_cfg) == "http://127.0.0.1:9090"
+
+    let ipv6_any = GatewayConfig { host: "::", port: 8787 }
+    assert default_connect_base_url(ipv6_any) == "http://[::1]:8787"
+
+    let ipv6_loopback = GatewayConfig { host: "::1", port: 8787 }
+    assert default_connect_base_url(ipv6_loopback) == "http://[::1]:8787"
+
+    let tls_cfg = GatewayConfig {
+        host: "127.0.0.1",
+        port: 8443,
+        tls_cert_path: .Some("/etc/arahkan/cert.pem"),
+        tls_key_path: .Some("/etc/arahkan/key.pem"),
+    }
+    assert default_connect_base_url(tls_cfg) == "https://127.0.0.1:8443"
+}
+
+test "claude-code adapter patches settings.json preserving unrelated keys and env entries" {
+    let existing = r#"{
+  "theme": "dark",
+  "permissions": { "allow": ["Read"] },
+  "env": {
+    "CUSTOM_FLAG": "1",
+    "ANTHROPIC_BASE_URL": "https://old.example.com"
+  }
+}"#
+    let opts = ConnectOptions {
+        route: "coding",
+        base_url: "http://127.0.0.1:8787/v1/",
+        token: .Literal { value: "local-dev-token" },
+    }
+    let plan = plan_tool_connect(.ClaudeCode, opts, .Some(existing))?
+    let .Some(rendered) = plan.rendered_content else {
+        assert false
+        return
+    }
+    let parsed = std.json.Value.parse(rendered)?
+    assert parsed.get("theme")?.as_str() == .Some("dark")
+    assert parsed.get("permissions")?.get("allow")?.at(0)?.as_str() == .Some("Read")
+    assert parsed.get("model")?.as_str() == .Some("coding")
+    let env = parsed.get("env")?
+    assert env.get("CUSTOM_FLAG")?.as_str() == .Some("1")
+    assert env.get("ANTHROPIC_BASE_URL")?.as_str() == .Some("http://127.0.0.1:8787")
+    assert env.get("ANTHROPIC_MODEL")?.as_str() == .Some("coding")
+    assert env.get("ANTHROPIC_AUTH_TOKEN")?.as_str() == .Some("local-dev-token")
+
+    // Idempotent re-apply yields identical output.
+    let second = plan_tool_connect(.ClaudeCode, opts, .Some(rendered.clone()))?
+    assert second.rendered_content == .Some(rendered)
+
+    // EnvVar token emits shell export instruction without writing a literal secret.
+    let env_plan = plan_tool_connect(
+        .ClaudeCode,
+        ConnectOptions { route: "chat", base_url: "http://127.0.0.1:8787", token: .EnvVar { name: "ARAHKAN_TOKEN" } },
+        .None,
+    )?
+    let .Some(env_rendered) = env_plan.rendered_content else {
+        assert false
+        return
+    }
+    assert !env_rendered.contains("ANTHROPIC_AUTH_TOKEN")
+    assert env_plan.instructions.len() == 1
+    assert env_plan.instructions[0].contains("$$ARAHKAN_TOKEN")
+}
+
+priv fn toml_str(table: toml.Value, key: str) -> Option<str> {
+    match table.get(key) {
+        .Some(.Str { v }) => .Some(v)
+        _ => .None
+    }
+}
+
+test "codex adapter patches config.toml preserving unrelated keys and tables idempotently" {
+    let existing = """
+# User comment
+approval_policy = "on-request"
+model = "old-model"
+
+[mcp_servers.docs]
+command = "docs-mcp"
+
+[model_providers.arahkan]
+name = "Stale"
+base_url = "http://old:1234/v1"
+
+[profiles.fast]
+model = "gpt-5"
+"""
+    let opts = ConnectOptions {
+        route: "coding",
+        base_url: "http://127.0.0.1:8787",
+        token: .EnvVar { name: "ARAHKAN_INFERENCE_TOKEN" },
+    }
+    let plan = plan_tool_connect(.Codex, opts, .Some(existing))?
+    let .Some(rendered) = plan.rendered_content else {
+        assert false
+        return
+    }
+    assert rendered.contains("# User comment")
+    assert rendered.contains("approval_policy = \"on-request\"")
+    assert rendered.contains("model_provider = \"arahkan\"")
+    assert rendered.contains("model = \"coding\"")
+    assert rendered.contains("[mcp_servers.docs]")
+    assert rendered.contains("[profiles.fast]")
+    assert !rendered.contains("Stale")
+    let doc = toml.parse(rendered)?
+    assert toml_str(doc, "model_provider") == .Some("arahkan")
+    assert toml_str(doc, "model") == .Some("coding")
+    let .Some(providers) = doc.get("model_providers") else {
+        assert false
+        return
+    }
+    let .Some(arahkan) = providers.get("arahkan") else {
+        assert false
+        return
+    }
+    assert toml_str(arahkan, "base_url") == .Some("http://127.0.0.1:8787/v1")
+    assert toml_str(arahkan, "wire_api") == .Some("responses")
+    assert toml_str(arahkan, "env_key") == .Some("ARAHKAN_INFERENCE_TOKEN")
+    assert plan.instructions.len() == 1
+
+    // Idempotent re-apply yields byte-identical output.
+    let second = plan_tool_connect(.Codex, opts, .Some(rendered.clone()))?
+    assert second.rendered_content == .Some(rendered)
+
+    // Literal token writes Authorization header cleanly.
+    let lit = plan_tool_connect(
+        .Codex,
+        ConnectOptions { route: "chat", base_url: "http://127.0.0.1:8787", token: .Literal { value: "tok-123" } },
+        .None,
+    )?
+    let .Some(lit_rendered) = lit.rendered_content else {
+        assert false
+        return
+    }
+    let lit_doc = toml.parse(lit_rendered)?
+    let .Some(lit_providers) = lit_doc.get("model_providers") else {
+        assert false
+        return
+    }
+    let .Some(lit_arahkan) = lit_providers.get("arahkan") else {
+        assert false
+        return
+    }
+    let .Some(hdrs) = lit_arahkan.get("http_headers") else {
+        assert false
+        return
+    }
+    assert toml_str(hdrs, "Authorization") == .Some("Bearer tok-123")
+
+    // Rejects malformed TOML without corrupting.
+    assert (try plan_tool_connect(.Codex, opts, .Some("[broken"))).is_err()
+
+    // Multiline nested arrays (even without trailing comma), multiline model values,
+    // and existing dotted model_providers.arahkan keys are handled cleanly.
+    let tricky = """
+matrix = [
+  [1, 2],
+  [3, 4]
+]
+model = '''
+old-multiline
+'''
+model_providers.arahkan.base_url = "http://old:1234/v1"
+"""
+    let tricky_plan = plan_tool_connect(.Codex, opts, .Some(tricky))?
+    let .Some(tricky_rendered) = tricky_plan.rendered_content else {
+        assert false
+        return
+    }
+    let tricky_doc = toml.parse(tricky_rendered)?
+    assert toml_str(tricky_doc, "model_provider") == .Some("arahkan")
+    assert toml_str(tricky_doc, "model") == .Some("coding")
+    let .Some(tricky_providers) = tricky_doc.get("model_providers") else {
+        assert false
+        return
+    }
+    let .Some(tricky_arahkan) = tricky_providers.get("arahkan") else {
+        assert false
+        return
+    }
+    assert toml_str(tricky_arahkan, "base_url") == .Some("http://127.0.0.1:8787/v1")
+}
+
+test "aider adapter patches .aider.conf.yml preserving comments, lists, and unrelated keys" {
+    let existing = """
+# Keep this comment
+auto-commits: false
+read:
+- CONVENTIONS.md
+model: "openai/old"
+...
+"""
+    let opts = ConnectOptions {
+        route: "coding",
+        base_url: "http://127.0.0.1:8787/v1",
+        token: .EnvVar { name: "ARAHKAN_KEY" },
+    }
+    let plan = plan_tool_connect(.Aider, opts, .Some(existing))?
+    let .Some(rendered) = plan.rendered_content else {
+        assert false
+        return
+    }
+    assert rendered.contains("# Keep this comment")
+    assert rendered.contains("auto-commits: false")
+    assert rendered.contains("- CONVENTIONS.md")
+    assert rendered.contains("openai-api-base: \"http://127.0.0.1:8787/v1\"")
+    assert rendered.contains("model: \"openai/coding\"")
+    assert !rendered.contains("openai-api-key:")
+    assert plan.instructions.len() == 1
+    assert plan.instructions[0].contains("$$ARAHKAN_KEY")
+    // Managed keys inserted before the YAML document-end marker `...`.
+    let base_pos = rendered.find("openai-api-base:")?
+    let end_pos = rendered.find("...")?
+    assert base_pos < end_pos
+
+    // Idempotent re-apply yields byte-identical output.
+    let second = plan_tool_connect(.Aider, opts, .Some(rendered.clone()))?
+    assert second.rendered_content == .Some(rendered)
+
+    // Literal token writes openai-api-key.
+    let lit = plan_tool_connect(
+        .Aider,
+        ConnectOptions { route: "chat", base_url: "http://127.0.0.1:8787", token: .Literal { value: "local-secret" } },
+        .None,
+    )?
+    let .Some(lit_rendered) = lit.rendered_content else {
+        assert false
+        return
+    }
+    assert lit_rendered.contains("openai-api-key: \"local-secret\"")
+
+    // Rejects top-level YAML sequence (before any mapping key).
+    assert (try plan_tool_connect(.Aider, opts, .Some("- not-a-mapping\n"))).is_err()
+}
+
+test "opencode adapter patches opencode.json preserving other providers and routes" {
+    let existing = r#"{
+  "theme": "tokyo",
+  "provider": {
+    "other": { "name": "Other" },
+    "arahkan": {
+      "models": {
+        "fast": { "name": "fast" }
+      }
+    }
+  }
+}"#
+    let opts = ConnectOptions {
+        route: "coding",
+        base_url: "http://127.0.0.1:8787",
+        token: .EnvVar { name: "ARAHKAN_KEY" },
+    }
+    let plan = plan_tool_connect(.OpenCode, opts, .Some(existing))?
+    let .Some(rendered) = plan.rendered_content else {
+        assert false
+        return
+    }
+    let parsed = std.json.Value.parse(rendered)?
+    assert parsed.get("theme")?.as_str() == .Some("tokyo")
+    assert parsed.get("model")?.as_str() == .Some("arahkan/coding")
+    let provider = parsed.get("provider")?
+    assert provider.get("other")?.get("name")?.as_str() == .Some("Other")
+    let arahkan = provider.get("arahkan")?
+    assert arahkan.get("npm")?.as_str() == .Some("@ai-sdk/openai-compatible")
+    assert arahkan.get("options")?.get("baseURL")?.as_str() == .Some("http://127.0.0.1:8787/v1")
+    assert arahkan.get("options")?.get("apiKey")?.as_str() == .Some("{env:ARAHKAN_KEY}")
+    assert arahkan.get("models")?.get("fast")?.get("name")?.as_str() == .Some("fast")
+    assert arahkan.get("models")?.get("coding")?.get("name")?.as_str() == .Some("coding")
+
+    let second = plan_tool_connect(.OpenCode, opts, .Some(rendered.clone()))?
+    assert second.rendered_content == .Some(rendered)
+}
+
+test "zed adapter patches JSONC settings.json preserving unrelated settings, custom model fields, and ARAHKAN_API_KEY hint" {
+    let existing = r#"{
+  // Zed JSONC comment
+  "buffer_font_size": 14,
+  "language_models": {
+    "openai_compatible": {
+      "local_ollama": { "api_url": "http://127.0.0.1:11434/v1" },
+      "arahkan": {
+        "available_models": [
+          { "name": "fast", "display_name": "Fast", "max_tokens": 64000 },
+          { "name": "coding", "display_name": "My Coding", "max_tokens": 200000, "capabilities": { "tools": true } },
+        ],
+      },
+    },
+  },
+}"#
+    let opts = ConnectOptions {
+        route: "coding",
+        base_url: "http://127.0.0.1:8787",
+        token: .EnvVar { name: "ARAHKAN_KEY" },
+    }
+    let plan = plan_tool_connect(.Zed, opts, .Some(existing))?
+    let .Some(rendered) = plan.rendered_content else {
+        assert false
+        return
+    }
+    let parsed = std.json.Value.parse(rendered)?
+    assert parsed.get("buffer_font_size")?.as_i64() == .Some(14)
+    let oai = parsed.get("language_models")?.get("openai_compatible")?
+    assert oai.get("local_ollama")?.get("api_url")?.as_str() == .Some("http://127.0.0.1:11434/v1")
+    let arahkan = oai.get("arahkan")?
+    assert arahkan.get("api_url")?.as_str() == .Some("http://127.0.0.1:8787/v1")
+    let models = arahkan.get("available_models")?
+    assert models.at(0)?.get("name")?.as_str() == .Some("fast")
+    assert models.at(1)?.get("name")?.as_str() == .Some("coding")
+    assert models.at(1)?.get("display_name")?.as_str() == .Some("My Coding")
+    assert models.at(1)?.get("max_tokens")?.as_i64() == .Some(200000)
+    assert models.at(1)?.get("capabilities")?.get("tools")?.as_bool() == .Some(true)
+    assert parsed.get("agent")?.get("default_model")?.get("provider")?.as_str() == .Some("arahkan")
+    assert parsed.get("agent")?.get("default_model")?.get("model")?.as_str() == .Some("coding")
+    assert plan.instructions.len() == 1
+    assert plan.instructions[0].contains("ARAHKAN_API_KEY")
+    assert !plan.instructions[0].contains("OPENAI_API_KEY")
+
+    let second = plan_tool_connect(.Zed, opts, .Some(rendered.clone()))?
+    assert second.rendered_content == .Some(rendered)
+}
+
+test "cline adapter emits UI-only instructions without modifying VS Code settings.json" {
+    let opts = ConnectOptions {
+        route: "coding",
+        base_url: "http://127.0.0.1:8787",
+        token: .Literal { value: "should-not-be-written-to-settings" },
+    }
+    let plan = plan_tool_connect(.Cline, opts, .Some(r#"{"editor.fontSize":13}"#))?
+    assert plan.mode == .UiInstructionsOnly
+    assert plan.rendered_content.is_none()
+    assert plan.openai_base_url == "http://127.0.0.1:8787/v1"
+    let joined = std.text.join(plan.instructions, "\n")
+    assert joined.contains("http://127.0.0.1:8787/v1")
+    assert joined.contains("coding")
+    assert !joined.contains("should-not-be-written-to-settings")
+    assert ConnectTool.disconnect_instructions(.Cline).len() >= 2
+}
+
+test "cursor adapter emits UI-only instructions without writing settings.json" {
+    let opts = ConnectOptions {
+        route: "chat",
+        base_url: "http://127.0.0.1:8787",
+        token: .EnvVar { name: "ARAHKAN_KEY" },
+    }
+    let plan = plan_tool_connect(.Cursor, opts, .Some(r#"{"editor.tabSize":2}"#))?
+    assert plan.mode == .UiInstructionsOnly
+    assert plan.rendered_content.is_none()
+    assert plan.openai_base_url == "http://127.0.0.1:8787/v1"
+    assert plan.instructions.len() >= 4
+    let joined = std.text.join(plan.instructions, "\n")
+    assert joined.contains("http://127.0.0.1:8787/v1")
+    assert joined.contains("chat")
+    assert joined.contains("ARAHKAN_KEY")
+    assert ConnectTool.disconnect_instructions(.Cursor).len() >= 2
+}
+
+test "connect validates URLs strictly, blocks non-loopback cleartext credentials, and honors path overrides" {
+    assert (try plan_tool_connect(.ClaudeCode, ConnectOptions { route: "", base_url: "http://127.0.0.1:8787" }, .None)).is_err()
+    assert (try plan_tool_connect(.ClaudeCode, ConnectOptions { route: "chat", base_url: "ftp://127.0.0.1:8787" }, .None)).is_err()
+    assert (try plan_tool_connect(.ClaudeCode, ConnectOptions { route: "chat", base_url: "http://127.0.0.1:8787 bad" }, .None)).is_err()
+    assert (try plan_tool_connect(.ClaudeCode, ConnectOptions { route: "chat", base_url: "http://:8787" }, .None)).is_err()
+    assert (try plan_tool_connect(.ClaudeCode, ConnectOptions { route: "chat", base_url: "http:///v1" }, .None)).is_err()
+    assert (try plan_tool_connect(.ClaudeCode, ConnectOptions { route: "chat", base_url: "http://user:pass@127.0.0.1:8787" }, .None)).is_err()
+    assert (try plan_tool_connect(.ClaudeCode, ConnectOptions { route: "chat", base_url: "http://127.0.0.1:8787?x=1" }, .None)).is_err()
+    assert (try plan_tool_connect(.ClaudeCode, ConnectOptions { route: "chat", base_url: "http://127.0.0.1:8787", token: .EnvVar { name: "1BAD" } }, .None)).is_err()
+
+    // Non-loopback cleartext http:// with a token must fail closed; https:// and loopback http:// succeed.
+    assert (try plan_tool_connect(
+        .ClaudeCode,
+        ConnectOptions { route: "chat", base_url: "http://gateway.example.com:8787", token: .Literal { value: "secret" } },
+        .None,
+    )).is_err()
+    assert (try plan_tool_connect(
+        .ClaudeCode,
+        ConnectOptions { route: "chat", base_url: "http://gateway.example.com:8787", token: .EnvVar { name: "ARAHKAN_TOKEN" } },
+        .None,
+    )).is_err()
+    assert (try plan_tool_connect(
+        .ClaudeCode,
+        ConnectOptions { route: "chat", base_url: "https://gateway.example.com:8787", token: .Literal { value: "secret" } },
+        .None,
+    )).is_ok()
+    assert (try plan_tool_connect(
+        .ClaudeCode,
+        ConnectOptions { route: "chat", base_url: "http://[::1]:8787", token: .Literal { value: "secret" } },
+        .None,
+    )).is_ok()
+
+    let env = ConnectPathEnv {
+        home: .Some("/home/dev"),
+        codex_home: .Some("/tmp/custom-codex/"),
+        arahkan_backup_dir: .Some("/tmp/my-backups"),
+    }
+    assert resolve_connect_target_path(.Codex, .Linux, env)? == "/tmp/custom-codex/config.toml"
+    assert resolve_connect_backup_dir(.Linux, env)? == "/tmp/my-backups"
+}

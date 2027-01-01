@@ -1,19 +1,15 @@
 namespace arahkan.gateway
 
-priv fn is_absolute_config_path(path: str) -> bool {
-    if path.starts_with("/") || path.starts_with("\\") {
-        return true
-    }
-    path.len() >= 3 && path.byte(1) == ':' && (path.byte(2) == '/' || path.byte(2) == '\\')
-}
-
-priv fn join_config_parent(parent: str, leaf: str) -> str {
-    if parent.is_empty() { leaf.clone() } else { std.path.join(parent, leaf) }
+priv fn join_config_parent(flavor: std.path.PathFlavor, parent: str, leaf: str) -> str {
+    if parent.is_empty() { leaf.clone() } else { std.path.join_in(flavor, parent, leaf) }
 }
 
 /// Follows a config symlink chain to the file an operator actually edits, so
 /// the atomic rename replaces that file and never the link itself.
-priv fn resolve_config_target(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn resolve_config_target_in(
+    flavor: std.path.PathFlavor,
+    path: str,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let current = path.clone()
     for _ in 0..8 {
         let st = try {
@@ -32,11 +28,7 @@ priv fn resolve_config_target(path: str) -> str needs { std.sys.Fs } fails { std
             .Other => fail std.sys.io(.Invalid, current)
             .Symlink => {
                 let link = std.sys.Fs.read_link(current)?
-                current = if is_absolute_config_path(link) {
-                    link.clone()
-                } else {
-                    join_config_parent(std.path.parent(current) ?? "", link)
-                }
+                current = join_config_parent(flavor, std.path.parent_in(flavor, current) ?? "", link)
             }
         }
     }
@@ -48,28 +40,37 @@ pub fn persist_config_toml(path: str, toml: str) needs { std.sys.Fs } fails { st
     write_owner_only_atomic(path, toml)?
 }
 
-/// Writes text atomically: an exclusive owner-only temp file in the
-/// same directory is written, synced, closed, and renamed over the
-/// target, then the directory is synced. Any failure before the
-/// rename removes the temp file and leaves the previous file intact.
-/// The published file is owner-only (0600) on POSIX regardless of the
-/// previous file mode. A symlinked target is followed to the file it
-/// names, never replaced itself.
+/// Writes text atomically with owner-only permissions (0600 on POSIX);
+/// see write_bytes_atomic_mode_in.
 pub fn write_owner_only_atomic(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_bytes_atomic_mode_in(std.path.host_flavor(), path, std.bytes.of_str(text).view_of(), 0o600u32)?
+}
+
+/// Writes bytes atomically with the given POSIX file mode under `flavor`:
+/// an exclusive temp file in the same directory is written, synced, closed,
+/// and renamed over the target, then the directory is synced. Any failure
+/// before the rename removes the temp file and leaves the previous file
+/// intact. A symlinked target is followed to the file it names, never
+/// replaced itself.
+priv fn write_bytes_atomic_mode_in(
+    flavor: std.path.PathFlavor,
+    path: str,
+    bytes: [u8],
+    mode: u32,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
     if path.trim_view().is_empty() {
         fail std.sys.io(.Invalid, path)
     }
-    let target = resolve_config_target(path)?
-    let parent = std.path.parent(target) ?? ""
-    let leaf = std.path.file_name(target) catch {
+    let target = resolve_config_target_in(flavor, path)?
+    let parent = std.path.parent_in(flavor, target) ?? ""
+    let leaf = std.path.file_name_in(flavor, target) catch {
         std.NotFound {} => fail std.sys.io(.Invalid, target)
     }
-    let bytes = std.bytes.of_str(text)
     for attempt in 0..16 {
         let (pid, nonce) = std.sys.Fs.temp_seed(leaf)
-        let temp = join_config_parent(parent, ".${leaf}.tmp-$pid-$nonce-$attempt")
+        let temp = join_config_parent(flavor, parent, ".${leaf}.tmp-$pid-$nonce-$attempt")
         let fd = try {
-            std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 0o600u32)?
+            std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, mode)?
         } catch {
             std.sys.IoError { kind, .. } => {
                 if kind is .Exists && attempt < 15 {
@@ -79,7 +80,7 @@ pub fn write_owner_only_atomic(path: str, text: str) needs { std.sys.Fs } fails 
             }
         }
         let written = try {
-            std.sys.Fs.write_all(fd, bytes.view_of())?
+            std.sys.Fs.write_all(fd, bytes)?
             std.sys.Fs.sync(fd, .Stable)?
         }
         match written {
@@ -106,7 +107,7 @@ pub fn write_owner_only_atomic(path: str, text: str) needs { std.sys.Fs } fails 
                 fail std.sys.io(kind, target)
             }
         }
-        // The new config is published; a directory flush failure on a
+        // The new file is published; a directory flush failure on a
         // filesystem without directory sync must not report the edit lost.
         try {
             std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?

@@ -1,0 +1,552 @@
+namespace arahkan.gateway
+
+@derive(Eq, Show)
+pub enum ConnectStoreError {
+    Domain { err: arahkan.domain.ConnectError }
+    Io { path: str, message: str }
+    InvalidUtf8 { path: str }
+    NoBackupFound { tool: str }
+    CorruptBackup { path: str, message: str }
+}
+
+pub fn ConnectStoreError.describe(err: ConnectStoreError) -> str {
+    match err {
+        .Domain { err: inner } => inner.describe()
+        .Io { path, message } => "filesystem error at '$path': $message"
+        .InvalidUtf8 { path } => "config file '$path' is not valid UTF-8"
+        .NoBackupFound { tool } => "no backup found for '$tool'"
+        .CorruptBackup { path, message } => "corrupt backup at '$path': $message"
+    }
+}
+
+@derive(Eq, Show)
+pub struct ConnectToolStatus {
+    pub tool: arahkan.domain.ConnectTool
+    pub mode: arahkan.domain.ConnectTargetMode
+    pub target_path: Option<str>
+    pub config_exists: bool
+    pub has_backup: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum ConnectApplyOutcome {
+    Created
+    Updated
+    AlreadyConfigured
+    UiInstructionsOnly
+}
+
+// Deliberately omits Show because rendered_content may embed a literal local inference token.
+@derive(Eq)
+pub struct ConnectApplyResult {
+    pub tool: arahkan.domain.ConnectTool
+    pub mode: arahkan.domain.ConnectTargetMode
+    pub outcome: ConnectApplyOutcome
+    pub target_path: str
+    pub backup_record_path: Option<str> = .None
+    pub backup_file_path: Option<str> = .None
+    pub rendered_content: Option<str> = .None
+    pub instructions: Vec<str> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum ConnectRestoreOutcome {
+    RestoredBackup
+    RemovedCreatedFile
+    NoFilesModified
+}
+
+@derive(Eq, Show)
+pub struct ConnectRestoreResult {
+    pub tool: arahkan.domain.ConnectTool
+    pub outcome: ConnectRestoreOutcome
+    pub target_path: str
+    pub instructions: Vec<str> = []
+}
+
+pub fn current_connect_platform() -> arahkan.domain.ConnectPlatform {
+    match std.os.target() {
+        .MacOs => .MacOs
+        .Windows => .Windows
+        _ => .Linux
+    }
+}
+
+pub fn read_connect_path_env() -> arahkan.domain.ConnectPathEnv needs { std.sys.Env } {
+    arahkan.domain.ConnectPathEnv {
+        home: std.sys.Env.var("HOME"),
+        xdg_config_home: std.sys.Env.var("XDG_CONFIG_HOME"),
+        appdata: std.sys.Env.var("APPDATA"),
+        userprofile: std.sys.Env.var("USERPROFILE"),
+        codex_home: std.sys.Env.var("CODEX_HOME"),
+        arahkan_backup_dir: std.sys.Env.var("ARAHKAN_CONNECT_BACKUP_DIR"),
+    }
+}
+
+priv fn connect_path_flavor(platform: arahkan.domain.ConnectPlatform) -> std.path.PathFlavor {
+    if platform is .Windows {
+        .Windows
+    } else {
+        .Posix
+    }
+}
+
+priv fn ensure_connect_parent_dir(
+    flavor: std.path.PathFlavor,
+    path: str,
+) needs { std.sys.Fs } fails { ConnectStoreError } {
+    let parent = std.path.parent_in(flavor, path) ?? ""
+    if parent.is_empty() || parent == "." || std.path.is_root_in(flavor, parent) {
+        return
+    }
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Io { path: parent, message: "$kind" }
+    }
+}
+
+priv fn ensure_connect_owner_only_dir(
+    flavor: std.path.PathFlavor,
+    dir: str,
+) needs { std.sys.Fs } fails { ConnectStoreError } {
+    let exists = try {
+        std.sys.Fs.exists(dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Io { path: dir.clone(), message: "$kind" }
+    }
+    if exists {
+        return
+    }
+    ensure_connect_parent_dir(flavor, dir)?
+    try {
+        std.sys.Fs.create_dir_mode(dir, 0o700u32)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .Exists {
+                return
+            }
+            fail .Io { path: dir.clone(), message: "$kind" }
+        }
+    }
+}
+
+priv fn path_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.exists(path)).ok() ?? false
+}
+
+priv fn has_any_backup(tool_backup_dir: str) -> bool needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(tool_backup_dir) else {
+        return false
+    }
+    for entry in entries {
+        if entry.name.ends_with(".meta.json") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_safe_backup_leaf(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return false
+    }
+    !name.contains("/") && !name.contains("\\") && !name.contains("..")
+}
+
+pub fn list_connect_tools(
+    platform: arahkan.domain.ConnectPlatform,
+    env: arahkan.domain.ConnectPathEnv,
+) -> Vec<ConnectToolStatus> needs { std.sys.Fs } {
+    let flavor = connect_path_flavor(platform)
+    let backup_root = (try arahkan.domain.resolve_connect_backup_dir(platform, env)).ok()
+    let statuses: Vec<ConnectToolStatus> = []
+    for tool in arahkan.domain.ConnectTool.all() {
+        let target_opt = (try arahkan.domain.resolve_connect_target_path(tool, platform, env)).ok()
+        let exists = if target_opt is .Some(p) { path_exists_quiet(p) } else { false }
+        let has_bak = if backup_root is .Some(root) {
+            has_any_backup(std.path.join_in(flavor, root, tool.slug()))
+        } else {
+            false
+        }
+        statuses.push(ConnectToolStatus {
+            tool,
+            mode: tool.target_mode(),
+            target_path: move target_opt,
+            config_exists: exists,
+            has_backup: has_bak,
+        })
+    }
+    statuses
+}
+
+priv struct PlannedConnectTarget {
+    priv target_path: str
+    priv existed_before: bool
+    priv existing_bytes: Vec<u8>
+    priv plan: arahkan.domain.ConnectPlan
+    priv already_configured: bool
+}
+
+priv fn load_and_plan_connect_target(
+    tool: arahkan.domain.ConnectTool,
+    options: arahkan.domain.ConnectOptions,
+    platform: arahkan.domain.ConnectPlatform,
+    env: arahkan.domain.ConnectPathEnv,
+) -> PlannedConnectTarget needs { std.sys.Fs } fails { ConnectStoreError } {
+    let target_path = arahkan.domain.resolve_connect_target_path(tool, platform, env) catch {
+        err => fail .Domain { err }
+    }
+    if tool.target_mode() is .UiInstructionsOnly {
+        let plan = arahkan.domain.plan_tool_connect(tool, options, .None) catch {
+            err => fail .Domain { err }
+        }
+        return PlannedConnectTarget {
+            target_path,
+            existed_before: path_exists_quiet(target_path),
+            existing_bytes: [],
+            plan,
+            already_configured: false,
+        }
+    }
+
+    let existed_before = try {
+        std.sys.Fs.exists(target_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Io { path: target_path.clone(), message: "$kind" }
+    }
+    let existing_bytes: Vec<u8> = []
+    let existing_text: Option<str> = .None
+    if existed_before {
+        existing_bytes = std.sys.Fs.read(target_path) catch {
+            std.sys.IoError { kind, .. } => fail .Io { path: target_path.clone(), message: "$kind" }
+        }
+        let decoded = std.text.from_utf8(existing_bytes) catch {
+            std.Malformed {} => fail .InvalidUtf8 { path: target_path.clone() }
+        }
+        existing_text = .Some(decoded)
+    }
+
+    let plan = arahkan.domain.plan_tool_connect(tool, options, existing_text) catch {
+        err => fail .Domain { err }
+    }
+    let already_configured = if existed_before && plan.rendered_content is .Some(rendered) {
+        existing_bytes == std.bytes.of_str(rendered)
+    } else {
+        false
+    }
+    PlannedConnectTarget {
+        target_path,
+        existed_before,
+        existing_bytes,
+        plan,
+        already_configured,
+    }
+}
+
+pub fn preview_connect_tool(
+    tool: arahkan.domain.ConnectTool,
+    options: arahkan.domain.ConnectOptions,
+    platform: arahkan.domain.ConnectPlatform,
+    env: arahkan.domain.ConnectPathEnv,
+) -> ConnectApplyResult needs { std.sys.Fs } fails { ConnectStoreError } {
+    let loaded = load_and_plan_connect_target(tool, options, platform, env)?
+    let outcome: ConnectApplyOutcome = if loaded.plan.mode is .UiInstructionsOnly || loaded.plan.rendered_content.is_none() {
+        .UiInstructionsOnly
+    } else if loaded.already_configured {
+        .AlreadyConfigured
+    } else if loaded.existed_before {
+        .Updated
+    } else {
+        .Created
+    }
+    ConnectApplyResult {
+        tool,
+        mode: loaded.plan.mode,
+        outcome,
+        target_path: loaded.target_path,
+        backup_record_path: .None,
+        backup_file_path: .None,
+        rendered_content: loaded.plan.rendered_content,
+        instructions: loaded.plan.instructions,
+    }
+}
+
+priv fn pick_backup_stem(
+    flavor: std.path.PathFlavor,
+    tool_backup_dir: str,
+    now_ms: u64,
+) -> (str, u64) needs { std.sys.Fs } fails { ConnectStoreError } {
+    for seq in 0u64..10000u64 {
+        let stem = "$now_ms-$seq"
+        let meta_path = std.path.join_in(flavor, tool_backup_dir, "$stem.meta.json")
+        let exists = try {
+            std.sys.Fs.exists(meta_path)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail .Io { path: meta_path, message: "$kind" }
+        }
+        if !exists {
+            return (stem, seq)
+        }
+    }
+    fail .Io { path: tool_backup_dir.clone(), message: "exhausted backup sequence slots" }
+}
+
+priv fn target_write_mode(
+    flavor: std.path.PathFlavor,
+    target_path: str,
+    existed_before: bool,
+    token: arahkan.domain.ConnectToken,
+) -> u32 needs { std.sys.Fs } {
+    if token is .Literal { .. } {
+        return 0o600u32
+    }
+    if existed_before {
+        let resolved = (try resolve_config_target_in(flavor, target_path)).ok() ?? target_path.clone()
+        if (try std.sys.Fs.lstat(resolved)) is .Ok(st) {
+            let masked = st.mode.to_u32() & 0o777u32
+            if masked != 0u32 {
+                return masked | 0o600u32
+            }
+        }
+    }
+    0o600u32
+}
+
+priv fn cleanup_staged_backup(meta_path: str, backup_file_path: Option<str>) needs { std.sys.Fs } {
+    std.sys.Fs.remove(meta_path) ?? ()
+    if backup_file_path is .Some(bak_path) {
+        std.sys.Fs.remove(bak_path) ?? ()
+    }
+}
+
+pub fn apply_connect_tool(
+    tool: arahkan.domain.ConnectTool,
+    options: arahkan.domain.ConnectOptions,
+    platform: arahkan.domain.ConnectPlatform,
+    env: arahkan.domain.ConnectPathEnv,
+) -> ConnectApplyResult needs { std.sys.Fs, std.sys.Clock } fails { ConnectStoreError } {
+    let loaded = load_and_plan_connect_target(tool, options, platform, env)?
+    let .Some(rendered) = loaded.plan.rendered_content.clone() else {
+        return ConnectApplyResult {
+            tool,
+            mode: loaded.plan.mode,
+            outcome: .UiInstructionsOnly,
+            target_path: loaded.target_path,
+            backup_record_path: .None,
+            backup_file_path: .None,
+            rendered_content: .None,
+            instructions: loaded.plan.instructions,
+        }
+    }
+
+    // Idempotent apply: if the target already has byte-identical content, leave
+    // the file and existing backup stack untouched.
+    if loaded.already_configured {
+        return ConnectApplyResult {
+            tool,
+            mode: loaded.plan.mode,
+            outcome: .AlreadyConfigured,
+            target_path: loaded.target_path,
+            backup_record_path: .None,
+            backup_file_path: .None,
+            rendered_content: .Some(rendered),
+            instructions: loaded.plan.instructions,
+        }
+    }
+
+    let flavor = connect_path_flavor(platform)
+    let backup_root = arahkan.domain.resolve_connect_backup_dir(platform, env) catch {
+        err => fail .Domain { err }
+    }
+    let tool_backup_dir = std.path.join_in(flavor, backup_root, tool.slug())
+    ensure_connect_owner_only_dir(flavor, backup_root)?
+    ensure_connect_owner_only_dir(flavor, tool_backup_dir)?
+
+    let now_ms = wall_ms()
+    let (stem, seq) = pick_backup_stem(flavor, tool_backup_dir, now_ms)?
+    let backup_file_name: Option<str> = .None
+    let backup_file_path: Option<str> = .None
+    if loaded.existed_before {
+        let leaf = "$stem.bak"
+        let bak_path = std.path.join_in(flavor, tool_backup_dir, leaf)
+        write_bytes_atomic_mode_in(flavor, bak_path, loaded.existing_bytes.view_of(), 0o600u32) catch {
+            std.sys.IoError { kind, .. } => fail .Io { path: bak_path, message: "$kind" }
+        }
+        backup_file_name = .Some(leaf)
+        backup_file_path = .Some(bak_path)
+    }
+
+    let record = arahkan.domain.ConnectBackupRecord {
+        schema_version: 1,
+        tool: tool.slug(),
+        target_path: loaded.target_path.clone(),
+        created_at_ms: now_ms,
+        sequence: seq,
+        existed: loaded.existed_before,
+        backup_file: backup_file_name,
+    }
+    let meta_path = std.path.join_in(flavor, tool_backup_dir, "$stem.meta.json")
+    let meta_text = "${std.json.encode(record)}\n"
+    write_bytes_atomic_mode_in(flavor, meta_path, std.bytes.of_str(meta_text).view_of(), 0o600u32) catch {
+        std.sys.IoError { kind, .. } => {
+            if backup_file_path is .Some(bak_path) {
+                std.sys.Fs.remove(bak_path) ?? ()
+            }
+            fail .Io { path: meta_path, message: "$kind" }
+        }
+    }
+
+    // If writing the target fails, remove the staged backup so no orphaned
+    // restore record remains on top of the backup stack.
+    try {
+        ensure_connect_parent_dir(flavor, loaded.target_path)?
+        let write_mode = target_write_mode(flavor, loaded.target_path, loaded.existed_before, options.token)
+        write_bytes_atomic_mode_in(flavor, loaded.target_path, std.bytes.of_str(rendered).view_of(), write_mode) catch {
+            std.sys.IoError { kind, .. } => fail .Io { path: loaded.target_path.clone(), message: "$kind" }
+        }
+    } catch {
+        err => {
+            cleanup_staged_backup(meta_path, backup_file_path)
+            fail err
+        }
+    }
+
+    ConnectApplyResult {
+        tool,
+        mode: loaded.plan.mode,
+        outcome: if loaded.existed_before { .Updated } else { .Created },
+        target_path: loaded.target_path,
+        backup_record_path: .Some(meta_path),
+        backup_file_path,
+        rendered_content: .Some(rendered),
+        instructions: loaded.plan.instructions,
+    }
+}
+
+priv struct LoadedBackup {
+    priv meta_path: str
+    priv meta_name: str
+    priv record: arahkan.domain.ConnectBackupRecord
+}
+
+priv fn is_newer_backup(candidate: LoadedBackup, best: LoadedBackup) -> bool {
+    if candidate.record.created_at_ms != best.record.created_at_ms {
+        return candidate.record.created_at_ms > best.record.created_at_ms
+    }
+    if candidate.record.sequence != best.record.sequence {
+        return candidate.record.sequence > best.record.sequence
+    }
+    candidate.meta_name > best.meta_name
+}
+
+pub fn restore_connect_tool(
+    tool: arahkan.domain.ConnectTool,
+    platform: arahkan.domain.ConnectPlatform,
+    env: arahkan.domain.ConnectPathEnv,
+) -> ConnectRestoreResult needs { std.sys.Fs } fails { ConnectStoreError } {
+    let target_path = arahkan.domain.resolve_connect_target_path(tool, platform, env) catch {
+        err => fail .Domain { err }
+    }
+    if tool.target_mode() is .UiInstructionsOnly {
+        return ConnectRestoreResult {
+            tool,
+            outcome: .NoFilesModified,
+            target_path,
+            instructions: tool.disconnect_instructions(),
+        }
+    }
+
+    let flavor = connect_path_flavor(platform)
+    let backup_root = arahkan.domain.resolve_connect_backup_dir(platform, env) catch {
+        err => fail .Domain { err }
+    }
+    let tool_backup_dir = std.path.join_in(flavor, backup_root, tool.slug())
+    let entries = try {
+        std.sys.Fs.list(tool_backup_dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                fail .NoBackupFound { tool: tool.slug() }
+            }
+            fail .Io { path: tool_backup_dir, message: "$kind" }
+        }
+    }
+
+    let newest: Option<LoadedBackup> = .None
+    for entry in entries {
+        if !entry.name.ends_with(".meta.json") {
+            continue
+        }
+        let meta_path = std.path.join_in(flavor, tool_backup_dir, entry.name)
+        let text = std.sys.Fs.read_text(meta_path) catch {
+            std.sys.IoError { kind, .. } => fail .Io { path: meta_path, message: "$kind" }
+            std.Malformed {} => fail .CorruptBackup { path: meta_path, message: "metadata is not valid UTF-8" }
+        }
+        let record = std.json.decode<arahkan.domain.ConnectBackupRecord>(text) catch {
+            std.json.Bad { .. } => fail .CorruptBackup { path: meta_path, message: "metadata JSON could not be decoded" }
+        }
+        if record.tool != tool.slug() {
+            fail .CorruptBackup { path: meta_path, message: "backup tool '${record.tool}' does not match '${tool.slug()}'" }
+        }
+        let candidate = LoadedBackup { meta_path, meta_name: entry.name.clone(), record }
+        newest = match newest {
+            .None => .Some(move candidate)
+            .Some(best) => {
+                if is_newer_backup(candidate, best) {
+                    .Some(move candidate)
+                } else {
+                    .Some(move best)
+                }
+            }
+        }
+    }
+
+    let .Some(selected) = move newest else {
+        fail .NoBackupFound { tool: tool.slug() }
+    }
+    let restore_target = if selected.record.target_path.trim_view().is_empty() {
+        target_path
+    } else {
+        selected.record.target_path.clone()
+    }
+
+    if selected.record.existed {
+        let .Some(bak_leaf) = selected.record.backup_file else {
+            fail .CorruptBackup { path: selected.meta_path, message: "backup record is missing backup_file" }
+        }
+        if !is_safe_backup_leaf(bak_leaf) {
+            fail .CorruptBackup { path: selected.meta_path, message: "invalid backup file name '$bak_leaf'" }
+        }
+        let bak_path = std.path.join_in(flavor, tool_backup_dir, bak_leaf)
+        let raw_bytes = std.sys.Fs.read(bak_path) catch {
+            std.sys.IoError { kind, .. } => fail .Io { path: bak_path, message: "$kind" }
+        }
+        ensure_connect_parent_dir(flavor, restore_target)?
+        let restore_mode = target_write_mode(flavor, restore_target, path_exists_quiet(restore_target), .None)
+        write_bytes_atomic_mode_in(flavor, restore_target, raw_bytes.view_of(), restore_mode) catch {
+            std.sys.IoError { kind, .. } => fail .Io { path: restore_target.clone(), message: "$kind" }
+        }
+        std.sys.Fs.remove(selected.meta_path) ?? ()
+        std.sys.Fs.remove(bak_path) ?? ()
+        return ConnectRestoreResult {
+            tool,
+            outcome: .RestoredBackup,
+            target_path: restore_target,
+            instructions: [],
+        }
+    }
+
+    if path_exists_quiet(restore_target) {
+        std.sys.Fs.remove(restore_target) catch {
+            std.sys.IoError { kind, .. } => fail .Io { path: restore_target.clone(), message: "$kind" }
+        }
+    }
+    std.sys.Fs.remove(selected.meta_path) ?? ()
+    ConnectRestoreResult {
+        tool,
+        outcome: .RemovedCreatedFile,
+        target_path: restore_target,
+        instructions: [],
+    }
+}

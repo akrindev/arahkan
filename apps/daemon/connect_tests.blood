@@ -1,0 +1,222 @@
+namespace arahkan.daemon
+
+@tag("native")
+test "connect CLI handles --list, --print-only, --dry-run, idempotent apply, and --restore across all 7 tools" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let env = arahkan.domain.ConnectPathEnv {
+            home: .Some("/home/cli"),
+            xdg_config_home: .Some("/home/cli/.config"),
+            arahkan_backup_dir: .Some("/home/cli/.backups"),
+        }
+        let cfg = arahkan.domain.GatewayConfig {
+            host: "127.0.0.1",
+            port: 9123,
+            routes: [arahkan.domain.RouteConfig { name: "coding" }],
+        }
+
+        // --list shows all 7 supported tools.
+        let list_out = execute_connect_command(["connect", "--list"], cfg, .Linux, env)
+        assert list_out.exit_code == 0u8
+        assert list_out.stderr.is_empty()
+        assert list_out.stdout.contains("claude-code")
+        assert list_out.stdout.contains("codex")
+        assert list_out.stdout.contains("aider")
+        assert list_out.stdout.contains("cursor")
+        assert list_out.stdout.contains("cline")
+        assert list_out.stdout.contains("opencode")
+        assert list_out.stdout.contains("zed")
+
+        let seeds: Vec<(str, str, str)> = [
+            ("claude-code", "/home/cli/.claude/settings.json", "{\n  \"theme\": \"dark\",\n  \"env\": { \"USER_FLAG\": \"keep\" }\n}\n"),
+            ("codex", "/home/cli/.codex/config.toml", "# keep\napproval_policy = \"on-request\"\n"),
+            ("aider", "/home/cli/.aider.conf.yml", "# keep\nauto-commits: false\n"),
+            ("opencode", "/home/cli/.config/opencode/opencode.json", "{\n  \"theme\": \"tokyo\"\n}\n"),
+            ("zed", "/home/cli/.config/zed/settings.json", "{\n  \"buffer_font_size\": 14\n}\n"),
+        ]
+
+        for i in 0..seeds.len() {
+            let (slug, path, original) = seeds[i]
+            if (try std.path.parent(path)) is .Ok(parent) && !parent.is_empty() {
+                std.sys.Fs.make_dir_all(parent)?
+            }
+            std.sys.Fs.write(path, std.bytes.of_str(original))?
+
+            // --print-only previews without modifying disk.
+            let preview = execute_connect_command(
+                ["connect", slug.clone(), "--print-only", "--token-env", "ARAHKAN_TOKEN"],
+                cfg,
+                .Linux,
+                env,
+            )
+            assert preview.exit_code == 0u8
+            assert preview.stderr.is_empty()
+            assert preview.stdout.contains("127.0.0.1:9123")
+            assert preview.stdout.contains("coding")
+            assert std.sys.Fs.read_text(path)? == original
+
+            // --dry-run behaves identically to --print-only.
+            let dry = execute_connect_command(
+                ["connect", slug.clone(), "--dry-run", "--route", "custom", "--base-url", "http://127.0.0.1:8787"],
+                cfg,
+                .Linux,
+                env,
+            )
+            assert dry.exit_code == 0u8
+            assert dry.stdout.contains("custom")
+            assert std.sys.Fs.read_text(path)? == original
+
+            // Apply writes file + backup; second apply is idempotent.
+            let applied = execute_connect_command(
+                ["connect", slug.clone(), "--route=coding", "--base-url=http://127.0.0.1:9123"],
+                cfg,
+                .Linux,
+                env,
+            )
+            assert applied.exit_code == 0u8
+            assert applied.stderr.is_empty()
+            assert applied.stdout.contains("Updated $path")
+            assert applied.stdout.contains("Backup saved:")
+            let patched = std.sys.Fs.read_text(path)?
+            assert patched != original
+
+            let reapplied = execute_connect_command(["connect", slug.clone()], cfg, .Linux, env)
+            assert reapplied.exit_code == 0u8
+            assert reapplied.stdout.contains("already configured")
+            assert std.sys.Fs.read_text(path)? == patched
+
+            // --restore brings back the byte-identical original.
+            let restored = execute_connect_command(["connect", slug.clone(), "--restore"], cfg, .Linux, env)
+            assert restored.exit_code == 0u8
+            assert restored.stderr.is_empty()
+            assert restored.stdout.contains("Restored ($slug)")
+            assert std.sys.Fs.read_text(path)? == original
+        }
+
+        // Cursor and Cline emit UI-only instructions and never touch disk.
+        for slug in ["cursor", "cline"] {
+            let preview = execute_connect_command(["connect", slug.clone(), "--print-only"], cfg, .Linux, env)
+            assert preview.exit_code == 0u8
+            assert preview.stderr.is_empty()
+            assert preview.stdout.contains("http://127.0.0.1:9123/v1")
+            assert preview.stdout.contains("coding")
+
+            let applied = execute_connect_command(["connect", slug.clone()], cfg, .Linux, env)
+            assert applied.exit_code == 0u8
+            assert applied.stderr.is_empty()
+            assert applied.stdout.contains("http://127.0.0.1:9123/v1")
+            assert applied.stdout.contains("coding")
+
+            let restored = execute_connect_command(["connect", slug.clone(), "--restore"], cfg, .Linux, env)
+            assert restored.exit_code == 0u8
+            assert restored.stderr.is_empty()
+            assert restored.stdout.contains("no files were modified")
+        }
+        assert !std.sys.Fs.exists("/home/cli/.config/Cursor/User/settings.json")?
+        assert !std.sys.Fs.exists("/home/cli/.config/Code/User/settings.json")?
+    }
+}
+
+@tag("native")
+test "connect CLI rejects conflicting flags, missing arguments, flag-eating typos, and unknown tools" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let env = arahkan.domain.ConnectPathEnv { home: .Some("/home/cli") }
+        let cfg = arahkan.domain.GatewayConfig.default()
+
+        let r1 = execute_connect_command(["connect"], cfg, .Linux, env)
+        assert r1.exit_code == 1u8 && !r1.stderr.is_empty()
+
+        let r2 = execute_connect_command(["connect", "unknown-ide"], cfg, .Linux, env)
+        assert r2.exit_code == 1u8 && r2.stderr.contains("unsupported tool")
+
+        let r3 = execute_connect_command(
+            ["connect", "claude-code", "--token", "abc", "--token-env", "FOO"],
+            cfg,
+            .Linux,
+            env,
+        )
+        assert r3.exit_code == 1u8 && r3.stderr.contains("mutually exclusive")
+
+        let r4 = execute_connect_command(
+            ["connect", "claude-code", "--restore", "--print-only"],
+            cfg,
+            .Linux,
+            env,
+        )
+        assert r4.exit_code == 1u8 && r4.stderr.contains("--restore cannot be combined")
+
+        let r5 = execute_connect_command(["connect", "--list", "codex"], cfg, .Linux, env)
+        assert r5.exit_code == 1u8 && r5.stderr.contains("--list cannot be combined")
+
+        let r6 = execute_connect_command(["connect", "--help"], cfg, .Linux, env)
+        assert r6.exit_code == 0u8 && r6.stderr.is_empty() && r6.stdout.contains("arahkan connect --list")
+
+        // Missing value before --print-only or --dry-run must fail rather than mutating disk.
+        let r7 = execute_connect_command(["connect", "claude-code", "--route", "--print-only"], cfg, .Linux, env)
+        assert r7.exit_code == 1u8 && r7.stderr.contains("--route requires a value")
+        assert !std.sys.Fs.exists("/home/cli/.claude/settings.json")?
+
+        let r8 = execute_connect_command(["connect", "claude-code", "--token", "--dry-run"], cfg, .Linux, env)
+        assert r8.exit_code == 1u8 && r8.stderr.contains("--token requires a value")
+        assert !std.sys.Fs.exists("/home/cli/.claude/settings.json")?
+    }
+}
+
+@tag("native")
+test "connect CLI skips broken ambient arahkan.toml for --help, --list, --restore, and honors explicit --config" {
+    provide { std.sys.Env.Snapshot, std.sys.MemFs, std.sys.Clock.Test } {
+        let env = arahkan.domain.ConnectPathEnv {
+            home: .Some("/home/cli"),
+            xdg_config_home: .Some("/home/cli/.config"),
+            arahkan_backup_dir: .Some("/home/cli/.backups"),
+        }
+        // Broken ambient arahkan.toml in CWD.
+        std.sys.Fs.write("arahkan.toml", std.bytes.of_str("[broken"))?
+
+        let help_out = execute_connect_cli(["connect", "--help"], .None, .Linux, env)
+        assert help_out.exit_code == 0u8
+
+        let list_out = execute_connect_cli(["connect", "--list"], .None, .Linux, env)
+        assert list_out.exit_code == 0u8
+
+        // Explicit --route + --base-url does not need ambient arahkan.toml, and --restore also works.
+        let apply_out = execute_connect_cli(
+            ["connect", "claude-code", "--route", "fast", "--base-url", "http://127.0.0.1:8787"],
+            .None,
+            .Linux,
+            env,
+        )
+        assert apply_out.exit_code == 0u8
+
+        let restore_out = execute_connect_cli(["connect", "claude-code", "--restore"], .None, .Linux, env)
+        assert restore_out.exit_code == 0u8
+
+        // Explicit --config loads route and port cleanly.
+        let custom_cfg = """
+[gateway]
+host = "127.0.0.1"
+port = 9444
+
+[[accounts]]
+id = "openai-main"
+provider = "openai"
+secret_ref = "env:OPENAI_API_KEY"
+
+[[routes]]
+name = "review-route"
+
+[[routes.targets]]
+account = "openai-main"
+model = "gpt-5"
+"""
+        std.sys.Fs.write("/home/cli/custom.toml", std.bytes.of_str(custom_cfg))?
+        let preview = execute_connect_cli(
+            ["connect", "claude-code", "--print-only"],
+            .Some("/home/cli/custom.toml"),
+            .Linux,
+            env,
+        )
+        assert preview.exit_code == 0u8
+        assert preview.stdout.contains("http://127.0.0.1:9444")
+        assert preview.stdout.contains("\"ANTHROPIC_MODEL\": \"review-route\"")
+    }
+}

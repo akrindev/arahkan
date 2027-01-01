@@ -778,14 +778,17 @@ pub fn main() -> u8 {
         }
         let (explicit, raw_command_args) = move launch
         let (headless, no_web_ui, command_args) = parse_daemon_flags(raw_command_args)
-        let is_subcommand = command_args.len() > 0 && (command_args[0] == "pair" || command_args[0] == "ui")
+        let is_subcommand = command_args.len() > 0 && (command_args[0] == "pair" || command_args[0] == "ui" || command_args[0] == "connect")
         if !is_subcommand && command_args.len() > 0 {
-            std.sys.Stdio.eprintln("arahkan-daemon: unknown argument '${command_args[0]}' (expected --headless, --no-web-ui, --config PATH, pair, or ui)")
+            std.sys.Stdio.eprintln("arahkan-daemon: unknown argument '${command_args[0]}' (expected --headless, --no-web-ui, --config PATH, connect, pair, or ui)")
             return 1u8
         }
         if is_subcommand && (headless || no_web_ui) {
-            std.sys.Stdio.eprintln("arahkan-daemon: --headless and --no-web-ui apply to serving, not to pair or ui")
+            std.sys.Stdio.eprintln("arahkan-daemon: --headless and --no-web-ui apply to serving, not to connect, pair, or ui")
             return 1u8
+        }
+        if command_args.len() > 0 && command_args[0] == "connect" {
+            return run_connect_command(command_args, explicit)
         }
         let config_path = try {
             resolve_config_path(explicit)?

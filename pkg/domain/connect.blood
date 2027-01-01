@@ -1,0 +1,1371 @@
+namespace arahkan.domain
+
+@derive(Copy, Eq, Show)
+pub enum ConnectTool {
+    ClaudeCode
+    Codex
+    Aider
+    Cursor
+    Cline
+    OpenCode
+    Zed
+}
+
+@derive(Copy, Eq, Show)
+pub enum ConnectTargetMode {
+    File
+    UiInstructionsOnly
+}
+
+@derive(Copy, Eq, Show)
+pub enum ConnectPlatform {
+    Linux
+    MacOs
+    Windows
+}
+
+@derive(Eq, Show)
+pub struct ConnectPathEnv {
+    pub home: Option<str> = .None
+    pub xdg_config_home: Option<str> = .None
+    pub appdata: Option<str> = .None
+    pub userprofile: Option<str> = .None
+    pub codex_home: Option<str> = .None
+    pub arahkan_backup_dir: Option<str> = .None
+}
+
+// Deliberately omits Show so literal local inference tokens cannot leak via formatting.
+@derive(Eq)
+pub enum ConnectToken {
+    None
+    EnvVar { name: str }
+    Literal { value: str }
+}
+
+// Deliberately omits Show because token may hold a literal inference secret.
+@derive(Eq)
+pub struct ConnectOptions {
+    pub route: str = "chat"
+    pub base_url: str = "http://127.0.0.1:8787"
+    pub token: ConnectToken = .None
+}
+
+// Deliberately omits Show because rendered_content may embed a literal local inference token.
+@derive(Eq)
+pub struct ConnectPlan {
+    pub tool: ConnectTool
+    pub mode: ConnectTargetMode
+    pub route: str
+    pub openai_base_url: str
+    pub rendered_content: Option<str> = .None
+    pub instructions: Vec<str> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ConnectBackupRecord {
+    pub schema_version: u32 = 1
+    pub tool: str
+    pub target_path: str
+    pub created_at_ms: u64
+    pub sequence: u64 = 0
+    pub existed: bool
+    pub backup_file: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub enum ConnectError {
+    UnsupportedTool { name: str }
+    InvalidOption { field: str, message: str }
+    MissingPathEnv { variable: str }
+    MalformedConfig { format: str, message: str }
+}
+
+pub fn ConnectTool.all() -> Vec<ConnectTool> {
+    [.ClaudeCode, .Codex, .Aider, .Cursor, .Cline, .OpenCode, .Zed]
+}
+
+pub fn ConnectTool.slug(tool: ConnectTool) -> str {
+    match tool {
+        .ClaudeCode => "claude-code"
+        .Codex => "codex"
+        .Aider => "aider"
+        .Cursor => "cursor"
+        .Cline => "cline"
+        .OpenCode => "opencode"
+        .Zed => "zed"
+    }
+}
+
+pub fn ConnectTool.supported_slugs_text() -> str {
+    let slugs: Vec<str> = []
+    for tool in ConnectTool.all() {
+        slugs.push(tool.slug())
+    }
+    std.text.join(slugs, ", ")
+}
+
+pub fn ConnectTool.display_name(tool: ConnectTool) -> str {
+    match tool {
+        .ClaudeCode => "Claude Code"
+        .Codex => "Codex CLI"
+        .Aider => "Aider"
+        .Cursor => "Cursor"
+        .Cline => "Cline (VS Code)"
+        .OpenCode => "OpenCode"
+        .Zed => "Zed"
+    }
+}
+
+pub fn ConnectTool.target_mode(tool: ConnectTool) -> ConnectTargetMode {
+    match tool {
+        .ClaudeCode | .Codex | .Aider | .OpenCode | .Zed => .File
+        .Cursor | .Cline => .UiInstructionsOnly
+    }
+}
+
+pub fn ConnectTool.disconnect_instructions(tool: ConnectTool) -> Vec<str> {
+    match tool {
+        .Cursor => [
+            "Cursor is configured via its Settings UI; Arahkan did not modify any files on disk.",
+            "To disconnect, open Cursor Settings -> Models -> API Keys and disable 'Override OpenAI Base URL'.",
+        ]
+        .Cline => [
+            "Cline is configured via its VS Code extension UI; Arahkan did not modify any files on disk.",
+            "To disconnect, open Cline in VS Code -> Settings (gear icon) and select a different API Provider.",
+        ]
+        _ => []
+    }
+}
+
+pub fn ConnectTool.parse(name: str) -> ConnectTool fails { ConnectError } {
+    let normalized = std.text.ascii_lower_str(name.trim())
+    match normalized {
+        "claude-code" => .ClaudeCode
+        "codex" => .Codex
+        "aider" => .Aider
+        "cursor" => .Cursor
+        "cline" => .Cline
+        "opencode" => .OpenCode
+        "zed" => .Zed
+        _ => fail .UnsupportedTool { name: name.clone() }
+    }
+}
+
+pub fn ConnectError.describe(err: ConnectError) -> str {
+    match err {
+        .UnsupportedTool { name } => "unsupported tool '$name' (expected one of: ${ConnectTool.supported_slugs_text()})"
+        .InvalidOption { field, message } => "invalid option '$field': $message"
+        .MissingPathEnv { variable } => "cannot resolve default config path because environment variable $variable is not set"
+        .MalformedConfig { format, message } => "existing $format config is malformed: $message"
+    }
+}
+
+priv fn non_empty_opt(opt: Option<str>) -> Option<str> {
+    match opt {
+        .Some(v) => {
+            let trimmed = v.trim()
+            if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        }
+        .None => .None
+    }
+}
+
+priv fn trim_trailing_seps(path: str) -> str {
+    let end = path.len()
+    while end > 1 {
+        let b = path.byte(end - 1)
+        if b == '/' || b == '\\' {
+            // Preserve Windows drive root such as "C:\".
+            if end == 3 && path.byte(1) == ':' {
+                break
+            }
+            end -= 1
+        } else {
+            break
+        }
+    }
+    path[0..end].clone()
+}
+
+priv fn join_platform(platform: ConnectPlatform, base: str, segments: [str]) -> str {
+    let sep = if platform is .Windows { "\\" } else { "/" }
+    let out = trim_trailing_seps(base)
+    for seg in segments {
+        if out.ends_with("/") || out.ends_with("\\") {
+            out.push(seg)
+        } else {
+            out.push(sep)
+            out.push(seg)
+        }
+    }
+    out
+}
+
+priv fn require_home(platform: ConnectPlatform, env: ConnectPathEnv) -> str fails { ConnectError } {
+    if platform is .Windows {
+        if non_empty_opt(env.userprofile) is .Some(up) { return up }
+        if non_empty_opt(env.home) is .Some(h) { return h }
+        fail .MissingPathEnv { variable: "USERPROFILE" }
+    }
+    if non_empty_opt(env.home) is .Some(h) { return h }
+    fail .MissingPathEnv { variable: "HOME" }
+}
+
+priv fn resolve_xdg_or_home_config(platform: ConnectPlatform, env: ConnectPathEnv) -> str fails { ConnectError } {
+    if non_empty_opt(env.xdg_config_home) is .Some(xdg) {
+        return xdg
+    }
+    let home = require_home(platform, env)?
+    join_platform(platform, home, [".config"])
+}
+
+priv fn require_windows_appdata(env: ConnectPathEnv) -> str fails { ConnectError } {
+    if non_empty_opt(env.appdata) is .Some(ad) { return ad }
+    let home = require_home(.Windows, env)?
+    join_platform(.Windows, home, ["AppData", "Roaming"])
+}
+
+pub fn resolve_connect_target_path(
+    tool: ConnectTool,
+    platform: ConnectPlatform,
+    env: ConnectPathEnv,
+) -> str fails { ConnectError } {
+    match tool {
+        .ClaudeCode => {
+            let home = require_home(platform, env)?
+            join_platform(platform, home, [".claude", "settings.json"])
+        }
+        .Codex => {
+            if non_empty_opt(env.codex_home) is .Some(ch) {
+                return join_platform(platform, ch, ["config.toml"])
+            }
+            let home = require_home(platform, env)?
+            join_platform(platform, home, [".codex", "config.toml"])
+        }
+        .Aider => {
+            let home = require_home(platform, env)?
+            join_platform(platform, home, [".aider.conf.yml"])
+        }
+        .Cursor => match platform {
+            .Linux => join_platform(.Linux, resolve_xdg_or_home_config(.Linux, env)?, ["Cursor", "User", "settings.json"])
+            .MacOs => join_platform(.MacOs, require_home(.MacOs, env)?, ["Library", "Application Support", "Cursor", "User", "settings.json"])
+            .Windows => join_platform(.Windows, require_windows_appdata(env)?, ["Cursor", "User", "settings.json"])
+        }
+        .Cline => match platform {
+            .Linux => join_platform(.Linux, resolve_xdg_or_home_config(.Linux, env)?, ["Code", "User", "settings.json"])
+            .MacOs => join_platform(.MacOs, require_home(.MacOs, env)?, ["Library", "Application Support", "Code", "User", "settings.json"])
+            .Windows => join_platform(.Windows, require_windows_appdata(env)?, ["Code", "User", "settings.json"])
+        }
+        .OpenCode => join_platform(platform, resolve_xdg_or_home_config(platform, env)?, ["opencode", "opencode.json"])
+        .Zed => match platform {
+            .Linux | .MacOs => join_platform(platform, resolve_xdg_or_home_config(platform, env)?, ["zed", "settings.json"])
+            .Windows => join_platform(.Windows, require_windows_appdata(env)?, ["Zed", "settings.json"])
+        }
+    }
+}
+
+pub fn resolve_connect_backup_dir(
+    platform: ConnectPlatform,
+    env: ConnectPathEnv,
+) -> str fails { ConnectError } {
+    if non_empty_opt(env.arahkan_backup_dir) is .Some(explicit) {
+        return explicit
+    }
+    match platform {
+        .Linux => join_platform(.Linux, resolve_xdg_or_home_config(.Linux, env)?, ["arahkan", "connect-backups"])
+        .MacOs => join_platform(.MacOs, require_home(.MacOs, env)?, ["Library", "Application Support", "Arahkan", "connect-backups"])
+        .Windows => join_platform(.Windows, require_windows_appdata(env)?, ["Arahkan", "connect-backups"])
+    }
+}
+
+pub fn default_connect_route(config: GatewayConfig) -> str {
+    if config.routes.len() > 0 && !config.routes[0].name.trim_view().is_empty() {
+        return config.routes[0].name.clone()
+    }
+    "chat"
+}
+
+pub fn default_connect_base_url(config: GatewayConfig) -> str {
+    let trimmed = config.host.trim()
+    let host = if trimmed.is_empty() || trimmed == "0.0.0.0" {
+        "127.0.0.1"
+    } else if trimmed == "::" {
+        "[::1]"
+    } else if trimmed.contains(":") && !trimmed.starts_with("[") {
+        "[$trimmed]"
+    } else {
+        trimmed
+    }
+    let scheme = if config.tls_cert_path.is_some() && config.tls_key_path.is_some() {
+        "https"
+    } else {
+        "http"
+    }
+    "$scheme://$host:${config.port}"
+}
+
+priv fn has_control_char(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32 || b == 127 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_valid_env_var_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    let first = name.byte(0)
+    if !((first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') || first == '_') {
+        return false
+    }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        if !((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_') {
+            return false
+        }
+    }
+    true
+}
+
+priv struct GatewayUrls {
+    priv root_url: str
+    priv openai_url: str
+}
+
+priv struct ValidatedConnectOptions {
+    priv route: str
+    priv root_url: str
+    priv openai_url: str
+    priv token: ConnectToken
+}
+
+priv fn normalize_gateway_urls(raw_base_url: str, has_token: bool) -> GatewayUrls fails { ConnectError } {
+    let no_slash = normalize_base_url(raw_base_url, "base_url") catch {
+        ConfigError { message, .. } => fail .InvalidOption { field: "base_url", message }
+    }
+    let parsed = std.url.parse_view(no_slash) catch {
+        _ => fail .InvalidOption { field: "base_url", message: "base URL is malformed" }
+    }
+    if parsed.host.is_empty() {
+        fail .InvalidOption { field: "base_url", message: "base URL must include a host" }
+    }
+    let root = if no_slash.ends_with("/v1") && no_slash.len() > 3 {
+        no_slash[0..(no_slash.len() - 3)].clone()
+    } else {
+        no_slash.clone()
+    }
+    let root_parsed = std.url.parse_view(root) catch {
+        _ => fail .InvalidOption { field: "base_url", message: "base URL must include a host" }
+    }
+    if root_parsed.host.is_empty() {
+        fail .InvalidOption { field: "base_url", message: "base URL must include a host" }
+    }
+    if root.starts_with("http://") && has_token && !is_loopback_url_host(root) {
+        fail .InvalidOption {
+            field: "base_url",
+            message: "cleartext http:// with a token is only allowed for loopback hosts; use https:// for remote Gateways",
+        }
+    }
+    GatewayUrls { root_url: root.clone(), openai_url: "$root/v1" }
+}
+
+priv fn validate_connect_options(options: ConnectOptions) -> ValidatedConnectOptions fails { ConnectError } {
+    let route = options.route.trim()
+    if route.is_empty() || has_control_char(route) {
+        fail .InvalidOption { field: "route", message: "route name must be non-empty without control characters" }
+    }
+    let token = match options.token {
+        .None => ConnectToken.None
+        .EnvVar { name } => {
+            let trimmed = name.trim()
+            if !is_valid_env_var_name(trimmed) {
+                fail .InvalidOption { field: "token_env", message: "environment variable name '$name' is invalid" }
+            }
+            ConnectToken.EnvVar { name: trimmed }
+        }
+        .Literal { value } => {
+            if value.is_empty() || has_control_char(value) {
+                fail .InvalidOption { field: "token", message: "token must be non-empty without control characters" }
+            }
+            ConnectToken.Literal { value: value.clone() }
+        }
+    }
+    let has_token = !(token is .None)
+    let urls = normalize_gateway_urls(options.base_url, has_token)?
+    ValidatedConnectOptions {
+        route,
+        root_url: urls.root_url,
+        openai_url: urls.openai_url,
+        token,
+    }
+}
+
+priv fn strip_matching_quotes(raw: str) -> str {
+    if raw.len() >= 2 && ((raw.starts_with("\"") && raw.ends_with("\"")) || (raw.starts_with("'") && raw.ends_with("'"))) {
+        raw[1..(raw.len() - 1)].clone()
+    } else {
+        raw.clone()
+    }
+}
+
+// Strips JSONC comments (`//`, `/* ... */`) and trailing commas before `}` or `]`
+// while keeping quoted string literals untouched.
+priv fn strip_jsonc(raw: str) -> str {
+    let bytes: [u8] = raw
+    let no_comments = std.bytes.Bytes.with_capacity(bytes.len())
+    let i: u64 = 0
+    let in_str = false
+    while i < bytes.len() {
+        let b = bytes[i]
+        if in_str {
+            no_comments.push_byte(b)
+            if b == '\\' && i + 1 < bytes.len() {
+                no_comments.push_byte(bytes[i + 1])
+                i += 2
+                continue
+            }
+            if b == '"' {
+                in_str = false
+            }
+            i += 1
+            continue
+        }
+        if b == '"' {
+            in_str = true
+            no_comments.push_byte(b)
+            i += 1
+            continue
+        }
+        if b == '/' && i + 1 < bytes.len() && bytes[i + 1] == '/' {
+            i += 2
+            while i < bytes.len() && bytes[i] != '\n' {
+                i += 1
+            }
+            continue
+        }
+        if b == '/' && i + 1 < bytes.len() && bytes[i + 1] == '*' {
+            i += 2
+            while i + 1 < bytes.len() && !(bytes[i] == '*' && bytes[i + 1] == '/') {
+                i += 1
+            }
+            if i + 1 < bytes.len() {
+                i += 2
+            } else {
+                i = bytes.len()
+            }
+            continue
+        }
+        no_comments.push_byte(b)
+        i += 1
+    }
+    let clean = no_comments.view_of()
+    let out = std.bytes.Bytes.with_capacity(clean.len())
+    let j: u64 = 0
+    in_str = false
+    while j < clean.len() {
+        let b = clean[j]
+        if in_str {
+            out.push_byte(b)
+            if b == '\\' && j + 1 < clean.len() {
+                out.push_byte(clean[j + 1])
+                j += 2
+                continue
+            }
+            if b == '"' {
+                in_str = false
+            }
+            j += 1
+            continue
+        }
+        if b == '"' {
+            in_str = true
+            out.push_byte(b)
+            j += 1
+            continue
+        }
+        if b == ',' {
+            let k = j + 1
+            while k < clean.len() && (clean[k] == ' ' || clean[k] == '\t' || clean[k] == '\n' || clean[k] == '\r') {
+                k += 1
+            }
+            if k < clean.len() && (clean[k] == '}' || clean[k] == ']') {
+                j += 1
+                continue
+            }
+        }
+        out.push_byte(b)
+        j += 1
+    }
+    out.to_str() ?? raw.clone()
+}
+
+priv fn parse_json_object(existing: Option<str>) -> std.json.Value fails { ConnectError } {
+    let .Some(raw) = existing else {
+        return std.json.object().finish()
+    }
+    if raw.trim_view().is_empty() {
+        return std.json.object().finish()
+    }
+    let parsed = match try std.json.Value.parse(raw) {
+        .Ok(val) => move val
+        .Err(_) => {
+            let cleaned = strip_jsonc(raw)
+            std.json.Value.parse(cleaned) catch {
+                err => fail .MalformedConfig { format: "JSON", message: err.format() }
+            }
+        }
+    }
+    if !parsed.is_object() {
+        fail .MalformedConfig { format: "JSON", message: "expected top-level JSON object" }
+    }
+    parsed
+}
+
+priv fn json_object_get(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match obj {
+        .Object { keys, values } => {
+            let found: Option<std.json.Value> = .None
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    found = .Some(values[i].clone())
+                }
+            }
+            found
+        }
+        _ => .None
+    }
+}
+
+priv fn json_object_set(obj: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let builder = std.json.object()
+    let replaced = false
+    if obj is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == key {
+                if !replaced {
+                    builder.push(key, value)
+                    replaced = true
+                }
+            } else {
+                builder.push(keys[i], values[i])
+            }
+        }
+    }
+    if !replaced {
+        builder.push(key, value)
+    }
+    builder.finish()
+}
+
+priv fn json_child_object(parent: std.json.Value, key: str) -> std.json.Value fails { ConnectError } {
+    match json_object_get(parent, key) {
+        .None | .Some(.Null) => std.json.object().finish()
+        .Some(child) => {
+            if !child.is_object() {
+                fail .MalformedConfig { format: "JSON", message: "expected JSON object at key '$key'" }
+            }
+            child
+        }
+    }
+}
+
+priv fn format_json_pretty(val: std.json.Value) -> str fails { ConnectError } {
+    let compact = val.encode()
+    let pretty = std.json.format_pretty(compact) catch {
+        err => fail .MalformedConfig { format: "JSON", message: err.format() }
+    }
+    "$pretty\n"
+}
+
+priv const DOLLAR: str = "$$"
+
+priv fn plan_claude_code(
+    opts: ValidatedConnectOptions,
+    existing: Option<str>,
+) -> ConnectPlan fails { ConnectError } {
+    let root = parse_json_object(existing)?
+    let env_obj = json_child_object(root, "env")?
+    env_obj = json_object_set(env_obj, "ANTHROPIC_BASE_URL", .Str { value: opts.root_url.clone() })
+    env_obj = json_object_set(env_obj, "ANTHROPIC_MODEL", .Str { value: opts.route.clone() })
+    let instructions: Vec<str> = []
+    match opts.token {
+        .Literal { value } => {
+            env_obj = json_object_set(env_obj, "ANTHROPIC_AUTH_TOKEN", .Str { value: value.clone() })
+        }
+        .EnvVar { name } => {
+            instructions.push(
+                "Export the local inference token before launching Claude Code: export ANTHROPIC_AUTH_TOKEN=\"${DOLLAR}${name}\" (PowerShell: ${DOLLAR}env:ANTHROPIC_AUTH_TOKEN = ${DOLLAR}env:${name})",
+            )
+        }
+        .None => ()
+    }
+    root = json_object_set(root, "model", .Str { value: opts.route.clone() })
+    root = json_object_set(root, "env", env_obj)
+    ConnectPlan {
+        tool: .ClaudeCode,
+        mode: .File,
+        route: opts.route.clone(),
+        openai_base_url: opts.openai_url.clone(),
+        rendered_content: .Some(format_json_pretty(root)?),
+        instructions,
+    }
+}
+
+priv fn escape_double_quoted(raw: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == '\\' || b == '"' || b == '\n' || b == '\r' || b == '\t' {
+            if i > start {
+                out.push(raw[start..i])
+            }
+            if b == '\\' {
+                out.push("\\\\")
+            } else if b == '"' {
+                out.push("\\\"")
+            } else if b == '\n' {
+                out.push("\\n")
+            } else if b == '\r' {
+                out.push("\\r")
+            } else {
+                out.push("\\t")
+            }
+            start = i + 1
+        }
+    }
+    if start < raw.len() {
+        out.push(raw[start..raw.len()])
+    }
+    "\"$out\""
+}
+
+priv fn extract_toml_assignment_key(line: str) -> Option<str> {
+    let trimmed = line.trim_view()
+    if trimmed.is_empty() || trimmed.starts_with("#") || trimmed.starts_with("[") {
+        return .None
+    }
+    let in_double = false
+    let in_single = false
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if in_double {
+            if b == '\\' && i + 1 < trimmed.len() {
+                i += 2
+                continue
+            }
+            if b == '"' { in_double = false }
+            i += 1
+            continue
+        }
+        if in_single {
+            if b == '\'' { in_single = false }
+            i += 1
+            continue
+        }
+        if b == '"' {
+            in_double = true
+            i += 1
+            continue
+        }
+        if b == '\'' {
+            in_single = true
+            i += 1
+            continue
+        }
+        if b == '#' {
+            return .None
+        }
+        if b == '=' {
+            let lhs = trimmed[0..i].trim()
+            if lhs.is_empty() { return .None }
+            return .Some(normalize_toml_table_key(lhs))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_toml_section_name(line: str) -> Option<str> {
+    let trimmed = line.trim_view()
+    if !trimmed.starts_with("[") {
+        return .None
+    }
+    let is_array = trimmed.starts_with("[[")
+    let start: u64 = if is_array { 2 } else { 1 }
+    let in_double = false
+    let in_single = false
+    let i = start
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if in_double {
+            if b == '\\' && i + 1 < trimmed.len() {
+                i += 2
+                continue
+            }
+            if b == '"' {
+                in_double = false
+            }
+            i += 1
+            continue
+        }
+        if in_single {
+            if b == '\'' {
+                in_single = false
+            }
+            i += 1
+            continue
+        }
+        if b == '"' {
+            in_double = true
+            i += 1
+            continue
+        }
+        if b == '\'' {
+            in_single = true
+            i += 1
+            continue
+        }
+        if b == ']' {
+            let after = if is_array {
+                if i + 1 >= trimmed.len() || trimmed.byte(i + 1) != ']' {
+                    return .None
+                }
+                i + 2
+            } else {
+                i + 1
+            }
+            let k = after
+            while k < trimmed.len() && (trimmed.byte(k) == ' ' || trimmed.byte(k) == '\t') {
+                k += 1
+            }
+            if k < trimmed.len() && trimmed.byte(k) != '#' {
+                return .None
+            }
+            let inner = trimmed[start..i].trim()
+            if inner.is_empty() {
+                return .None
+            }
+            return .Some(inner)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn normalize_toml_table_key(raw: str) -> str {
+    let parts = raw.split(".")
+    let cleaned: Vec<str> = []
+    for part in parts {
+        cleaned.push(strip_matching_quotes(part.trim()))
+    }
+    std.text.join(cleaned, ".")
+}
+
+priv fn is_codex_arahkan_section(header_name: str) -> bool {
+    let norm = normalize_toml_table_key(header_name)
+    norm == "model_providers.arahkan" || norm.starts_with("model_providers.arahkan.")
+}
+
+@derive(Copy)
+priv struct TomlScanState {
+    priv in_triple_double: bool = false
+    priv in_triple_single: bool = false
+    priv bracket_depth: i64 = 0
+}
+
+priv fn update_toml_scan_state(line: str, mut state: TomlScanState) {
+    let i: u64 = 0
+    let in_line_double = false
+    let in_line_single = false
+    while i < line.len() {
+        let b = line.byte(i)
+        if state.in_triple_double {
+            if b == '\\' && i + 1 < line.len() {
+                i += 2
+                continue
+            }
+            if i + 2 < line.len() && b == '"' && line.byte(i + 1) == '"' && line.byte(i + 2) == '"' {
+                state.in_triple_double = false
+                i += 3
+                continue
+            }
+            i += 1
+            continue
+        }
+        if state.in_triple_single {
+            if i + 2 < line.len() && b == '\'' && line.byte(i + 1) == '\'' && line.byte(i + 2) == '\'' {
+                state.in_triple_single = false
+                i += 3
+                continue
+            }
+            i += 1
+            continue
+        }
+        if in_line_double {
+            if b == '\\' && i + 1 < line.len() {
+                i += 2
+                continue
+            }
+            if b == '"' {
+                in_line_double = false
+            }
+            i += 1
+            continue
+        }
+        if in_line_single {
+            if b == '\'' {
+                in_line_single = false
+            }
+            i += 1
+            continue
+        }
+        if b == '#' {
+            break
+        }
+        if i + 2 < line.len() && b == '"' && line.byte(i + 1) == '"' && line.byte(i + 2) == '"' {
+            state.in_triple_double = true
+            i += 3
+            continue
+        }
+        if i + 2 < line.len() && b == '\'' && line.byte(i + 1) == '\'' && line.byte(i + 2) == '\'' {
+            state.in_triple_single = true
+            i += 3
+            continue
+        }
+        if b == '"' {
+            in_line_double = true
+        } else if b == '\'' {
+            in_line_single = true
+        } else if b == '[' {
+            state.bracket_depth += 1
+        } else if b == ']' && state.bracket_depth > 0 {
+            state.bracket_depth -= 1
+        }
+        i += 1
+    }
+}
+
+priv fn plan_codex(
+    opts: ValidatedConnectOptions,
+    existing: Option<str>,
+) -> ConnectPlan fails { ConnectError } {
+    let raw_lines: Vec<str> = []
+    if existing is .Some(raw) && !raw.trim_view().is_empty() {
+        try {
+            let _ = toml.parse(raw)?
+        } catch {
+            toml.Error { msg, .. } => fail .MalformedConfig { format: "TOML", message: msg }
+        }
+        raw_lines = raw.lines()
+    }
+
+    let preamble: Vec<str> = []
+    let kept_sections: Vec<str> = []
+    let in_sections = false
+    let skip_section = false
+    let in_model_providers_section = false
+    let saw_model_provider = false
+    let saw_model = false
+    let skip_multiline_value = false
+    let scan = TomlScanState {}
+
+    let model_provider_line = "model_provider = \"arahkan\""
+    let model_line = "model = ${escape_double_quoted(opts.route)}"
+
+    for line in raw_lines {
+        if skip_multiline_value {
+            update_toml_scan_state(line, mut scan)
+            if !scan.in_triple_double && !scan.in_triple_single && scan.bracket_depth == 0 {
+                skip_multiline_value = false
+            }
+            continue
+        }
+        let at_statement_boundary = !scan.in_triple_double && !scan.in_triple_single && scan.bracket_depth == 0
+        if at_statement_boundary {
+            if parse_toml_section_name(line) is .Some(header) {
+                in_sections = true
+                skip_section = is_codex_arahkan_section(header)
+                in_model_providers_section = normalize_toml_table_key(header) == "model_providers"
+                if !skip_section {
+                    kept_sections.push(line.clone())
+                }
+                continue
+            }
+            if !in_sections {
+                if extract_toml_assignment_key(line) is .Some(key) {
+                    if key == "model_provider" {
+                        if !saw_model_provider {
+                            preamble.push(model_provider_line.clone())
+                            saw_model_provider = true
+                        }
+                        update_toml_scan_state(line, mut scan)
+                        skip_multiline_value = scan.in_triple_double || scan.in_triple_single || scan.bracket_depth > 0
+                        continue
+                    }
+                    if key == "model" {
+                        if !saw_model {
+                            preamble.push(model_line.clone())
+                            saw_model = true
+                        }
+                        update_toml_scan_state(line, mut scan)
+                        skip_multiline_value = scan.in_triple_double || scan.in_triple_single || scan.bracket_depth > 0
+                        continue
+                    }
+                    if key == "model_providers.arahkan" || key.starts_with("model_providers.arahkan.") {
+                        update_toml_scan_state(line, mut scan)
+                        skip_multiline_value = scan.in_triple_double || scan.in_triple_single || scan.bracket_depth > 0
+                        continue
+                    }
+                }
+            } else if in_model_providers_section {
+                if extract_toml_assignment_key(line) is .Some(key) {
+                    if key == "arahkan" || key.starts_with("arahkan.") {
+                        update_toml_scan_state(line, mut scan)
+                        skip_multiline_value = scan.in_triple_double || scan.in_triple_single || scan.bracket_depth > 0
+                        continue
+                    }
+                }
+            }
+        }
+        update_toml_scan_state(line, mut scan)
+        if !in_sections {
+            preamble.push(line.clone())
+        } else if !skip_section {
+            kept_sections.push(line.clone())
+        }
+    }
+
+    // Trim trailing blank lines on preamble before inserting missing managed keys.
+    while preamble.len() > 0 && preamble[preamble.len() - 1].trim_view().is_empty() {
+        let _ = preamble.pop() ?? ""
+    }
+    if !saw_model_provider {
+        preamble.push(model_provider_line)
+    }
+    if !saw_model {
+        preamble.push(model_line)
+    }
+
+    // Trim trailing blank lines from kept_sections so re-applying is byte-identical.
+    while kept_sections.len() > 0 && kept_sections[kept_sections.len() - 1].trim_view().is_empty() {
+        let _ = kept_sections.pop() ?? ""
+    }
+
+    let out_lines: Vec<str> = []
+    for line in preamble {
+        out_lines.push(line.clone())
+    }
+    if !kept_sections.is_empty() {
+        out_lines.push("")
+        for line in kept_sections {
+            out_lines.push(line.clone())
+        }
+    }
+    out_lines.push("")
+    out_lines.push("[model_providers.arahkan]")
+    out_lines.push("name = \"Arahkan Gateway\"")
+    out_lines.push("base_url = ${escape_double_quoted(opts.openai_url)}")
+    out_lines.push("wire_api = \"responses\"")
+
+    let instructions: Vec<str> = []
+    match opts.token {
+        .EnvVar { name } => {
+            out_lines.push("env_key = ${escape_double_quoted(name)}")
+            instructions.push(
+                "Ensure the local inference token environment variable is exported before launching Codex CLI: export ${name}=\"<token>\" (PowerShell: ${DOLLAR}env:${name} = \"<token>\")",
+            )
+        }
+        .Literal { value } => {
+            let bearer = "Bearer $value"
+            out_lines.push("http_headers = { \"Authorization\" = ${escape_double_quoted(bearer)} }")
+        }
+        .None => ()
+    }
+
+    let rendered = "${std.text.join(out_lines, "\n")}\n"
+    try {
+        let _ = toml.parse(rendered)?
+    } catch {
+        toml.Error { msg, .. } => fail .MalformedConfig { format: "TOML", message: msg }
+    }
+
+    ConnectPlan {
+        tool: .Codex,
+        mode: .File,
+        route: opts.route.clone(),
+        openai_base_url: opts.openai_url.clone(),
+        rendered_content: .Some(rendered),
+        instructions,
+    }
+}
+
+priv fn parse_yaml_top_level_key(line: str) -> Option<str> {
+    if line.is_empty() {
+        return .None
+    }
+    let first = line.byte(0)
+    if first == ' ' || first == '\t' || first == '#' {
+        return .None
+    }
+    let colon_idx = line.find(":") catch {
+        std.NotFound {} => return .None
+    }
+    let key = line[0..colon_idx].trim()
+    if key.is_empty() {
+        return .None
+    }
+    .Some(strip_matching_quotes(key))
+}
+
+priv fn validate_yaml_mapping_lines(lines: [str]) fails { ConnectError } {
+    let saw_mapping_key = false
+    for line in lines {
+        let trimmed = line.trim_view()
+        if trimmed.is_empty() || trimmed.starts_with("#") || trimmed == "---" || trimmed == "..." {
+            continue
+        }
+        if line.starts_with("\t") {
+            fail .MalformedConfig { format: "YAML", message: "tabs are not valid YAML indentation" }
+        }
+        let first = line.byte(0)
+        if first != ' ' {
+            if trimmed.starts_with("-") && (trimmed.len() == 1 || trimmed.byte(1) == ' ') {
+                if !saw_mapping_key {
+                    fail .MalformedConfig { format: "YAML", message: "expected top-level YAML mapping, found sequence" }
+                }
+                continue
+            }
+            if parse_yaml_top_level_key(line).is_none() {
+                fail .MalformedConfig { format: "YAML", message: "invalid top-level YAML mapping line: $trimmed" }
+            }
+            saw_mapping_key = true
+        }
+    }
+}
+
+priv fn plan_aider(
+    opts: ValidatedConnectOptions,
+    existing: Option<str>,
+) -> ConnectPlan fails { ConnectError } {
+    let raw_lines: Vec<str> = []
+    if existing is .Some(raw) && !raw.trim_view().is_empty() {
+        raw_lines = raw.lines()
+        validate_yaml_mapping_lines(raw_lines)?
+    }
+
+    let base_line = "openai-api-base: ${escape_double_quoted(opts.openai_url)}"
+    let model_val = "openai/${opts.route}"
+    let model_line = "model: ${escape_double_quoted(model_val)}"
+    let literal_key_line: Option<str> = match opts.token {
+        .Literal { value } => .Some("openai-api-key: ${escape_double_quoted(value)}")
+        .EnvVar { .. } | .None => .None
+    }
+
+    let out_lines: Vec<str> = []
+    let saw_base = false
+    let saw_model = false
+    let saw_key = false
+    let skip_indented_children = false
+    let inserted_missing = false
+
+    for line in raw_lines {
+        if skip_indented_children {
+            let trimmed = line.trim_view()
+            if !trimmed.is_empty() && !trimmed.starts_with("#") && line.byte(0) == ' ' {
+                continue
+            }
+            skip_indented_children = false
+        }
+        if line.trim_view() == "..." && !inserted_missing {
+            if !saw_base {
+                out_lines.push(base_line.clone())
+                saw_base = true
+            }
+            if !saw_model {
+                out_lines.push(model_line.clone())
+                saw_model = true
+            }
+            if literal_key_line is .Some(kl) && !saw_key {
+                out_lines.push(kl.clone())
+                saw_key = true
+            }
+            inserted_missing = true
+            out_lines.push(line.clone())
+            continue
+        }
+        match parse_yaml_top_level_key(line) {
+            .Some("openai-api-base") => {
+                if !saw_base {
+                    out_lines.push(base_line.clone())
+                    saw_base = true
+                }
+                skip_indented_children = true
+            }
+            .Some("model") => {
+                if !saw_model {
+                    out_lines.push(model_line.clone())
+                    saw_model = true
+                }
+                skip_indented_children = true
+            }
+            .Some("openai-api-key") => {
+                if literal_key_line is .Some(kl) {
+                    if !saw_key {
+                        out_lines.push(kl.clone())
+                        saw_key = true
+                    }
+                    skip_indented_children = true
+                } else {
+                    out_lines.push(line.clone())
+                }
+            }
+            _ => {
+                out_lines.push(line.clone())
+            }
+        }
+    }
+
+    if !saw_base {
+        out_lines.push(base_line)
+    }
+    if !saw_model {
+        out_lines.push(model_line)
+    }
+    if literal_key_line is .Some(kl) && !saw_key {
+        out_lines.push(kl)
+    }
+
+    let instructions: Vec<str> = []
+    if opts.token is .EnvVar { name } {
+        instructions.push(
+            "Export the local inference token before launching Aider: export OPENAI_API_KEY=\"${DOLLAR}${name}\" (PowerShell: ${DOLLAR}env:OPENAI_API_KEY = ${DOLLAR}env:${name})",
+        )
+    }
+
+    let rendered = "${std.text.join(out_lines, "\n")}\n"
+    ConnectPlan {
+        tool: .Aider,
+        mode: .File,
+        route: opts.route.clone(),
+        openai_base_url: opts.openai_url.clone(),
+        rendered_content: .Some(rendered),
+        instructions,
+    }
+}
+
+priv fn plan_opencode(
+    opts: ValidatedConnectOptions,
+    existing: Option<str>,
+) -> ConnectPlan fails { ConnectError } {
+    let root = parse_json_object(existing)?
+    let provider_obj = json_child_object(root, "provider")?
+    let arahkan_obj = json_child_object(provider_obj, "arahkan")?
+    let options_obj = json_child_object(arahkan_obj, "options")?
+    options_obj = json_object_set(options_obj, "baseURL", .Str { value: opts.openai_url.clone() })
+
+    let instructions: Vec<str> = []
+    match opts.token {
+        .Literal { value } => {
+            options_obj = json_object_set(options_obj, "apiKey", .Str { value: value.clone() })
+        }
+        .EnvVar { name } => {
+            options_obj = json_object_set(options_obj, "apiKey", .Str { value: "{env:${name}}" })
+            instructions.push(
+                "Ensure environment variable ${name} is exported before launching OpenCode: export ${name}=\"<token>\" (PowerShell: ${DOLLAR}env:${name} = \"<token>\")",
+            )
+        }
+        .None => ()
+    }
+
+    let models_obj = json_child_object(arahkan_obj, "models")?
+    let model_entry = json_child_object(models_obj, opts.route)?
+    model_entry = json_object_set(model_entry, "name", .Str { value: opts.route.clone() })
+    models_obj = json_object_set(models_obj, opts.route, model_entry)
+
+    arahkan_obj = json_object_set(arahkan_obj, "npm", .Str { value: "@ai-sdk/openai-compatible" })
+    arahkan_obj = json_object_set(arahkan_obj, "name", .Str { value: "Arahkan Gateway" })
+    arahkan_obj = json_object_set(arahkan_obj, "options", options_obj)
+    arahkan_obj = json_object_set(arahkan_obj, "models", models_obj)
+
+    provider_obj = json_object_set(provider_obj, "arahkan", arahkan_obj)
+    root = json_object_set(root, "model", .Str { value: "arahkan/${opts.route}" })
+    root = json_object_set(root, "provider", provider_obj)
+
+    ConnectPlan {
+        tool: .OpenCode,
+        mode: .File,
+        route: opts.route.clone(),
+        openai_base_url: opts.openai_url.clone(),
+        rendered_content: .Some(format_json_pretty(root)?),
+        instructions,
+    }
+}
+
+priv fn merge_zed_model_entry(existing: std.json.Value, route: str) -> std.json.Value {
+    let merged = json_object_set(existing, "name", .Str { value: route.clone() })
+    if json_object_get(merged, "display_name").is_none() {
+        merged = json_object_set(merged, "display_name", .Str { value: "Arahkan ($route)" })
+    }
+    if json_object_get(merged, "max_tokens").is_none() {
+        merged = json_object_set(merged, "max_tokens", .Number { value: std.json.Number { text: "128000" } })
+    }
+    merged
+}
+
+priv fn upsert_zed_model_entry(
+    existing_models: Option<std.json.Value>,
+    route: str,
+) -> std.json.Value fails { ConnectError } {
+    let default_entry = merge_zed_model_entry(std.json.object().finish(), route)
+    let out_items: Vec<std.json.Value> = []
+    let replaced = false
+    match existing_models {
+        .None | .Some(.Null) => ()
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let item = items[i]
+                let matches = if json_object_get(item, "name") is .Some(.Str { value }) {
+                    value == route
+                } else {
+                    false
+                }
+                if matches {
+                    if !replaced {
+                        out_items.push(merge_zed_model_entry(item, route))
+                        replaced = true
+                    }
+                } else {
+                    out_items.push(item.clone())
+                }
+            }
+        }
+        .Some(_) => {
+            fail .MalformedConfig { format: "JSON", message: "expected JSON array at key 'available_models'" }
+        }
+    }
+    if !replaced {
+        out_items.push(move default_entry)
+    }
+    .List { items: move out_items.items }
+}
+
+priv fn plan_zed(
+    opts: ValidatedConnectOptions,
+    existing: Option<str>,
+) -> ConnectPlan fails { ConnectError } {
+    let root = parse_json_object(existing)?
+    let lm_obj = json_child_object(root, "language_models")?
+    let oai_obj = json_child_object(lm_obj, "openai_compatible")?
+    let arahkan_obj = json_child_object(oai_obj, "arahkan")?
+
+    let existing_models = json_object_get(arahkan_obj, "available_models")
+    let updated_models = upsert_zed_model_entry(existing_models, opts.route)?
+    arahkan_obj = json_object_set(arahkan_obj, "api_url", .Str { value: opts.openai_url.clone() })
+    arahkan_obj = json_object_set(arahkan_obj, "available_models", updated_models)
+
+    oai_obj = json_object_set(oai_obj, "arahkan", arahkan_obj)
+    lm_obj = json_object_set(lm_obj, "openai_compatible", oai_obj)
+    root = json_object_set(root, "language_models", lm_obj)
+
+    let agent_obj = json_child_object(root, "agent")?
+    let default_model_obj = json_child_object(agent_obj, "default_model")?
+    default_model_obj = json_object_set(default_model_obj, "provider", .Str { value: "arahkan" })
+    default_model_obj = json_object_set(default_model_obj, "model", .Str { value: opts.route.clone() })
+    agent_obj = json_object_set(agent_obj, "default_model", default_model_obj)
+    root = json_object_set(root, "agent", agent_obj)
+
+    let instructions: Vec<str> = []
+    match opts.token {
+        .EnvVar { name } => {
+            instructions.push(
+                "Zed reads API keys for provider 'arahkan' from ARAHKAN_API_KEY or the keychain. Export before launching Zed: export ARAHKAN_API_KEY=\"${DOLLAR}${name}\" (PowerShell: ${DOLLAR}env:ARAHKAN_API_KEY = ${DOLLAR}env:${name})",
+            )
+        }
+        .Literal { .. } => {
+            instructions.push(
+                "Zed does not store API keys in settings.json. Set your local Arahkan inference token in Zed Agent Panel settings or export ARAHKAN_API_KEY before launching Zed.",
+            )
+        }
+        .None => {
+            instructions.push(
+                "If your Arahkan Gateway requires an inference token, set it in Zed Agent Panel settings or export ARAHKAN_API_KEY before launching Zed.",
+            )
+        }
+    }
+
+    ConnectPlan {
+        tool: .Zed,
+        mode: .File,
+        route: opts.route.clone(),
+        openai_base_url: opts.openai_url.clone(),
+        rendered_content: .Some(format_json_pretty(root)?),
+        instructions,
+    }
+}
+
+priv fn plan_cline(opts: ValidatedConnectOptions) -> ConnectPlan {
+    let token_hint = match opts.token {
+        .EnvVar { name } => "  4. API Key: paste the value of environment variable ${name} (stored in VS Code SecretStorage)"
+        .Literal { .. } => "  4. API Key: paste your local Arahkan inference token (stored in VS Code SecretStorage)"
+        .None => "  4. API Key: enter any placeholder (e.g. arahkan-local) if inference auth is disabled, or your local Arahkan inference token"
+    }
+    let instructions: Vec<str> = [
+        "Cline stores provider settings in VS Code extension state rather than settings.json (no files modified):",
+        "  1. Open Cline in VS Code -> Settings (gear icon) and select API Provider: OpenAI Compatible",
+        "  2. Set Base URL to: ${opts.openai_url}",
+        "  3. Set Model ID to: ${opts.route}",
+        token_hint,
+    ]
+    ConnectPlan {
+        tool: .Cline,
+        mode: .UiInstructionsOnly,
+        route: opts.route.clone(),
+        openai_base_url: opts.openai_url.clone(),
+        rendered_content: .None,
+        instructions,
+    }
+}
+
+priv fn plan_cursor(opts: ValidatedConnectOptions) -> ConnectPlan {
+    let token_step = match opts.token {
+        .EnvVar { name } => "  4. Set OpenAI API Key to the value of environment variable ${name}"
+        .Literal { .. } => "  4. Set OpenAI API Key to your local Arahkan inference token"
+        .None => "  4. Set OpenAI API Key to any placeholder (e.g. arahkan-local) if inference auth is disabled, or your local Arahkan inference token"
+    }
+    let instructions: Vec<str> = [
+        "Cursor manages custom OpenAI base URLs in its Settings UI rather than settings.json (no files modified):",
+        "  1. Open Cursor Settings -> Models -> API Keys",
+        "  2. Enable 'Override OpenAI Base URL' and set it to: ${opts.openai_url}",
+        "  3. Add and enable custom model: ${opts.route}",
+        token_step,
+    ]
+    ConnectPlan {
+        tool: .Cursor,
+        mode: .UiInstructionsOnly,
+        route: opts.route.clone(),
+        openai_base_url: opts.openai_url.clone(),
+        rendered_content: .None,
+        instructions,
+    }
+}
+
+pub fn plan_tool_connect(
+    tool: ConnectTool,
+    options: ConnectOptions,
+    existing_text: Option<str>,
+) -> ConnectPlan fails { ConnectError } {
+    let validated = validate_connect_options(options)?
+    match tool {
+        .ClaudeCode => plan_claude_code(validated, existing_text)?
+        .Codex => plan_codex(validated, existing_text)?
+        .Aider => plan_aider(validated, existing_text)?
+        .OpenCode => plan_opencode(validated, existing_text)?
+        .Zed => plan_zed(validated, existing_text)?
+        .Cline => plan_cline(validated)
+        .Cursor => plan_cursor(validated)
+    }
+}

@@ -1,0 +1,338 @@
+namespace arahkan.gateway
+
+@tag("native")
+test "connect store supports preview, idempotent apply, backup, and byte-identical restore across all 7 tools" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let env = arahkan.domain.ConnectPathEnv {
+            home: .Some("/home/dev"),
+            xdg_config_home: .Some("/home/dev/.config"),
+            arahkan_backup_dir: .Some("/home/dev/.arahkan-backups"),
+        }
+        let opts = arahkan.domain.ConnectOptions {
+            route: "coding",
+            base_url: "http://127.0.0.1:8787",
+            token: .EnvVar { name: "ARAHKAN_TOKEN" },
+        }
+
+        // Seed existing configs for every tool to verify preservation + byte-identical restore.
+        let seeds: Vec<(arahkan.domain.ConnectTool, str)> = [
+            (.ClaudeCode, "{\n  \"theme\": \"dark\",\n  \"env\": { \"KEEP\": \"yes\" }\n}\n"),
+            (.Codex, "# Keep comment\napproval_policy = \"on-request\"\n"),
+            (.Aider, "# Keep aider\nauto-commits: false\n"),
+            (.OpenCode, "{\n  \"theme\": \"dracula\"\n}\n"),
+            (.Zed, "{\n  \"buffer_font_size\": 15\n}\n"),
+            (.Cline, "{\n  // Keep VS Code comment\n  \"editor.fontSize\": 14\n}\n"),
+            (.Cursor, "{\n  \"editor.tabSize\": 2\n}\n"),
+        ]
+
+        for i in 0..seeds.len() {
+            let (tool, original) = seeds[i]
+            let target = arahkan.domain.resolve_connect_target_path(tool, .Linux, env)?
+            if (try std.path.parent(target)) is .Ok(parent) && !parent.is_empty() {
+                std.sys.Fs.make_dir_all(parent)?
+            }
+            std.sys.Fs.write(target, std.bytes.of_str(original))?
+
+            // 1. Preview (--print-only) does not modify disk or create backups.
+            let preview = preview_connect_tool(tool, opts, .Linux, env)?
+            assert preview.backup_record_path.is_none()
+            assert std.sys.Fs.read_text(target)? == original
+
+            // 2. Apply creates backup and patches file (or emits UI instructions only for Cursor/Cline).
+            let first = apply_connect_tool(tool, opts, .Linux, env)?
+            if tool.target_mode() is .UiInstructionsOnly {
+                assert first.outcome == .UiInstructionsOnly
+                assert first.backup_record_path.is_none()
+                assert first.instructions.len() >= 4
+                assert std.sys.Fs.read_text(target)? == original
+
+                let restored = restore_connect_tool(tool, .Linux, env)?
+                assert restored.outcome == .NoFilesModified
+                assert restored.instructions.len() >= 2
+                assert std.sys.Fs.read_text(target)? == original
+                continue
+            }
+
+            assert first.outcome == .Updated
+            assert first.backup_record_path.is_some()
+            assert first.backup_file_path.is_some()
+            let patched = std.sys.Fs.read_text(target)?
+            assert patched != original
+
+            // 3. Re-apply is idempotent: no file rewrite and no redundant backup.
+            let second = apply_connect_tool(tool, opts, .Linux, env)?
+            assert second.outcome == .AlreadyConfigured
+            assert second.backup_record_path.is_none()
+            assert std.sys.Fs.read_text(target)? == patched
+
+            // 4. Restore recovers the original file byte-for-byte.
+            let restored = restore_connect_tool(tool, .Linux, env)?
+            assert restored.outcome == .RestoredBackup
+            assert std.sys.Fs.read_text(target)? == original
+
+            // 5. Restoring again fails cleanly because backup was consumed.
+            assert (try restore_connect_tool(tool, .Linux, env)) is .Err(.NoBackupFound { .. })
+        }
+
+        // Verify list_connect_tools reports all 7 tools with detected paths.
+        let listed = list_connect_tools(.Linux, env)
+        assert listed.len() == 7
+        for item in listed {
+            assert item.target_path.is_some()
+            assert item.config_exists
+            assert !item.has_backup
+        }
+    }
+}
+
+@tag("native")
+test "connect store removes newly-created config on restore when target did not exist" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let env = arahkan.domain.ConnectPathEnv {
+            home: .Some("/home/fresh"),
+            arahkan_backup_dir: .Some("/home/fresh/.backups"),
+        }
+        let target = arahkan.domain.resolve_connect_target_path(.ClaudeCode, .Linux, env)?
+        assert !std.sys.Fs.exists(target)?
+
+        let applied = apply_connect_tool(
+            .ClaudeCode,
+            arahkan.domain.ConnectOptions { route: "chat", base_url: "http://127.0.0.1:8787" },
+            .Linux,
+            env,
+        )?
+        assert applied.outcome == .Created
+        assert applied.backup_record_path.is_some()
+        assert applied.backup_file_path.is_none()
+        assert std.sys.Fs.exists(target)?
+
+        let restored = restore_connect_tool(.ClaudeCode, .Linux, env)?
+        assert restored.outcome == .RemovedCreatedFile
+        assert !std.sys.Fs.exists(target)?
+    }
+}
+
+@tag("native")
+test "connect store writes backups on host filesystem (0o600 on POSIX) and restores byte-identically" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Clock.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("arahkan-connect-store-")?
+        defer { tmp.close() ?? () }
+        let flavor = std.path.host_flavor()
+        let backup_root = std.path.join_in(flavor, std.path.join_in(flavor, tmp.path(), "nested"), "backups")
+        let env = arahkan.domain.ConnectPathEnv {
+            home: .Some(tmp.path()),
+            userprofile: .Some(tmp.path()),
+            xdg_config_home: .Some(std.path.join_in(flavor, tmp.path(), ".config")),
+            arahkan_backup_dir: .Some(backup_root.clone()),
+        }
+        let platform = current_connect_platform()
+        let target = arahkan.domain.resolve_connect_target_path(.ClaudeCode, platform, env)?
+        let target_parent = std.path.parent_in(flavor, target)?
+        if !target_parent.is_empty() {
+            std.sys.Fs.make_dir_all(target_parent)?
+        }
+        let original = "{\n  \"theme\": \"solarized\",\n  \"custom\": [1, 2, 3]\n}\n"
+        std.sys.Fs.write(target, std.bytes.of_str(original))?
+
+        let applied = apply_connect_tool(
+            .ClaudeCode,
+            arahkan.domain.ConnectOptions {
+                route: "chat",
+                base_url: "http://127.0.0.1:8787",
+                token: .Literal { value: "local-token-xyz" },
+            },
+            platform,
+            env,
+        )?
+        assert applied.outcome == .Updated
+        let .Some(meta_path) = applied.backup_record_path else {
+            assert false
+            return
+        }
+        let .Some(bak_path) = applied.backup_file_path else {
+            assert false
+            return
+        }
+        let tool_backup_dir = std.path.join_in(flavor, backup_root, "claude-code")
+        if !(std.os.target() is .Windows) {
+            assert (std.sys.Fs.lstat(backup_root)?.mode & 0o777u16) == 0o700u16
+            assert (std.sys.Fs.lstat(tool_backup_dir)?.mode & 0o777u16) == 0o700u16
+            assert (std.sys.Fs.lstat(meta_path)?.mode & 0o777u16) == 0o600u16
+            assert (std.sys.Fs.lstat(bak_path)?.mode & 0o777u16) == 0o600u16
+            assert (std.sys.Fs.lstat(target)?.mode & 0o777u16) == 0o600u16
+        }
+        let target_names = std.sys.Fs.list(target_parent)?.map { entry => entry.name.clone() }
+        assert target_names == ["settings.json"]
+
+        let restored = restore_connect_tool(.ClaudeCode, platform, env)?
+        assert restored.outcome == .RestoredBackup
+        assert std.sys.Fs.read_text(target)? == original
+    }
+}
+
+@tag("native")
+test "connect store restores backups in LIFO order across repeated applies at the same timestamp" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let env = arahkan.domain.ConnectPathEnv {
+            home: .Some("/home/stack"),
+            arahkan_backup_dir: .Some("/home/stack/.backups"),
+        }
+        let target = arahkan.domain.resolve_connect_target_path(.ClaudeCode, .Linux, env)?
+        std.sys.Fs.make_dir_all("/home/stack/.claude")?
+        let original = "{\n  \"theme\": \"light\"\n}\n"
+        std.sys.Fs.write(target, std.bytes.of_str(original))?
+
+        let first = apply_connect_tool(
+            .ClaudeCode,
+            arahkan.domain.ConnectOptions { route: "fast", base_url: "http://127.0.0.1:8787" },
+            .Linux,
+            env,
+        )?
+        assert first.outcome == .Updated
+        let after_first = std.sys.Fs.read_text(target)?
+        assert after_first.contains("\"ANTHROPIC_MODEL\": \"fast\"")
+
+        let second = apply_connect_tool(
+            .ClaudeCode,
+            arahkan.domain.ConnectOptions { route: "coding", base_url: "http://127.0.0.1:8787" },
+            .Linux,
+            env,
+        )?
+        assert second.outcome == .Updated
+        assert std.sys.Fs.read_text(target)?.contains("\"ANTHROPIC_MODEL\": \"coding\"")
+
+        // First restore returns to the "fast" config; second returns to the byte-identical original.
+        let r1 = restore_connect_tool(.ClaudeCode, .Linux, env)?
+        assert r1.outcome == .RestoredBackup
+        assert std.sys.Fs.read_text(target)? == after_first
+
+        let r2 = restore_connect_tool(.ClaudeCode, .Linux, env)?
+        assert r2.outcome == .RestoredBackup
+        assert std.sys.Fs.read_text(target)? == original
+    }
+}
+
+@target(os: "linux", os: "macos")
+@tag("native")
+test "connect store follows symlinked target without widening permissions to 0o777 on POSIX" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Clock.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("arahkan-connect-symlink-")?
+        defer { tmp.close() ?? () }
+        let real_path = std.path.join(tmp.path(), "real-settings.json")
+        let claude_dir = std.path.join(tmp.path(), ".claude")
+        std.sys.Fs.make_dir_all(claude_dir)?
+        let link_path = std.path.join(claude_dir, "settings.json")
+        let original = "{\n  \"theme\": \"dark\"\n}\n"
+        write_owner_only_atomic(real_path, original)?
+        std.sys.Fs.symlink(real_path, link_path)?
+
+        let env = arahkan.domain.ConnectPathEnv {
+            home: .Some(tmp.path()),
+            arahkan_backup_dir: .Some(std.path.join(tmp.path(), "backups")),
+        }
+        let applied = apply_connect_tool(
+            .ClaudeCode,
+            arahkan.domain.ConnectOptions { route: "chat", base_url: "http://127.0.0.1:8787" },
+            current_connect_platform(),
+            env,
+        )?
+        assert applied.outcome == .Updated
+        assert std.sys.Fs.lstat(link_path)?.kind is .Symlink
+        assert (std.sys.Fs.lstat(real_path)?.mode & 0o777u16) == 0o600u16
+        assert std.sys.Fs.read_text(real_path)?.contains("\"ANTHROPIC_MODEL\": \"chat\"")
+    }
+}
+
+@tag("native")
+test "connect store cleans up staged backup if writing target fails" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let env = arahkan.domain.ConnectPathEnv {
+            home: .Some("/home/fail"),
+            arahkan_backup_dir: .Some("/home/fail/.backups"),
+        }
+        // Make parent `.claude` a regular file so creating `.claude/settings.json` fails.
+        std.sys.Fs.make_dir_all("/home/fail")?
+        std.sys.Fs.write("/home/fail/.claude", std.bytes.of_str("blocking file"))?
+
+        let attempt = try apply_connect_tool(
+            .ClaudeCode,
+            arahkan.domain.ConnectOptions { route: "chat", base_url: "http://127.0.0.1:8787" },
+            .Linux,
+            env,
+        )
+        assert attempt.is_err()
+
+        // No orphaned backup record should remain on disk.
+        let restore_attempt = try restore_connect_tool(.ClaudeCode, .Linux, env)
+        assert restore_attempt is .Err(.NoBackupFound { .. })
+    }
+}
+
+@tag("native")
+test "connect store applies, backs up, lists, and restores Windows backslash paths without creating mixed separators" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let win_env = arahkan.domain.ConnectPathEnv {
+            userprofile: .Some(r"C:\Users\dev"),
+            appdata: .Some(r"C:\Users\dev\AppData\Roaming"),
+        }
+        let opts = arahkan.domain.ConnectOptions {
+            route: "coding",
+            base_url: "http://127.0.0.1:8787",
+            token: .Literal { value: "win-local-token" },
+        }
+
+        // Case 1: existing target file under Windows backslash path + uncreated default AppData backup tree.
+        let claude_target = arahkan.domain.resolve_connect_target_path(.ClaudeCode, .Windows, win_env)?
+        assert claude_target == r"C:\Users\dev\.claude\settings.json"
+        let claude_parent = std.path.parent_in(.Windows, claude_target)?
+        std.sys.Fs.make_dir_all(claude_parent)?
+        let original = "{\n  \"theme\": \"dark\",\n  \"keep\": true\n}\n"
+        std.sys.Fs.write(claude_target, std.bytes.of_str(original))?
+
+        let applied = apply_connect_tool(.ClaudeCode, opts, .Windows, win_env)?
+        assert applied.outcome == .Updated
+        let claude_names = std.sys.Fs.list(claude_parent)?.map { entry => entry.name.clone() }
+        assert claude_names == ["settings.json"]
+        let .Some(meta_path) = applied.backup_record_path else {
+            assert false
+            return
+        }
+        let .Some(bak_path) = applied.backup_file_path else {
+            assert false
+            return
+        }
+        assert meta_path.starts_with(r"C:\Users\dev\AppData\Roaming\Arahkan\connect-backups\claude-code\")
+        assert bak_path.starts_with(r"C:\Users\dev\AppData\Roaming\Arahkan\connect-backups\claude-code\")
+        assert !meta_path.contains("/")
+        assert !bak_path.contains("/")
+        assert std.sys.Fs.read_text(claude_target)?.contains("\"ANTHROPIC_MODEL\": \"coding\"")
+
+        let listed = list_connect_tools(.Windows, win_env)
+        let saw_claude_backup = false
+        for item in listed {
+            if item.tool == .ClaudeCode {
+                assert item.config_exists
+                assert item.has_backup
+                saw_claude_backup = true
+            }
+        }
+        assert saw_claude_backup
+
+        let restored = restore_connect_tool(.ClaudeCode, .Windows, win_env)?
+        assert restored.outcome == .RestoredBackup
+        assert std.sys.Fs.read_text(claude_target)? == original
+
+        // Case 2: creating a new config when its parent directory does not yet exist on Windows.
+        let zed_target = arahkan.domain.resolve_connect_target_path(.Zed, .Windows, win_env)?
+        assert zed_target == r"C:\Users\dev\AppData\Roaming\Zed\settings.json"
+        assert !std.sys.Fs.exists(zed_target)?
+
+        let zed_applied = apply_connect_tool(.Zed, opts, .Windows, win_env)?
+        assert zed_applied.outcome == .Created
+        assert std.sys.Fs.exists(zed_target)?
+
+        let zed_restored = restore_connect_tool(.Zed, .Windows, win_env)?
+        assert zed_restored.outcome == .RemovedCreatedFile
+        assert !std.sys.Fs.exists(zed_target)?
+    }
+}
