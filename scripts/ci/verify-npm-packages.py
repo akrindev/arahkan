@@ -78,6 +78,8 @@ def host_platform_package() -> str:
 
 
 def pack_all(staged_dir: Path, tarball_dir: Path, version: str) -> dict[str, Path]:
+    # npm interprets a bare two-part path as GitHub shorthand.
+    staged_dir = staged_dir.resolve()
     tarball_dir.mkdir(parents=True, exist_ok=True)
     packed: dict[str, Path] = {}
     env = dict(os.environ)

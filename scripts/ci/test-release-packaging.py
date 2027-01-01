@@ -375,7 +375,7 @@ class ReleasePackagingTest(unittest.TestCase):
         preview_dir = self.tmp / "npm-preview"
         for platform in preview.ARCHIVES:
             preview.package(platform, self.binary, preview_dir)
-        npm_out = self.tmp / "npm"
+        npm_out = self.tmp / "npm-stage"
         preview.stage_npm(version, preview_dir, npm_out)
         return npm_out
 
@@ -474,6 +474,20 @@ class ReleasePackagingTest(unittest.TestCase):
         make_npm_tgz("arahkan")
         with self.assertRaisesRegex(ValueError, "exceeds 500 KiB"):
             verify_npm.verify_tarballs(tgz_dir, version)
+
+    @unittest.skipUnless(shutil.which("npm"), "requires npm")
+    def test_packs_split_npm_packages_from_relative_staging_path(self) -> None:
+        version = "0.1.0-preview.1"
+        staged = self.stage_npm_packages(version)
+        subprocess.run(
+            [
+                sys.executable, str(ROOT / "scripts/ci/verify-npm-packages.py"),
+                staged.name, "npm-tarballs", version, "--skip-bun-smoke",
+            ],
+            cwd=self.tmp,
+            env={**os.environ, "GIT_ALLOW_PROTOCOL": "file"},
+            check=True,
+        )
 
     def test_windows_wix_uses_high_lzx_cabinet_compression(self) -> None:
         wxs_path = ROOT / "distribution/windows/arahkan.wxs"
