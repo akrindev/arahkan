@@ -259,3 +259,149 @@ test "Gateway Tier Pool prefers the Target with more remaining quota on its tigh
         assert sent[1].auth_matched
     }
 }
+
+@tag("native")
+test "Gateway Tier Pools discover, dispatch through UpstreamTransport.Memory, and cost built-in cloud and loopback Providers" {
+    let cfg = arahkan.domain.parse_config(r#"
+[[accounts]]
+id = "acct-or"
+provider = "openrouter"
+secret_ref = "env:OPENROUTER_API_KEY"
+tags = ["openrouter"]
+
+[[accounts]]
+id = "acct-groq"
+provider = "groq"
+secret_ref = "env:GROQ_API_KEY"
+tier = "free"
+tags = ["groq"]
+
+[[accounts]]
+id = "acct-ds"
+provider = "deepseek"
+secret_ref = "env:DEEPSEEK_API_KEY"
+tags = ["deepseek"]
+
+[[accounts]]
+id = "acct-ollama"
+provider = "ollama"
+tags = ["ollama"]
+
+[[accounts]]
+id = "acct-lmstudio"
+provider = "lmstudio"
+tags = ["lmstudio"]
+
+[[tier_pools]]
+name = "pool-or"
+tier = "pay-as-you-go"
+tags = ["openrouter"]
+vision = true
+reasoning = true
+structured_output = true
+
+[[tier_pools]]
+name = "pool-groq"
+tier = "free"
+tags = ["groq"]
+tools = true
+
+[[tier_pools]]
+name = "pool-ds"
+tier = "pay-as-you-go"
+tags = ["deepseek"]
+vision = true
+
+[[tier_pools]]
+name = "pool-ollama"
+tier = "local"
+tags = ["ollama"]
+reasoning = true
+
+[[tier_pools]]
+name = "pool-lmstudio"
+tier = "local"
+tags = ["lmstudio"]
+tools = true
+
+[[routes]]
+name = "or-auto"
+tier_pools = ["pool-or"]
+
+[[routes]]
+name = "groq-auto"
+tier_pools = ["pool-groq"]
+
+[[routes]]
+name = "ds-auto"
+tier_pools = ["pool-ds"]
+
+[[routes]]
+name = "ollama-auto"
+tier_pools = ["pool-ollama"]
+
+[[routes]]
+name = "lmstudio-auto"
+tier_pools = ["pool-lmstudio"]
+"#)?
+    let feed = arahkan.quota.resolve_limit_feed(arahkan.quota.compiled_in_limit_feed(), .None, [], cfg.providers)?
+    let rt = RouterRuntime.from_config(cfg)
+    let rt_q = RouterRuntime.share(rt)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(),
+        OAuthRuntime.Off, OAuthLogin.Off, arahkan.ledger.QuotaStore.Memory(), WidgetSnapshotSink.Memory(), http.SseHub.None,
+        ControlPlane.Off, GatewayExchangeWithRuntime(cfg, move rt, false), QuotaRuntime.Live(cfg, move rt_q, feed),
+    } {
+        SecretStore.put("env:OPENROUTER_API_KEY", arahkan.domain.SecretBytes.from_str("sk-or-live"))?
+        SecretStore.put("env:GROQ_API_KEY", arahkan.domain.SecretBytes.from_str("gsk-groq-live"))?
+        SecretStore.put("env:DEEPSEEK_API_KEY", arahkan.domain.SecretBytes.from_str("sk-ds-live"))?
+        let ok_head = UpstreamResponseHead { status: 200, content_type: "application/json", headers: [] }
+        let usage_chunk = std.bytes.of_str(
+            r#"{"usage":{"prompt_tokens":1000,"completion_tokens":500,"total_tokens":1500},"choices":[]}"#,
+        )
+        UpstreamTransportCtrl.push_auth_response(.Bearer, "sk-or-live", ok_head, [usage_chunk.clone()])
+        UpstreamTransportCtrl.push_auth_response(.Bearer, "gsk-groq-live", ok_head, [usage_chunk.clone()])
+        UpstreamTransportCtrl.push_auth_response(.Bearer, "sk-ds-live", ok_head, [usage_chunk.clone()])
+        UpstreamTransportCtrl.push_auth_response(.None, "", ok_head, [usage_chunk.clone()])
+        UpstreamTransportCtrl.push_auth_response(.None, "", ok_head, [usage_chunk])
+
+        for route_name in ["or-auto", "groq-auto", "ds-auto", "ollama-auto", "lmstudio-auto"] {
+            let res = http.call_exchange(
+                http.TestReq.post("/v1/chat/completions")
+                    .body_json("{\"model\":\"$route_name\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}"),
+            )
+            assert res.status == 200
+        }
+
+        let sent = UpstreamTransportCtrl.recorded_requests()
+        assert sent.len() == 5
+        assert sent[0].url == "https://openrouter.ai/api/v1/chat/completions"
+        assert sent[0].auth_kind == .Bearer && sent[0].auth_matched
+        assert (std.text.from_utf8_slice(sent[0].body) ?? "").contains(r#""model":"google/gemini-2.5-flash""#)
+
+        assert sent[1].url == "https://api.groq.com/openai/v1/chat/completions"
+        assert sent[1].auth_kind == .Bearer && sent[1].auth_matched
+        assert (std.text.from_utf8_slice(sent[1].body) ?? "").contains(r#""model":"llama-3.3-70b-versatile""#)
+
+        assert sent[2].url == "https://api.deepseek.com/v1/chat/completions"
+        assert sent[2].auth_kind == .Bearer && sent[2].auth_matched
+        assert (std.text.from_utf8_slice(sent[2].body) ?? "").contains(r#""model":"deepseek-flash""#)
+
+        assert sent[3].url == "http://127.0.0.1:11434/v1/chat/completions"
+        assert sent[3].auth_kind == .None && sent[3].auth_matched
+        assert (std.text.from_utf8_slice(sent[3].body) ?? "").contains(r#""model":"qwen3:8b""#)
+
+        assert sent[4].url == "http://127.0.0.1:1234/v1/chat/completions"
+        assert sent[4].auth_kind == .None && sent[4].auth_matched
+        assert (std.text.from_utf8_slice(sent[4].body) ?? "").contains(r#""model":"local-model""#)
+
+        // Usage Ledger records exact USD micro-dollar costs (0 for local presets, reference rates for cloud).
+        let events = arahkan.ledger.QuotaStore.query_recent_events(0, 10)?
+        assert events.len() == 5
+        assert events[0].provider_id == "lmstudio" && events[0].cost_micro_usd == 0
+        assert events[1].provider_id == "ollama" && events[1].cost_micro_usd == 0
+        assert events[2].provider_id == "deepseek" && events[2].cost_micro_usd == 900
+        assert events[3].provider_id == "groq" && events[3].cost_micro_usd == 985
+        assert events[4].provider_id == "openrouter" && events[4].cost_micro_usd == 450
+    }
+}

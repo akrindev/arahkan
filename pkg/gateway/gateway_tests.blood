@@ -975,3 +975,213 @@ test "post-first-byte IdleTimeout emits single client-dialect terminal SSE error
         assert UpstreamTransportCtrl.recorded_requests().len() == 1
     }
 }
+
+priv layer BuiltinCatalogVmSecrets: SecretStore {
+    fn get(secret_ref: str) -> arahkan.domain.SecretBytes fails { SecretError } {
+        memory_secret_lookup(
+            [
+                SecretEntry.from_str("env:OPENROUTER_API_KEY", "sk-or-vm-test"),
+                SecretEntry.from_str("env:GROQ_API_KEY", "gsk-groq-vm-test"),
+                SecretEntry.from_str("env:DEEPSEEK_API_KEY", "sk-ds-vm-test"),
+            ],
+            .None,
+            secret_ref,
+        )?
+    }
+
+    fn put(_secret_ref: str, move secret: arahkan.domain.SecretBytes) fails { SecretError } {
+        arahkan.domain.SecretBytes.zeroize(move secret)
+    }
+
+    fn delete(_secret_ref: str) fails { SecretError } {}
+}
+
+priv layer BuiltinCatalogVmTransport: UpstreamTransport {
+    fn open(req: UpstreamRequest, move auth: UpstreamAuth) -> UpstreamStream fails { TransportError } {
+        let usage_body = std.bytes.of_str(
+            r#"{"id":"cmpl-builtin","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":1000,"completion_tokens":500,"total_tokens":1500}}"#,
+        )
+        let ok_head = UpstreamResponseHead { status: 200, content_type: "application/json", headers: [] }
+        let exchanges = [
+            MemoryExchange {
+                match_url: "https://openrouter.ai/api/v1/chat/completions",
+                require_auth_kind: .Some(.Bearer),
+                require_auth_secret: .Some("sk-or-vm-test"),
+                require_body_exact: .Some(r#"{"model":"openai/gpt-4.1","messages":[{"role":"user","content":"hi"}]}"#),
+                response_head: ok_head.clone(),
+                chunks: [usage_body.clone()],
+            },
+            MemoryExchange {
+                match_url: "https://api.groq.com/openai/v1/chat/completions",
+                require_auth_kind: .Some(.Bearer),
+                require_auth_secret: .Some("gsk-groq-vm-test"),
+                require_body_exact: .Some(r#"{"model":"llama-3.3-70b-versatile","messages":[{"role":"user","content":"hi"}]}"#),
+                response_head: ok_head.clone(),
+                chunks: [usage_body.clone()],
+            },
+            MemoryExchange {
+                match_url: "https://api.deepseek.com/v1/chat/completions",
+                require_auth_kind: .Some(.Bearer),
+                require_auth_secret: .Some("sk-ds-vm-test"),
+                require_body_exact: .Some(r#"{"model":"deepseek-flash","messages":[{"role":"user","content":"hi"}]}"#),
+                response_head: ok_head.clone(),
+                chunks: [usage_body.clone()],
+            },
+            MemoryExchange {
+                match_url: "http://127.0.0.1:11434/v1/chat/completions",
+                require_auth_kind: .Some(.None),
+                require_auth_secret: .Some(""),
+                require_body_exact: .Some(r#"{"model":"qwen3:8b","messages":[{"role":"user","content":"hi"}]}"#),
+                response_head: ok_head.clone(),
+                chunks: [usage_body.clone()],
+            },
+            MemoryExchange {
+                match_url: "http://127.0.0.1:1234/v1/chat/completions",
+                require_auth_kind: .Some(.None),
+                require_auth_secret: .Some(""),
+                require_body_exact: .Some(r#"{"model":"local-model","messages":[{"role":"user","content":"hi"}]}"#),
+                response_head: ok_head,
+                chunks: [usage_body],
+            },
+        ]
+        memory_transport_open(exchanges, req, move auth)?
+    }
+
+    fn read_chunk(mut stream: UpstreamStream) -> Option<Vec<u8>> fails { TransportError } {
+        UpstreamStream.next_inline(mut stream)?
+    }
+
+    fn close(move stream: UpstreamStream) {
+        UpstreamStream.close_inline(move stream)
+    }
+}
+
+test "built-in cloud and loopback Providers resolve without [[providers]], discover Tier Pool targets, estimate costs, and dispatch" {
+    let cfg = arahkan.domain.parse_config(r#"
+[[accounts]]
+id = "acct-or"
+provider = "openrouter"
+secret_ref = "env:OPENROUTER_API_KEY"
+tags = ["cloud"]
+
+[[accounts]]
+id = "acct-groq"
+provider = "groq"
+secret_ref = "env:GROQ_API_KEY"
+tier = "free"
+tags = ["fast"]
+
+[[accounts]]
+id = "acct-ds"
+provider = "deepseek"
+secret_ref = "env:DEEPSEEK_API_KEY"
+tags = ["cloud"]
+
+[[accounts]]
+id = "acct-ollama"
+provider = "ollama"
+
+[[accounts]]
+id = "acct-lmstudio"
+provider = "lmstudio"
+
+[[tier_pools]]
+name = "local-tools"
+tier = "local"
+tools = true
+
+[[tier_pools]]
+name = "cloud-reasoning"
+tier = "pay-as-you-go"
+tags = ["cloud"]
+reasoning = true
+
+[[tier_pools]]
+name = "groq-free"
+tier = "free"
+tags = ["fast"]
+tools = true
+
+[[routes]]
+name = "route-or"
+[[routes.targets]]
+account = "acct-or"
+model = "openai/gpt-4.1"
+
+[[routes]]
+name = "route-groq"
+[[routes.targets]]
+account = "acct-groq"
+model = "llama-3.3-70b-versatile"
+
+[[routes]]
+name = "route-ds"
+[[routes.targets]]
+account = "acct-ds"
+model = "deepseek-flash"
+
+[[routes]]
+name = "route-ollama"
+[[routes.targets]]
+account = "acct-ollama"
+model = "qwen3:8b"
+
+[[routes]]
+name = "route-lmstudio"
+[[routes.targets]]
+account = "acct-lmstudio"
+model = "local-model"
+"#)?
+
+    // Tier Pool target discovery works directly from compiled_in_limit_feed() without [[providers]].
+    let catalog = default_tier_pool_catalog(cfg)
+    let .Some(local_pool) = cfg.find_tier_pool("local-tools") else { assert false
+        return }
+    let local_targets = arahkan.router.resolve_pool_targets(cfg, "local", local_pool, catalog, arahkan.domain.CapabilityMask {}, 0)
+    assert local_targets.len() == 3
+    assert local_targets[0].provider_id == "ollama" && local_targets[0].model_id == "qwen3:8b"
+    assert local_targets[1].provider_id == "ollama" && local_targets[1].model_id == "llama3.2:latest"
+    assert local_targets[2].provider_id == "lmstudio" && local_targets[2].model_id == "local-model"
+
+    let .Some(cloud_pool) = cfg.find_tier_pool("cloud-reasoning") else { assert false
+        return }
+    let cloud_targets = arahkan.router.resolve_pool_targets(cfg, "cloud", cloud_pool, catalog, arahkan.domain.CapabilityMask {}, 0)
+    assert cloud_targets.len() == 4
+    assert cloud_targets[0].provider_id == "openrouter"
+    assert cloud_targets[2].provider_id == "deepseek" && cloud_targets[2].model_id == "deepseek-flash"
+
+    let .Some(groq_pool) = cfg.find_tier_pool("groq-free") else { assert false
+        return }
+    let groq_targets = arahkan.router.resolve_pool_targets(cfg, "groq", groq_pool, catalog, arahkan.domain.CapabilityMask {}, 0)
+    assert groq_targets.len() == 2
+    assert groq_targets[0].provider_id == "groq" && groq_targets[0].model_id == "llama-3.3-70b-versatile"
+
+    // Dispatch and cost estimation across cloud HTTPS and loopback local built-in presets.
+    let feed = arahkan.quota.compiled_in_limit_feed()
+    let cases = [
+        ("route-or", "openrouter", "openai/gpt-4.1", 6000i64),
+        ("route-groq", "groq", "llama-3.3-70b-versatile", 985),
+        ("route-ds", "deepseek", "deepseek-flash", 900),
+        ("route-ollama", "ollama", "qwen3:8b", 0),
+        ("route-lmstudio", "lmstudio", "local-model", 0),
+    ]
+    provide { OAuthRuntime.Off, BuiltinCatalogVmSecrets, BuiltinCatalogVmTransport } {
+        for (route_name, provider_id, model_id, expected_micros) in cases {
+            let body = std.bytes.of_str("{\"model\":\"$route_name\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}")
+            let res = dispatch_request(cfg, .Post, "/v1/chat/completions", body)
+            assert res.response.status == 200
+            let .Some(obs) = res.observation else {
+                assert false
+                return
+            }
+            assert obs.provider_id == provider_id
+            assert obs.model_id == model_id
+            let .Some(pricing) = arahkan.quota.find_model_pricing(feed, provider_id, model_id) else {
+                assert false
+                return
+            }
+            let cost = arahkan.quota.compute_request_cost_usd(obs.usage, pricing)?
+            assert arahkan.quota.cost_to_micro_usd(cost)? == expected_micros
+        }
+    }
+}
