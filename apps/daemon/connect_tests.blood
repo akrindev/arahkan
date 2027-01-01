@@ -1,0 +1,146 @@
+namespace arahkan.daemon
+
+@tag("native")
+test "connect CLI handles --list, --print-only, --dry-run, idempotent apply, and --restore across tools" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let env = arahkan.domain.ConnectPathEnv {
+            home: .Some("/home/cli"),
+            xdg_config_home: .Some("/home/cli/.config"),
+            arahkan_backup_dir: .Some("/home/cli/.backups"),
+        }
+        let cfg = arahkan.domain.GatewayConfig {
+            host: "127.0.0.1",
+            port: 9123,
+            routes: [arahkan.domain.RouteConfig { name: "coding" }],
+        }
+
+        // --list shows all 7 supported tools.
+        let (list_code, list_out, list_err) = execute_connect_command(["connect", "--list"], cfg, .Linux, env)
+        assert list_code == 0u8
+        assert list_err.is_empty()
+        assert list_out.contains("claude-code")
+        assert list_out.contains("codex")
+        assert list_out.contains("aider")
+        assert list_out.contains("cursor")
+        assert list_out.contains("cline")
+        assert list_out.contains("opencode")
+        assert list_out.contains("zed")
+
+        // Seed an existing Claude Code settings.json.
+        let claude_path = "/home/cli/.claude/settings.json"
+        std.sys.Fs.make_dir_all("/home/cli/.claude")?
+        let original = "{\n  \"theme\": \"dark\",\n  \"env\": { \"USER_FLAG\": \"keep\" }\n}\n"
+        std.sys.Fs.write(claude_path, std.bytes.of_str(original))?
+
+        // --print-only previews using config defaults (route=coding, port=9123) without modifying disk.
+        let (preview_code, preview_out, preview_err) = execute_connect_command(
+            ["connect", "claude-code", "--print-only", "--token-env", "ARAHKAN_TOKEN"],
+            cfg,
+            .Linux,
+            env,
+        )
+        assert preview_code == 0u8
+        assert preview_err.is_empty()
+        assert preview_out.contains("http://127.0.0.1:9123")
+        assert preview_out.contains("\"ANTHROPIC_MODEL\": \"coding\"")
+        assert preview_out.contains("$$ARAHKAN_TOKEN")
+        assert std.sys.Fs.read_text(claude_path)? == original
+
+        // --dry-run behaves identically to --print-only.
+        let (dry_code, dry_out, _) = execute_connect_command(
+            ["connect", "claude-code", "--dry-run", "--route", "custom", "--base-url", "http://127.0.0.1:8787"],
+            cfg,
+            .Linux,
+            env,
+        )
+        assert dry_code == 0u8
+        assert dry_out.contains("\"ANTHROPIC_MODEL\": \"custom\"")
+        assert std.sys.Fs.read_text(claude_path)? == original
+
+        // Apply writes file + backup; second apply is idempotent.
+        let (apply_code, apply_out, apply_err) = execute_connect_command(
+            ["connect", "claude-code", "--route=coding", "--base-url=http://127.0.0.1:9123"],
+            cfg,
+            .Linux,
+            env,
+        )
+        assert apply_code == 0u8
+        assert apply_err.is_empty()
+        assert apply_out.contains("Updated /home/cli/.claude/settings.json")
+        assert apply_out.contains("Backup saved:")
+        let patched = std.sys.Fs.read_text(claude_path)?
+        assert patched.contains("\"USER_FLAG\": \"keep\"")
+        assert patched.contains("\"ANTHROPIC_BASE_URL\": \"http://127.0.0.1:9123\"")
+
+        let (reapply_code, reapply_out, _) = execute_connect_command(
+            ["connect", "claude-code"],
+            cfg,
+            .Linux,
+            env,
+        )
+        assert reapply_code == 0u8
+        assert reapply_out.contains("already configured")
+        assert std.sys.Fs.read_text(claude_path)? == patched
+
+        // --restore brings back the byte-identical original.
+        let (restore_code, restore_out, restore_err) = execute_connect_command(
+            ["connect", "claude-code", "--restore"],
+            cfg,
+            .Linux,
+            env,
+        )
+        assert restore_code == 0u8
+        assert restore_err.is_empty()
+        assert restore_out.contains("Restored (claude-code)")
+        assert std.sys.Fs.read_text(claude_path)? == original
+
+        // Cursor emits UI-only instructions and never touches disk.
+        let (cursor_code, cursor_out, cursor_err) = execute_connect_command(
+            ["connect", "cursor"],
+            cfg,
+            .Linux,
+            env,
+        )
+        assert cursor_code == 0u8
+        assert cursor_err.is_empty()
+        assert cursor_out.contains("http://127.0.0.1:9123/v1")
+        assert cursor_out.contains("coding")
+        assert !std.sys.Fs.exists("/home/cli/.config/Cursor/User/settings.json")?
+    }
+}
+
+@tag("native")
+test "connect CLI rejects conflicting flags, missing arguments, and unknown tools" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let env = arahkan.domain.ConnectPathEnv { home: .Some("/home/cli") }
+        let cfg = arahkan.domain.GatewayConfig.default()
+
+        let (c1, _, e1) = execute_connect_command(["connect"], cfg, .Linux, env)
+        assert c1 == 1u8 && !e1.is_empty()
+
+        let (c2, _, e2) = execute_connect_command(["connect", "unknown-ide"], cfg, .Linux, env)
+        assert c2 == 1u8 && e2.contains("unsupported tool")
+
+        let (c3, _, e3) = execute_connect_command(
+            ["connect", "claude-code", "--token", "abc", "--token-env", "FOO"],
+            cfg,
+            .Linux,
+            env,
+        )
+        assert c3 == 1u8 && e3.contains("mutually exclusive")
+
+        let (c4, _, e4) = execute_connect_command(
+            ["connect", "claude-code", "--restore", "--print-only"],
+            cfg,
+            .Linux,
+            env,
+        )
+        assert c4 == 1u8 && e4.contains("--restore cannot be combined")
+
+        let (c5, _, e5) = execute_connect_command(["connect", "--list", "codex"], cfg, .Linux, env)
+        assert c5 == 1u8 && e5.contains("--list cannot be combined")
+
+        let (c6, out6, e6) = execute_connect_command(["connect", "--help"], cfg, .Linux, env)
+        assert c6 == 0u8 && e6.is_empty() && out6.contains("arahkan connect --list")
+    }
+}

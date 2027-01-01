@@ -68,7 +68,18 @@ $env:OPENAI_API_KEY = 'your-openai-api-key'
 
 ## Connect a client
 
-In an OpenAI-compatible client, set the **base URL** to `http://127.0.0.1:8787/v1` and the **model** to `chat`. Arahkan reads the upstream API key from the environment that started the Gateway.
+Use `arahkan connect` (or `arahkan-daemon connect`) to point supported coding tools (`claude-code`, `codex`, `aider`, `cursor`, `cline`, `opencode`, `zed`) at the local Gateway with automatic owner-only backups and rollback:
+
+```sh
+arahkan connect --list
+arahkan connect claude-code --route chat --print-only
+arahkan connect claude-code --route chat
+arahkan connect claude-code --restore
+```
+
+Pass `--base-url <url>` to override the Gateway address from `arahkan.toml`, `--token-env <VAR>` or `--token <val>` for an optional local inference token, and `--print-only` / `--dry-run` to preview changes without modifying disk. `arahkan connect` only writes the local Gateway URL, Route, and optional local inference token reference; it never reads or modifies upstream provider credentials or tool subscription auth files.
+
+In any other OpenAI-compatible client, set the **base URL** to `http://127.0.0.1:8787/v1` and the **model** to `chat`. Arahkan reads the upstream API key from the environment that started the Gateway.
 
 In a second terminal, send a request to confirm your setup. On Linux or macOS:
 
