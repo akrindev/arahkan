@@ -14,7 +14,6 @@ pub enum ConnectTool {
 @derive(Copy, Eq, Show)
 pub enum ConnectTargetMode {
     File
-    FileWithUiInstructions
     UiInstructionsOnly
 }
 
@@ -35,26 +34,28 @@ pub struct ConnectPathEnv {
     pub arahkan_backup_dir: Option<str> = .None
 }
 
-@derive(Eq, Show)
+// Deliberately omits Show so literal local inference tokens cannot leak via formatting.
+@derive(Eq)
 pub enum ConnectToken {
     None
     EnvVar { name: str }
     Literal { value: str }
 }
 
-@derive(Eq, Show)
+// Deliberately omits Show because token may hold a literal inference secret.
+@derive(Eq)
 pub struct ConnectOptions {
     pub route: str = "chat"
     pub base_url: str = "http://127.0.0.1:8787"
     pub token: ConnectToken = .None
 }
 
-@derive(Eq, Show)
+// Deliberately omits Show because rendered_content may embed a literal local inference token.
+@derive(Eq)
 pub struct ConnectPlan {
     pub tool: ConnectTool
     pub mode: ConnectTargetMode
     pub route: str
-    pub gateway_root_url: str
     pub openai_base_url: str
     pub rendered_content: Option<str> = .None
     pub instructions: Vec<str> = []
@@ -95,6 +96,14 @@ pub fn ConnectTool.slug(tool: ConnectTool) -> str {
     }
 }
 
+pub fn ConnectTool.supported_slugs_text() -> str {
+    let slugs: Vec<str> = []
+    for tool in ConnectTool.all() {
+        slugs.push(tool.slug())
+    }
+    std.text.join(slugs, ", ")
+}
+
 pub fn ConnectTool.display_name(tool: ConnectTool) -> str {
     match tool {
         .ClaudeCode => "Claude Code"
@@ -110,8 +119,21 @@ pub fn ConnectTool.display_name(tool: ConnectTool) -> str {
 pub fn ConnectTool.target_mode(tool: ConnectTool) -> ConnectTargetMode {
     match tool {
         .ClaudeCode | .Codex | .Aider | .OpenCode | .Zed => .File
-        .Cline => .FileWithUiInstructions
-        .Cursor => .UiInstructionsOnly
+        .Cursor | .Cline => .UiInstructionsOnly
+    }
+}
+
+pub fn ConnectTool.disconnect_instructions(tool: ConnectTool) -> Vec<str> {
+    match tool {
+        .Cursor => [
+            "Cursor is configured via its Settings UI; Arahkan did not modify any files on disk.",
+            "To disconnect, open Cursor Settings -> Models -> API Keys and disable 'Override OpenAI Base URL'.",
+        ]
+        .Cline => [
+            "Cline is configured via its VS Code extension UI; Arahkan did not modify any files on disk.",
+            "To disconnect, open Cline in VS Code -> Settings (gear icon) and select a different API Provider.",
+        ]
+        _ => []
     }
 }
 
@@ -126,6 +148,15 @@ pub fn ConnectTool.parse(name: str) -> ConnectTool fails { ConnectError } {
         "opencode" => .OpenCode
         "zed" => .Zed
         _ => fail .UnsupportedTool { name: name.clone() }
+    }
+}
+
+pub fn ConnectError.describe(err: ConnectError) -> str {
+    match err {
+        .UnsupportedTool { name } => "unsupported tool '$name' (expected one of: ${ConnectTool.supported_slugs_text()})"
+        .InvalidOption { field, message } => "invalid option '$field': $message"
+        .MissingPathEnv { variable } => "cannot resolve default config path because environment variable $variable is not set"
+        .MalformedConfig { format, message } => "existing $format config is malformed: $message"
     }
 }
 
@@ -225,10 +256,7 @@ pub fn resolve_connect_target_path(
             .MacOs => join_platform(.MacOs, require_home(.MacOs, env)?, ["Library", "Application Support", "Code", "User", "settings.json"])
             .Windows => join_platform(.Windows, require_windows_appdata(env)?, ["Code", "User", "settings.json"])
         }
-        .OpenCode => match platform {
-            .Linux | .MacOs => join_platform(platform, resolve_xdg_or_home_config(platform, env)?, ["opencode", "opencode.json"])
-            .Windows => join_platform(.Windows, require_windows_appdata(env)?, ["opencode", "opencode.json"])
-        }
+        .OpenCode => join_platform(platform, resolve_xdg_or_home_config(platform, env)?, ["opencode", "opencode.json"])
         .Zed => match platform {
             .Linux | .MacOs => join_platform(platform, resolve_xdg_or_home_config(platform, env)?, ["zed", "settings.json"])
             .Windows => join_platform(.Windows, require_windows_appdata(env)?, ["Zed", "settings.json"])
@@ -301,36 +329,53 @@ priv fn is_valid_env_var_name(name: str) -> bool {
     true
 }
 
-priv fn normalize_gateway_urls(raw_base_url: str) -> (str, str) fails { ConnectError } {
-    let trimmed = raw_base_url.trim()
-    if trimmed.is_empty() || has_control_char(trimmed) {
-        fail .InvalidOption { field: "base_url", message: "base URL must be a non-empty http:// or https:// URL" }
+priv struct GatewayUrls {
+    priv root_url: str
+    priv openai_url: str
+}
+
+priv struct ValidatedConnectOptions {
+    priv route: str
+    priv root_url: str
+    priv openai_url: str
+    priv token: ConnectToken
+}
+
+priv fn normalize_gateway_urls(raw_base_url: str, has_token: bool) -> GatewayUrls fails { ConnectError } {
+    let no_slash = normalize_base_url(raw_base_url, "base_url") catch {
+        ConfigError { message, .. } => fail .InvalidOption { field: "base_url", message }
     }
-    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
-        fail .InvalidOption { field: "base_url", message: "base URL must start with http:// or https://" }
+    let parsed = std.url.parse_view(no_slash) catch {
+        _ => fail .InvalidOption { field: "base_url", message: "base URL is malformed" }
     }
-    let end = trimmed.len()
-    while end > 0 && trimmed.byte(end - 1) == '/' {
-        end -= 1
+    if parsed.host.is_empty() {
+        fail .InvalidOption { field: "base_url", message: "base URL must include a host" }
     }
-    let no_slash = trimmed[0..end].clone()
     let root = if no_slash.ends_with("/v1") && no_slash.len() > 3 {
         no_slash[0..(no_slash.len() - 3)].clone()
     } else {
         no_slash.clone()
     }
-    if root == "http://" || root == "https://" || root == "http:" || root == "https:" {
+    let root_parsed = std.url.parse_view(root) catch {
+        _ => fail .InvalidOption { field: "base_url", message: "base URL must include a host" }
+    }
+    if root_parsed.host.is_empty() {
         fail .InvalidOption { field: "base_url", message: "base URL must include a host" }
     }
-    (root.clone(), "$root/v1")
+    if root.starts_with("http://") && has_token && !is_loopback_url_host(root) {
+        fail .InvalidOption {
+            field: "base_url",
+            message: "cleartext http:// with a token is only allowed for loopback hosts; use https:// for remote Gateways",
+        }
+    }
+    GatewayUrls { root_url: root.clone(), openai_url: "$root/v1" }
 }
 
-priv fn validate_connect_options(options: ConnectOptions) -> (str, str, str, ConnectToken) fails { ConnectError } {
+priv fn validate_connect_options(options: ConnectOptions) -> ValidatedConnectOptions fails { ConnectError } {
     let route = options.route.trim()
     if route.is_empty() || has_control_char(route) {
         fail .InvalidOption { field: "route", message: "route name must be non-empty without control characters" }
     }
-    let (root_url, openai_url) = normalize_gateway_urls(options.base_url)?
     let token = match options.token {
         .None => ConnectToken.None
         .EnvVar { name } => {
@@ -347,7 +392,22 @@ priv fn validate_connect_options(options: ConnectOptions) -> (str, str, str, Con
             ConnectToken.Literal { value: value.clone() }
         }
     }
-    (route, root_url, openai_url, token)
+    let has_token = !(token is .None)
+    let urls = normalize_gateway_urls(options.base_url, has_token)?
+    ValidatedConnectOptions {
+        route,
+        root_url: urls.root_url,
+        openai_url: urls.openai_url,
+        token,
+    }
+}
+
+priv fn strip_matching_quotes(raw: str) -> str {
+    if raw.len() >= 2 && ((raw.starts_with("\"") && raw.ends_with("\"")) || (raw.starts_with("'") && raw.ends_with("'"))) {
+        raw[1..(raw.len() - 1)].clone()
+    } else {
+        raw.clone()
+    }
 }
 
 // Strips JSONC comments (`//`, `/* ... */`) and trailing commas before `}` or `]`
@@ -522,18 +582,15 @@ priv fn format_json_pretty(val: std.json.Value) -> str fails { ConnectError } {
 priv const DOLLAR: str = "$$"
 
 priv fn plan_claude_code(
-    route: str,
-    root_url: str,
-    openai_url: str,
-    token: ConnectToken,
+    opts: ValidatedConnectOptions,
     existing: Option<str>,
 ) -> ConnectPlan fails { ConnectError } {
     let root = parse_json_object(existing)?
     let env_obj = json_child_object(root, "env")?
-    env_obj = json_object_set(env_obj, "ANTHROPIC_BASE_URL", .Str { value: root_url.clone() })
-    env_obj = json_object_set(env_obj, "ANTHROPIC_MODEL", .Str { value: route.clone() })
+    env_obj = json_object_set(env_obj, "ANTHROPIC_BASE_URL", .Str { value: opts.root_url.clone() })
+    env_obj = json_object_set(env_obj, "ANTHROPIC_MODEL", .Str { value: opts.route.clone() })
     let instructions: Vec<str> = []
-    match token {
+    match opts.token {
         .Literal { value } => {
             env_obj = json_object_set(env_obj, "ANTHROPIC_AUTH_TOKEN", .Str { value: value.clone() })
         }
@@ -544,14 +601,13 @@ priv fn plan_claude_code(
         }
         .None => ()
     }
-    root = json_object_set(root, "model", .Str { value: route.clone() })
+    root = json_object_set(root, "model", .Str { value: opts.route.clone() })
     root = json_object_set(root, "env", env_obj)
     ConnectPlan {
         tool: .ClaudeCode,
         mode: .File,
-        route: route.clone(),
-        gateway_root_url: root_url.clone(),
-        openai_base_url: openai_url.clone(),
+        route: opts.route.clone(),
+        openai_base_url: opts.openai_url.clone(),
         rendered_content: .Some(format_json_pretty(root)?),
         instructions,
     }
@@ -586,41 +642,51 @@ priv fn escape_double_quoted(raw: str) -> str {
     "\"$out\""
 }
 
-priv fn strip_cr(line: str) -> str {
-    if line.ends_with("\r") {
-        line[0..(line.len() - 1)].clone()
-    } else {
-        line.clone()
-    }
-}
-
-priv fn split_lines_raw(raw: str) -> Vec<str> {
-    let lines: Vec<str> = []
-    if raw.is_empty() {
-        return lines
-    }
-    let parts = raw.split("\n")
-    let count = parts.len()
-    if count > 0 && parts[count - 1].is_empty() {
-        count -= 1
-    }
-    for i in 0..count {
-        lines.push(strip_cr(parts[i]))
-    }
-    lines
-}
-
-priv fn is_toml_assignment_key(line: str, key: str) -> bool {
+priv fn extract_toml_assignment_key(line: str) -> Option<str> {
     let trimmed = line.trim_view()
-    if !trimmed.starts_with(key) {
-        return false
+    if trimmed.is_empty() || trimmed.starts_with("#") || trimmed.starts_with("[") {
+        return .None
     }
-    let rest = trimmed[key.len()..trimmed.len()]
-    let idx: u64 = 0
-    while idx < rest.len() && (rest.byte(idx) == ' ' || rest.byte(idx) == '\t') {
-        idx += 1
+    let in_double = false
+    let in_single = false
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if in_double {
+            if b == '\\' && i + 1 < trimmed.len() {
+                i += 2
+                continue
+            }
+            if b == '"' { in_double = false }
+            i += 1
+            continue
+        }
+        if in_single {
+            if b == '\'' { in_single = false }
+            i += 1
+            continue
+        }
+        if b == '"' {
+            in_double = true
+            i += 1
+            continue
+        }
+        if b == '\'' {
+            in_single = true
+            i += 1
+            continue
+        }
+        if b == '#' {
+            return .None
+        }
+        if b == '=' {
+            let lhs = trimmed[0..i].trim()
+            if lhs.is_empty() { return .None }
+            return .Some(normalize_toml_table_key(lhs))
+        }
+        i += 1
     }
-    idx < rest.len() && rest.byte(idx) == '='
+    .None
 }
 
 priv fn parse_toml_section_name(line: str) -> Option<str> {
@@ -694,12 +760,7 @@ priv fn normalize_toml_table_key(raw: str) -> str {
     let parts = raw.split(".")
     let cleaned: Vec<str> = []
     for part in parts {
-        let t = part.trim()
-        if t.len() >= 2 && ((t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'"))) {
-            cleaned.push(t[1..(t.len() - 1)].clone())
-        } else {
-            cleaned.push(t)
-        }
+        cleaned.push(strip_matching_quotes(part.trim()))
     }
     std.text.join(cleaned, ".")
 }
@@ -709,28 +770,35 @@ priv fn is_codex_arahkan_section(header_name: str) -> bool {
     norm == "model_providers.arahkan" || norm.starts_with("model_providers.arahkan.")
 }
 
-priv fn update_triple_quote_state(line: str, mut in_double: bool, mut in_single: bool) {
+@derive(Copy)
+priv struct TomlScanState {
+    priv in_triple_double: bool = false
+    priv in_triple_single: bool = false
+    priv bracket_depth: i64 = 0
+}
+
+priv fn update_toml_scan_state(line: str, mut state: TomlScanState) {
     let i: u64 = 0
     let in_line_double = false
     let in_line_single = false
     while i < line.len() {
         let b = line.byte(i)
-        if in_double {
+        if state.in_triple_double {
             if b == '\\' && i + 1 < line.len() {
                 i += 2
                 continue
             }
             if i + 2 < line.len() && b == '"' && line.byte(i + 1) == '"' && line.byte(i + 2) == '"' {
-                in_double = false
+                state.in_triple_double = false
                 i += 3
                 continue
             }
             i += 1
             continue
         }
-        if in_single {
+        if state.in_triple_single {
             if i + 2 < line.len() && b == '\'' && line.byte(i + 1) == '\'' && line.byte(i + 2) == '\'' {
-                in_single = false
+                state.in_triple_single = false
                 i += 3
                 continue
             }
@@ -759,12 +827,12 @@ priv fn update_triple_quote_state(line: str, mut in_double: bool, mut in_single:
             break
         }
         if i + 2 < line.len() && b == '"' && line.byte(i + 1) == '"' && line.byte(i + 2) == '"' {
-            in_double = true
+            state.in_triple_double = true
             i += 3
             continue
         }
         if i + 2 < line.len() && b == '\'' && line.byte(i + 1) == '\'' && line.byte(i + 2) == '\'' {
-            in_single = true
+            state.in_triple_single = true
             i += 3
             continue
         }
@@ -772,16 +840,17 @@ priv fn update_triple_quote_state(line: str, mut in_double: bool, mut in_single:
             in_line_double = true
         } else if b == '\'' {
             in_line_single = true
+        } else if b == '[' {
+            state.bracket_depth += 1
+        } else if b == ']' && state.bracket_depth > 0 {
+            state.bracket_depth -= 1
         }
         i += 1
     }
 }
 
 priv fn plan_codex(
-    route: str,
-    root_url: str,
-    openai_url: str,
-    token: ConnectToken,
+    opts: ValidatedConnectOptions,
     existing: Option<str>,
 ) -> ConnectPlan fails { ConnectError } {
     let raw_lines: Vec<str> = []
@@ -791,51 +860,78 @@ priv fn plan_codex(
         } catch {
             toml.Error { msg, .. } => fail .MalformedConfig { format: "TOML", message: msg }
         }
-        raw_lines = split_lines_raw(raw)
+        raw_lines = raw.lines()
     }
 
     let preamble: Vec<str> = []
     let kept_sections: Vec<str> = []
     let in_sections = false
     let skip_section = false
+    let in_model_providers_section = false
     let saw_model_provider = false
     let saw_model = false
-    let in_triple_double = false
-    let in_triple_single = false
+    let skip_multiline_value = false
+    let scan = TomlScanState {}
 
     let model_provider_line = "model_provider = \"arahkan\""
-    let model_line = "model = ${escape_double_quoted(route)}"
+    let model_line = "model = ${escape_double_quoted(opts.route)}"
 
     for line in raw_lines {
-        if !in_triple_double && !in_triple_single {
+        if skip_multiline_value {
+            update_toml_scan_state(line, mut scan)
+            if !scan.in_triple_double && !scan.in_triple_single && scan.bracket_depth == 0 {
+                skip_multiline_value = false
+            }
+            continue
+        }
+        let at_statement_boundary = !scan.in_triple_double && !scan.in_triple_single && scan.bracket_depth == 0
+        if at_statement_boundary {
             if parse_toml_section_name(line) is .Some(header) {
                 in_sections = true
                 skip_section = is_codex_arahkan_section(header)
+                in_model_providers_section = normalize_toml_table_key(header) == "model_providers"
                 if !skip_section {
                     kept_sections.push(line.clone())
                 }
                 continue
             }
             if !in_sections {
-                if is_toml_assignment_key(line, "model_provider") {
-                    if !saw_model_provider {
-                        preamble.push(model_provider_line.clone())
-                        saw_model_provider = true
+                if extract_toml_assignment_key(line) is .Some(key) {
+                    if key == "model_provider" {
+                        if !saw_model_provider {
+                            preamble.push(model_provider_line.clone())
+                            saw_model_provider = true
+                        }
+                        update_toml_scan_state(line, mut scan)
+                        skip_multiline_value = scan.in_triple_double || scan.in_triple_single || scan.bracket_depth > 0
+                        continue
                     }
-                    update_triple_quote_state(line, mut in_triple_double, mut in_triple_single)
-                    continue
+                    if key == "model" {
+                        if !saw_model {
+                            preamble.push(model_line.clone())
+                            saw_model = true
+                        }
+                        update_toml_scan_state(line, mut scan)
+                        skip_multiline_value = scan.in_triple_double || scan.in_triple_single || scan.bracket_depth > 0
+                        continue
+                    }
+                    if key == "model_providers.arahkan" || key.starts_with("model_providers.arahkan.") {
+                        update_toml_scan_state(line, mut scan)
+                        skip_multiline_value = scan.in_triple_double || scan.in_triple_single || scan.bracket_depth > 0
+                        continue
+                    }
                 }
-                if is_toml_assignment_key(line, "model") {
-                    if !saw_model {
-                        preamble.push(model_line.clone())
-                        saw_model = true
+            } else if in_model_providers_section {
+                if extract_toml_assignment_key(line) is .Some(key) {
+                    if key == "arahkan" || key.starts_with("arahkan.") {
+                        update_toml_scan_state(line, mut scan)
+                        skip_multiline_value = scan.in_triple_double || scan.in_triple_single || scan.bracket_depth > 0
+                        continue
                     }
-                    update_triple_quote_state(line, mut in_triple_double, mut in_triple_single)
-                    continue
                 }
             }
         }
-        update_triple_quote_state(line, mut in_triple_double, mut in_triple_single)
+        update_toml_scan_state(line, mut scan)
         if !in_sections {
             preamble.push(line.clone())
         } else if !skip_section {
@@ -872,11 +968,11 @@ priv fn plan_codex(
     out_lines.push("")
     out_lines.push("[model_providers.arahkan]")
     out_lines.push("name = \"Arahkan Gateway\"")
-    out_lines.push("base_url = ${escape_double_quoted(openai_url)}")
+    out_lines.push("base_url = ${escape_double_quoted(opts.openai_url)}")
     out_lines.push("wire_api = \"responses\"")
 
     let instructions: Vec<str> = []
-    match token {
+    match opts.token {
         .EnvVar { name } => {
             out_lines.push("env_key = ${escape_double_quoted(name)}")
             instructions.push(
@@ -900,9 +996,8 @@ priv fn plan_codex(
     ConnectPlan {
         tool: .Codex,
         mode: .File,
-        route: route.clone(),
-        gateway_root_url: root_url.clone(),
-        openai_base_url: openai_url.clone(),
+        route: opts.route.clone(),
+        openai_base_url: opts.openai_url.clone(),
         rendered_content: .Some(rendered),
         instructions,
     }
@@ -923,13 +1018,11 @@ priv fn parse_yaml_top_level_key(line: str) -> Option<str> {
     if key.is_empty() {
         return .None
     }
-    if key.len() >= 2 && ((key.starts_with("\"") && key.ends_with("\"")) || (key.starts_with("'") && key.ends_with("'"))) {
-        return .Some(key[1..(key.len() - 1)].clone())
-    }
-    .Some(key)
+    .Some(strip_matching_quotes(key))
 }
 
 priv fn validate_yaml_mapping_lines(lines: [str]) fails { ConnectError } {
+    let saw_mapping_key = false
     for line in lines {
         let trimmed = line.trim_view()
         if trimmed.is_empty() || trimmed.starts_with("#") || trimmed == "---" || trimmed == "..." {
@@ -941,32 +1034,33 @@ priv fn validate_yaml_mapping_lines(lines: [str]) fails { ConnectError } {
         let first = line.byte(0)
         if first != ' ' {
             if trimmed.starts_with("-") && (trimmed.len() == 1 || trimmed.byte(1) == ' ') {
-                fail .MalformedConfig { format: "YAML", message: "expected top-level YAML mapping, found sequence" }
+                if !saw_mapping_key {
+                    fail .MalformedConfig { format: "YAML", message: "expected top-level YAML mapping, found sequence" }
+                }
+                continue
             }
             if parse_yaml_top_level_key(line).is_none() {
                 fail .MalformedConfig { format: "YAML", message: "invalid top-level YAML mapping line: $trimmed" }
             }
+            saw_mapping_key = true
         }
     }
 }
 
 priv fn plan_aider(
-    route: str,
-    root_url: str,
-    openai_url: str,
-    token: ConnectToken,
+    opts: ValidatedConnectOptions,
     existing: Option<str>,
 ) -> ConnectPlan fails { ConnectError } {
     let raw_lines: Vec<str> = []
     if existing is .Some(raw) && !raw.trim_view().is_empty() {
-        raw_lines = split_lines_raw(raw)
+        raw_lines = raw.lines()
         validate_yaml_mapping_lines(raw_lines)?
     }
 
-    let base_line = "openai-api-base: ${escape_double_quoted(openai_url)}"
-    let model_val = "openai/$route"
+    let base_line = "openai-api-base: ${escape_double_quoted(opts.openai_url)}"
+    let model_val = "openai/${opts.route}"
     let model_line = "model: ${escape_double_quoted(model_val)}"
-    let literal_key_line: Option<str> = match token {
+    let literal_key_line: Option<str> = match opts.token {
         .Literal { value } => .Some("openai-api-key: ${escape_double_quoted(value)}")
         .EnvVar { .. } | .None => .None
     }
@@ -976,6 +1070,7 @@ priv fn plan_aider(
     let saw_model = false
     let saw_key = false
     let skip_indented_children = false
+    let inserted_missing = false
 
     for line in raw_lines {
         if skip_indented_children {
@@ -984,6 +1079,23 @@ priv fn plan_aider(
                 continue
             }
             skip_indented_children = false
+        }
+        if line.trim_view() == "..." && !inserted_missing {
+            if !saw_base {
+                out_lines.push(base_line.clone())
+                saw_base = true
+            }
+            if !saw_model {
+                out_lines.push(model_line.clone())
+                saw_model = true
+            }
+            if literal_key_line is .Some(kl) && !saw_key {
+                out_lines.push(kl.clone())
+                saw_key = true
+            }
+            inserted_missing = true
+            out_lines.push(line.clone())
+            continue
         }
         match parse_yaml_top_level_key(line) {
             .Some("openai-api-base") => {
@@ -1028,7 +1140,7 @@ priv fn plan_aider(
     }
 
     let instructions: Vec<str> = []
-    if token is .EnvVar { name } {
+    if opts.token is .EnvVar { name } {
         instructions.push(
             "Export the local inference token before launching Aider: export OPENAI_API_KEY=\"${DOLLAR}${name}\" (PowerShell: ${DOLLAR}env:OPENAI_API_KEY = ${DOLLAR}env:${name})",
         )
@@ -1038,29 +1150,25 @@ priv fn plan_aider(
     ConnectPlan {
         tool: .Aider,
         mode: .File,
-        route: route.clone(),
-        gateway_root_url: root_url.clone(),
-        openai_base_url: openai_url.clone(),
+        route: opts.route.clone(),
+        openai_base_url: opts.openai_url.clone(),
         rendered_content: .Some(rendered),
         instructions,
     }
 }
 
 priv fn plan_opencode(
-    route: str,
-    root_url: str,
-    openai_url: str,
-    token: ConnectToken,
+    opts: ValidatedConnectOptions,
     existing: Option<str>,
 ) -> ConnectPlan fails { ConnectError } {
     let root = parse_json_object(existing)?
     let provider_obj = json_child_object(root, "provider")?
     let arahkan_obj = json_child_object(provider_obj, "arahkan")?
     let options_obj = json_child_object(arahkan_obj, "options")?
-    options_obj = json_object_set(options_obj, "baseURL", .Str { value: openai_url.clone() })
+    options_obj = json_object_set(options_obj, "baseURL", .Str { value: opts.openai_url.clone() })
 
     let instructions: Vec<str> = []
-    match token {
+    match opts.token {
         .Literal { value } => {
             options_obj = json_object_set(options_obj, "apiKey", .Str { value: value.clone() })
         }
@@ -1074,9 +1182,9 @@ priv fn plan_opencode(
     }
 
     let models_obj = json_child_object(arahkan_obj, "models")?
-    let model_entry = json_child_object(models_obj, route)?
-    model_entry = json_object_set(model_entry, "name", .Str { value: route.clone() })
-    models_obj = json_object_set(models_obj, route, model_entry)
+    let model_entry = json_child_object(models_obj, opts.route)?
+    model_entry = json_object_set(model_entry, "name", .Str { value: opts.route.clone() })
+    models_obj = json_object_set(models_obj, opts.route, model_entry)
 
     arahkan_obj = json_object_set(arahkan_obj, "npm", .Str { value: "@ai-sdk/openai-compatible" })
     arahkan_obj = json_object_set(arahkan_obj, "name", .Str { value: "Arahkan Gateway" })
@@ -1084,30 +1192,35 @@ priv fn plan_opencode(
     arahkan_obj = json_object_set(arahkan_obj, "models", models_obj)
 
     provider_obj = json_object_set(provider_obj, "arahkan", arahkan_obj)
-    root = json_object_set(root, "model", .Str { value: "arahkan/$route" })
+    root = json_object_set(root, "model", .Str { value: "arahkan/${opts.route}" })
     root = json_object_set(root, "provider", provider_obj)
 
     ConnectPlan {
         tool: .OpenCode,
         mode: .File,
-        route: route.clone(),
-        gateway_root_url: root_url.clone(),
-        openai_base_url: openai_url.clone(),
+        route: opts.route.clone(),
+        openai_base_url: opts.openai_url.clone(),
         rendered_content: .Some(format_json_pretty(root)?),
         instructions,
     }
+}
+
+priv fn merge_zed_model_entry(existing: std.json.Value, route: str) -> std.json.Value {
+    let merged = json_object_set(existing, "name", .Str { value: route.clone() })
+    if json_object_get(merged, "display_name").is_none() {
+        merged = json_object_set(merged, "display_name", .Str { value: "Arahkan ($route)" })
+    }
+    if json_object_get(merged, "max_tokens").is_none() {
+        merged = json_object_set(merged, "max_tokens", .Number { value: std.json.Number { text: "128000" } })
+    }
+    merged
 }
 
 priv fn upsert_zed_model_entry(
     existing_models: Option<std.json.Value>,
     route: str,
 ) -> std.json.Value fails { ConnectError } {
-    let entry_builder = std.json.object()
-    entry_builder.push("name", .Str { value: route.clone() })
-    entry_builder.push("display_name", .Str { value: "Arahkan ($route)" })
-    entry_builder.push("max_tokens", .Number { value: std.json.Number { text: "128000" } })
-    let new_entry = entry_builder.finish()
-
+    let default_entry = merge_zed_model_entry(std.json.object().finish(), route)
     let out_items: Vec<std.json.Value> = []
     let replaced = false
     match existing_models {
@@ -1115,13 +1228,14 @@ priv fn upsert_zed_model_entry(
         .Some(.List { items }) => {
             for i in 0..items.len() {
                 let item = items[i]
-                let matches = match json_object_get(item, "name") {
-                    .Some(.Str { value }) => value == route
-                    _ => false
+                let matches = if json_object_get(item, "name") is .Some(.Str { value }) {
+                    value == route
+                } else {
+                    false
                 }
                 if matches {
                     if !replaced {
-                        out_items.push(new_entry.clone())
+                        out_items.push(merge_zed_model_entry(item, route))
                         replaced = true
                     }
                 } else {
@@ -1134,16 +1248,13 @@ priv fn upsert_zed_model_entry(
         }
     }
     if !replaced {
-        out_items.push(move new_entry)
+        out_items.push(move default_entry)
     }
     .List { items: move out_items.items }
 }
 
 priv fn plan_zed(
-    route: str,
-    root_url: str,
-    openai_url: str,
-    token: ConnectToken,
+    opts: ValidatedConnectOptions,
     existing: Option<str>,
 ) -> ConnectPlan fails { ConnectError } {
     let root = parse_json_object(existing)?
@@ -1152,8 +1263,8 @@ priv fn plan_zed(
     let arahkan_obj = json_child_object(oai_obj, "arahkan")?
 
     let existing_models = json_object_get(arahkan_obj, "available_models")
-    let updated_models = upsert_zed_model_entry(existing_models, route)?
-    arahkan_obj = json_object_set(arahkan_obj, "api_url", .Str { value: openai_url.clone() })
+    let updated_models = upsert_zed_model_entry(existing_models, opts.route)?
+    arahkan_obj = json_object_set(arahkan_obj, "api_url", .Str { value: opts.openai_url.clone() })
     arahkan_obj = json_object_set(arahkan_obj, "available_models", updated_models)
 
     oai_obj = json_object_set(oai_obj, "arahkan", arahkan_obj)
@@ -1163,25 +1274,25 @@ priv fn plan_zed(
     let agent_obj = json_child_object(root, "agent")?
     let default_model_obj = json_child_object(agent_obj, "default_model")?
     default_model_obj = json_object_set(default_model_obj, "provider", .Str { value: "arahkan" })
-    default_model_obj = json_object_set(default_model_obj, "model", .Str { value: route.clone() })
+    default_model_obj = json_object_set(default_model_obj, "model", .Str { value: opts.route.clone() })
     agent_obj = json_object_set(agent_obj, "default_model", default_model_obj)
     root = json_object_set(root, "agent", agent_obj)
 
     let instructions: Vec<str> = []
-    match token {
+    match opts.token {
         .EnvVar { name } => {
             instructions.push(
-                "Zed reads OpenAI-compatible API keys from the environment or keychain. Export before launching Zed: export OPENAI_API_KEY=\"${DOLLAR}${name}\" (PowerShell: ${DOLLAR}env:OPENAI_API_KEY = ${DOLLAR}env:${name})",
+                "Zed reads API keys for provider 'arahkan' from ARAHKAN_API_KEY or the keychain. Export before launching Zed: export ARAHKAN_API_KEY=\"${DOLLAR}${name}\" (PowerShell: ${DOLLAR}env:ARAHKAN_API_KEY = ${DOLLAR}env:${name})",
             )
         }
         .Literal { .. } => {
             instructions.push(
-                "Zed does not store API keys in settings.json. Set your local Arahkan inference token in Zed Agent Panel settings or export OPENAI_API_KEY before launching Zed.",
+                "Zed does not store API keys in settings.json. Set your local Arahkan inference token in Zed Agent Panel settings or export ARAHKAN_API_KEY before launching Zed.",
             )
         }
         .None => {
             instructions.push(
-                "If your Arahkan Gateway requires an inference token, set it in Zed Agent Panel settings or export OPENAI_API_KEY before launching Zed.",
+                "If your Arahkan Gateway requires an inference token, set it in Zed Agent Panel settings or export ARAHKAN_API_KEY before launching Zed.",
             )
         }
     }
@@ -1189,57 +1300,38 @@ priv fn plan_zed(
     ConnectPlan {
         tool: .Zed,
         mode: .File,
-        route: route.clone(),
-        gateway_root_url: root_url.clone(),
-        openai_base_url: openai_url.clone(),
+        route: opts.route.clone(),
+        openai_base_url: opts.openai_url.clone(),
         rendered_content: .Some(format_json_pretty(root)?),
         instructions,
     }
 }
 
-priv fn plan_cline(
-    route: str,
-    root_url: str,
-    openai_url: str,
-    token: ConnectToken,
-    existing: Option<str>,
-) -> ConnectPlan fails { ConnectError } {
-    let root = parse_json_object(existing)?
-    root = json_object_set(root, "cline.apiProvider", .Str { value: "openai" })
-    root = json_object_set(root, "cline.openAiBaseUrl", .Str { value: openai_url.clone() })
-    root = json_object_set(root, "cline.openAiModelId", .Str { value: route.clone() })
-
-    let token_hint = match token {
-        .EnvVar { name } => "  API Key: paste the value of environment variable ${name} (stored in VS Code SecretStorage, not settings.json)"
-        .Literal { .. } => "  API Key: paste your local Arahkan inference token in the Cline UI (stored in VS Code SecretStorage, not settings.json)"
-        .None => "  API Key: enter any placeholder (e.g. arahkan-local) if inference auth is disabled, or your local Arahkan inference token"
+priv fn plan_cline(opts: ValidatedConnectOptions) -> ConnectPlan {
+    let token_hint = match opts.token {
+        .EnvVar { name } => "  4. API Key: paste the value of environment variable ${name} (stored in VS Code SecretStorage)"
+        .Literal { .. } => "  4. API Key: paste your local Arahkan inference token (stored in VS Code SecretStorage)"
+        .None => "  4. API Key: enter any placeholder (e.g. arahkan-local) if inference auth is disabled, or your local Arahkan inference token"
     }
     let instructions: Vec<str> = [
-        "Open Cline in VS Code -> Settings (gear icon) and confirm the OpenAI-compatible fields:",
-        "  API Provider: OpenAI Compatible",
-        "  Base URL: ${openai_url}",
-        "  Model ID: ${route}",
+        "Cline stores provider settings in VS Code extension state rather than settings.json (no files modified):",
+        "  1. Open Cline in VS Code -> Settings (gear icon) and select API Provider: OpenAI Compatible",
+        "  2. Set Base URL to: ${opts.openai_url}",
+        "  3. Set Model ID to: ${opts.route}",
         token_hint,
     ]
-
     ConnectPlan {
         tool: .Cline,
-        mode: .FileWithUiInstructions,
-        route: route.clone(),
-        gateway_root_url: root_url.clone(),
-        openai_base_url: openai_url.clone(),
-        rendered_content: .Some(format_json_pretty(root)?),
+        mode: .UiInstructionsOnly,
+        route: opts.route.clone(),
+        openai_base_url: opts.openai_url.clone(),
+        rendered_content: .None,
         instructions,
     }
 }
 
-priv fn plan_cursor(
-    route: str,
-    root_url: str,
-    openai_url: str,
-    token: ConnectToken,
-) -> ConnectPlan {
-    let token_step = match token {
+priv fn plan_cursor(opts: ValidatedConnectOptions) -> ConnectPlan {
+    let token_step = match opts.token {
         .EnvVar { name } => "  4. Set OpenAI API Key to the value of environment variable ${name}"
         .Literal { .. } => "  4. Set OpenAI API Key to your local Arahkan inference token"
         .None => "  4. Set OpenAI API Key to any placeholder (e.g. arahkan-local) if inference auth is disabled, or your local Arahkan inference token"
@@ -1247,16 +1339,15 @@ priv fn plan_cursor(
     let instructions: Vec<str> = [
         "Cursor manages custom OpenAI base URLs in its Settings UI rather than settings.json (no files modified):",
         "  1. Open Cursor Settings -> Models -> API Keys",
-        "  2. Enable 'Override OpenAI Base URL' and set it to: ${openai_url}",
-        "  3. Add and enable custom model: ${route}",
+        "  2. Enable 'Override OpenAI Base URL' and set it to: ${opts.openai_url}",
+        "  3. Add and enable custom model: ${opts.route}",
         token_step,
     ]
     ConnectPlan {
         tool: .Cursor,
         mode: .UiInstructionsOnly,
-        route: route.clone(),
-        gateway_root_url: root_url.clone(),
-        openai_base_url: openai_url.clone(),
+        route: opts.route.clone(),
+        openai_base_url: opts.openai_url.clone(),
         rendered_content: .None,
         instructions,
     }
@@ -1267,14 +1358,14 @@ pub fn plan_tool_connect(
     options: ConnectOptions,
     existing_text: Option<str>,
 ) -> ConnectPlan fails { ConnectError } {
-    let (route, root_url, openai_url, token) = validate_connect_options(options)?
+    let validated = validate_connect_options(options)?
     match tool {
-        .ClaudeCode => plan_claude_code(route, root_url, openai_url, token, existing_text)?
-        .Codex => plan_codex(route, root_url, openai_url, token, existing_text)?
-        .Aider => plan_aider(route, root_url, openai_url, token, existing_text)?
-        .OpenCode => plan_opencode(route, root_url, openai_url, token, existing_text)?
-        .Zed => plan_zed(route, root_url, openai_url, token, existing_text)?
-        .Cline => plan_cline(route, root_url, openai_url, token, existing_text)?
-        .Cursor => plan_cursor(route, root_url, openai_url, token)
+        .ClaudeCode => plan_claude_code(validated, existing_text)?
+        .Codex => plan_codex(validated, existing_text)?
+        .Aider => plan_aider(validated, existing_text)?
+        .OpenCode => plan_opencode(validated, existing_text)?
+        .Zed => plan_zed(validated, existing_text)?
+        .Cline => plan_cline(validated)
+        .Cursor => plan_cursor(validated)
     }
 }

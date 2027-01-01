@@ -21,7 +21,7 @@ test "connect store supports preview, idempotent apply, backup, and byte-identic
             (.Aider, "# Keep aider\nauto-commits: false\n"),
             (.OpenCode, "{\n  \"theme\": \"dracula\"\n}\n"),
             (.Zed, "{\n  \"buffer_font_size\": 15\n}\n"),
-            (.Cline, "{\n  \"editor.fontSize\": 14\n}\n"),
+            (.Cline, "{\n  // Keep VS Code comment\n  \"editor.fontSize\": 14\n}\n"),
             (.Cursor, "{\n  \"editor.tabSize\": 2\n}\n"),
         ]
 
@@ -35,27 +35,25 @@ test "connect store supports preview, idempotent apply, backup, and byte-identic
 
             // 1. Preview (--print-only) does not modify disk or create backups.
             let preview = preview_connect_tool(tool, opts, .Linux, env)?
-            assert !preview.wrote_file
             assert preview.backup_record_path.is_none()
             assert std.sys.Fs.read_text(target)? == original
 
-            // 2. Apply creates backup and patches file (or emits UI instructions only for Cursor).
+            // 2. Apply creates backup and patches file (or emits UI instructions only for Cursor/Cline).
             let first = apply_connect_tool(tool, opts, .Linux, env)?
-            if tool is .Cursor {
-                assert !first.wrote_file
+            if tool.target_mode() is .UiInstructionsOnly {
+                assert first.outcome == .UiInstructionsOnly
                 assert first.backup_record_path.is_none()
                 assert first.instructions.len() >= 4
                 assert std.sys.Fs.read_text(target)? == original
 
                 let restored = restore_connect_tool(tool, .Linux, env)?
-                assert !restored.changed_disk
-                assert restored.instructions.len() >= 1
+                assert restored.outcome == .NoFilesModified
+                assert restored.instructions.len() >= 2
                 assert std.sys.Fs.read_text(target)? == original
                 continue
             }
 
-            assert first.wrote_file
-            assert !first.already_configured
+            assert first.outcome == .Updated
             assert first.backup_record_path.is_some()
             assert first.backup_file_path.is_some()
             let patched = std.sys.Fs.read_text(target)?
@@ -63,15 +61,13 @@ test "connect store supports preview, idempotent apply, backup, and byte-identic
 
             // 3. Re-apply is idempotent: no file rewrite and no redundant backup.
             let second = apply_connect_tool(tool, opts, .Linux, env)?
-            assert !second.wrote_file
-            assert second.already_configured
+            assert second.outcome == .AlreadyConfigured
             assert second.backup_record_path.is_none()
             assert std.sys.Fs.read_text(target)? == patched
 
             // 4. Restore recovers the original file byte-for-byte.
             let restored = restore_connect_tool(tool, .Linux, env)?
-            assert restored.changed_disk
-            assert restored.restored_existing
+            assert restored.outcome == .RestoredBackup
             assert std.sys.Fs.read_text(target)? == original
 
             // 5. Restoring again fails cleanly because backup was consumed.
@@ -105,15 +101,13 @@ test "connect store removes newly-created config on restore when target did not 
             .Linux,
             env,
         )?
-        assert applied.wrote_file
-        assert !applied.existed_before
+        assert applied.outcome == .Created
         assert applied.backup_record_path.is_some()
         assert applied.backup_file_path.is_none()
         assert std.sys.Fs.exists(target)?
 
         let restored = restore_connect_tool(.ClaudeCode, .Linux, env)?
-        assert restored.changed_disk
-        assert !restored.restored_existing
+        assert restored.outcome == .RemovedCreatedFile
         assert !std.sys.Fs.exists(target)?
     }
 }
@@ -146,9 +140,15 @@ test "connect store writes 0o600 backups on host POSIX filesystem and restores b
             platform,
             env,
         )?
-        assert applied.wrote_file
-        let .Some(meta_path) = applied.backup_record_path else { assert false; return }
-        let .Some(bak_path) = applied.backup_file_path else { assert false; return }
+        assert applied.outcome == .Updated
+        let .Some(meta_path) = applied.backup_record_path else {
+            assert false
+            return
+        }
+        let .Some(bak_path) = applied.backup_file_path else {
+            assert false
+            return
+        }
         if !(std.os.target() is .Windows) {
             assert (std.sys.Fs.lstat(meta_path)?.mode & 0o777u16) == 0o600u16
             assert (std.sys.Fs.lstat(bak_path)?.mode & 0o777u16) == 0o600u16
@@ -156,7 +156,7 @@ test "connect store writes 0o600 backups on host POSIX filesystem and restores b
         }
 
         let restored = restore_connect_tool(.ClaudeCode, platform, env)?
-        assert restored.restored_existing
+        assert restored.outcome == .RestoredBackup
         assert std.sys.Fs.read_text(target)? == original
     }
 }
@@ -179,7 +179,7 @@ test "connect store restores backups in LIFO order across repeated applies at th
             .Linux,
             env,
         )?
-        assert first.wrote_file
+        assert first.outcome == .Updated
         let after_first = std.sys.Fs.read_text(target)?
         assert after_first.contains("\"ANTHROPIC_MODEL\": \"fast\"")
 
@@ -189,16 +189,16 @@ test "connect store restores backups in LIFO order across repeated applies at th
             .Linux,
             env,
         )?
-        assert second.wrote_file
+        assert second.outcome == .Updated
         assert std.sys.Fs.read_text(target)?.contains("\"ANTHROPIC_MODEL\": \"coding\"")
 
         // First restore returns to the "fast" config; second returns to the byte-identical original.
         let r1 = restore_connect_tool(.ClaudeCode, .Linux, env)?
-        assert r1.restored_existing
+        assert r1.outcome == .RestoredBackup
         assert std.sys.Fs.read_text(target)? == after_first
 
         let r2 = restore_connect_tool(.ClaudeCode, .Linux, env)?
-        assert r2.restored_existing
+        assert r2.outcome == .RestoredBackup
         assert std.sys.Fs.read_text(target)? == original
     }
 }
@@ -229,9 +229,34 @@ test "connect store follows symlinked target without widening permissions to 0o7
             current_connect_platform(),
             env,
         )?
-        assert applied.wrote_file
+        assert applied.outcome == .Updated
         assert std.sys.Fs.lstat(link_path)?.kind is .Symlink
         assert (std.sys.Fs.lstat(real_path)?.mode & 0o777u16) == 0o600u16
         assert std.sys.Fs.read_text(real_path)?.contains("\"ANTHROPIC_MODEL\": \"chat\"")
+    }
+}
+
+@tag("native")
+test "connect store cleans up staged backup if writing target fails" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let env = arahkan.domain.ConnectPathEnv {
+            home: .Some("/home/fail"),
+            arahkan_backup_dir: .Some("/home/fail/.backups"),
+        }
+        // Make parent `.claude` a regular file so creating `.claude/settings.json` fails.
+        std.sys.Fs.make_dir_all("/home/fail")?
+        std.sys.Fs.write("/home/fail/.claude", std.bytes.of_str("blocking file"))?
+
+        let attempt = try apply_connect_tool(
+            .ClaudeCode,
+            arahkan.domain.ConnectOptions { route: "chat", base_url: "http://127.0.0.1:8787" },
+            .Linux,
+            env,
+        )
+        assert attempt.is_err()
+
+        // No orphaned backup record should remain on disk.
+        let restore_attempt = try restore_connect_tool(.ClaudeCode, .Linux, env)
+        assert restore_attempt is .Err(.NoBackupFound { .. })
     }
 }

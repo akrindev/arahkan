@@ -787,6 +787,9 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("arahkan-daemon: --headless and --no-web-ui apply to serving, not to connect, pair, or ui")
             return 1u8
         }
+        if command_args.len() > 0 && command_args[0] == "connect" {
+            return run_connect_command(command_args, explicit)
+        }
         let config_path = try {
             resolve_config_path(explicit)?
         } catch {
@@ -820,10 +823,6 @@ pub fn main() -> u8 {
                 }
             }
             .None => arahkan.domain.GatewayConfig.default()
-        }
-
-        if command_args.len() > 0 && command_args[0] == "connect" {
-            return run_connect_command(command_args, config)
         }
 
         // Fail-closed startup gates run before any listener binds: a remote
