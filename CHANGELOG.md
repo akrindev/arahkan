@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.3](https://github.com/akrindev/arahkan/compare/v0.1.2...v0.1.3) (2027-01-01)
+
+
+### Bug Fixes
+
+* **security:** refuses credentialed cleartext HTTP to non-loopback hosts ([#84](https://github.com/akrindev/arahkan/issues/84)) ([6af25dd](https://github.com/akrindev/arahkan/commit/6af25ddd0dccaea91120c71fe3cb81a417b55c7a))
+
+
+### Performance Improvements
+
+* **tls-ffi:** caches TLS ClientConfig and ServerConfig handles ([#85](https://github.com/akrindev/arahkan/issues/85)) ([dd593b1](https://github.com/akrindev/arahkan/commit/dd593b111fcac33d1ddab31a6aa2f5665f61ef25))
+
 ## [0.1.2](https://github.com/akrindev/arahkan/compare/v0.1.1...v0.1.2) (2026-12-31)
 
 
