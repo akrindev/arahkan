@@ -523,16 +523,16 @@ jobs:
         run: |
           set -euo pipefail
           expected=(
-            "arahkan-$RELEASE_VERSION-linux-x64.tar.gz"
-            "arahkan-$RELEASE_VERSION-linux-x64-baseline.tar.gz"
-            "arahkan-$RELEASE_VERSION-linux-arm64.tar.gz"
-            "arahkan-$RELEASE_VERSION-linux-x64-musl.tar.gz"
-            "arahkan-$RELEASE_VERSION-linux-arm64-musl.tar.gz"
-            "arahkan-$RELEASE_VERSION-macos-arm64.tar.gz"
+            "arahkan-$RELEASE_VERSION-linux-x64.tar.xz"
+            "arahkan-$RELEASE_VERSION-linux-x64-baseline.tar.xz"
+            "arahkan-$RELEASE_VERSION-linux-arm64.tar.xz"
+            "arahkan-$RELEASE_VERSION-linux-x64-musl.tar.xz"
+            "arahkan-$RELEASE_VERSION-linux-arm64-musl.tar.xz"
+            "arahkan-$RELEASE_VERSION-macos-arm64.tar.xz"
             "arahkan-$RELEASE_VERSION-macos-arm64.dmg"
             "arahkan-$RELEASE_VERSION-windows-x64.zip"
             "arahkan-$RELEASE_VERSION-windows-x64.msi"
-            "arahkan-$RELEASE_VERSION-web.tar.gz"
+            "arahkan-$RELEASE_VERSION-web.tar.xz"
           )
           python3 scripts/ci/package-release.py verify dist "${expected[@]}"
           ls -la dist
@@ -570,23 +570,23 @@ jobs:
         run: |
           set -euo pipefail
           expected=(
-            "arahkan-$RELEASE_VERSION-linux-x64.tar.gz"
-            "arahkan-$RELEASE_VERSION-linux-x64-baseline.tar.gz"
-            "arahkan-$RELEASE_VERSION-linux-arm64.tar.gz"
-            "arahkan-$RELEASE_VERSION-linux-x64-musl.tar.gz"
-            "arahkan-$RELEASE_VERSION-linux-arm64-musl.tar.gz"
-            "arahkan-$RELEASE_VERSION-macos-arm64.tar.gz"
+            "arahkan-$RELEASE_VERSION-linux-x64.tar.xz"
+            "arahkan-$RELEASE_VERSION-linux-x64-baseline.tar.xz"
+            "arahkan-$RELEASE_VERSION-linux-arm64.tar.xz"
+            "arahkan-$RELEASE_VERSION-linux-x64-musl.tar.xz"
+            "arahkan-$RELEASE_VERSION-linux-arm64-musl.tar.xz"
+            "arahkan-$RELEASE_VERSION-macos-arm64.tar.xz"
             "arahkan-$RELEASE_VERSION-macos-arm64.dmg"
             "arahkan-$RELEASE_VERSION-windows-x64.zip"
             "arahkan-$RELEASE_VERSION-windows-x64.msi"
-            "arahkan-$RELEASE_VERSION-web.tar.gz"
+            "arahkan-$RELEASE_VERSION-web.tar.xz"
           )
           python3 scripts/ci/package-release.py verify dist "${expected[@]}"
       - name: Attest release assets
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
-            dist/arahkan-*.tar.gz
+            dist/arahkan-*.tar.xz
             dist/arahkan-*.zip
             dist/arahkan-*.dmg
             dist/arahkan-*.msi
@@ -599,8 +599,8 @@ jobs:
           set -euo pipefail
           context="$RUNNER_TEMP/container-context"
           mkdir -p "$context/amd64" "$context/arm64"
-          tar -xzf "dist/arahkan-$RELEASE_VERSION-linux-x64-musl.tar.gz" -C "$context/amd64" arahkan-daemon web
-          tar -xzf "dist/arahkan-$RELEASE_VERSION-linux-arm64-musl.tar.gz" -C "$context/arm64" arahkan-daemon web
+          tar -xJf "dist/arahkan-$RELEASE_VERSION-linux-x64-musl.tar.xz" -C "$context/amd64" arahkan-daemon web
+          tar -xJf "dist/arahkan-$RELEASE_VERSION-linux-arm64-musl.tar.xz" -C "$context/arm64" arahkan-daemon web
           cp distribution/container/Dockerfile "$context/Dockerfile"
           cp LICENSE "$context/LICENSE"
           cp /etc/ssl/certs/ca-certificates.crt "$context/ca-certificates.crt"
@@ -635,7 +635,7 @@ jobs:
           set -euo pipefail
           tag="v$RELEASE_VERSION"
           assets=(
-            dist/arahkan-*.tar.gz
+            dist/arahkan-*.tar.xz
             dist/arahkan-*.zip
             dist/arahkan-*.dmg
             dist/arahkan-*.msi
