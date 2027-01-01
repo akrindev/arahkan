@@ -12,6 +12,7 @@ pub fn web_asset_for_path(path: str) -> Option<(str, str)> {
         "/arahkan-host.js" => .Some(("arahkan-host.js", "text/javascript; charset=utf-8"))
         "/dashboard-session.js" => .Some(("dashboard-session.js", "text/javascript; charset=utf-8"))
         "/styles.css" => .Some(("styles.css", "text/css; charset=utf-8"))
+        "/favicon.png" => .Some(("favicon.png", "image/png"))
         "/surface.wasm" => .Some(("surface.wasm", "application/wasm"))
         // .wgsl is absent from std.mime; the WebGPU shader is served as
         // plain text explicitly so browsers accept it for fetch().

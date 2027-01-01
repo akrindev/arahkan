@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Packs and verifies the split Arahkan npm packages and Bun global install flow."""
+"""Packs and verifies the split Arahkan packages and their npm and Bun launchers."""
 
 from __future__ import annotations
 
@@ -153,6 +153,7 @@ def verify_tarballs(tarball_dir: Path, version: str) -> dict[str, object]:
             "package/cli.cjs",
             "package/arahkan.toml.example",
             "package/web/index.html",
+            "package/web/favicon.png",
             "package/web/surface.wasm",
         ):
             if required not in names:
@@ -294,6 +295,23 @@ class LocalNpmRegistry:
             self._server.server_close()
         if self._thread is not None:
             self._thread.join(timeout=5)
+
+
+def smoke_test_npm(tarball_dir: Path, version: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="arahkan-npm-smoke-") as raw_tmp:
+        tmp = Path(raw_tmp)
+        prefix = tmp / "prefix"
+        with LocalNpmRegistry(tarball_dir, version) as registry_url:
+            subprocess.run(
+                ["npm", "install", "-g", "--prefix", str(prefix), "--cache", str(tmp / "cache"),
+                 "--registry", registry_url, "--no-audit", "--no-fund", f"arahkan@{version}"],
+                check=True,
+            )
+        bin_path = prefix / ("arahkan.cmd" if os.name == "nt" else "bin/arahkan")
+        expected = f"arahkan-daemon {version}"
+        installed = subprocess.check_output([str(bin_path), "--version"], cwd=tmp, text=True).strip()
+        if installed != expected:
+            raise RuntimeError(f"npm-installed launcher reported {installed!r}, expected {expected!r}")
 
 
 def smoke_test_bun(tarball_dir: Path, version: str) -> None:
@@ -473,8 +491,9 @@ def main() -> int:
         + ", ".join(f"{k}={v} B" for k, v in platform_bytes.items())
     )
     if not args.skip_bun_smoke:
+        smoke_test_npm(args.tarball_dir, args.version)
         smoke_test_bun(args.tarball_dir, args.version)
-        print(f"ok: Bun split-package install and negative smoke tests passed for {args.version}")
+        print(f"ok: npm and Bun split-package install smoke tests passed for {args.version}")
     return 0
 
 

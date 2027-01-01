@@ -16,6 +16,8 @@
            Scope="perMachine">
     <MajorUpgrade DowngradeErrorMessage="A newer version of Arahkan is already installed." />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <Icon Id="Arahkan.ico" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="Arahkan.ico" />
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="Arahkan">
         <Component Id="DaemonComponent" Guid="1b9e4f72-3a6d-4e8c-b5a1-7c2d9e0f6a83">
@@ -30,6 +32,7 @@
             <File Id="WebHost" Source="$(var.WebBundlePath)\arahkan-host.js" Name="arahkan-host.js" />
             <File Id="WebSession" Source="$(var.WebBundlePath)\dashboard-session.js" Name="dashboard-session.js" />
             <File Id="WebStyles" Source="$(var.WebBundlePath)\styles.css" Name="styles.css" />
+            <File Id="WebIcon" Source="$(var.WebBundlePath)\favicon.png" Name="favicon.png" />
             <File Id="WebSurface" Source="$(var.WebBundlePath)\surface.wasm" Name="surface.wasm" />
             <File Id="WebWgsl" Source="$(var.WebBundlePath)\ui.wgsl" Name="ui.wgsl" />
           </Component>
@@ -46,6 +49,7 @@
           <Shortcut Id="ProgramMenuShortcut"
                     Name="Arahkan"
                     Description="Arahkan Desktop and Gateway"
+                    Icon="Arahkan.ico"
                     Target="[#DesktopExe]"
                     WorkingDirectory="INSTALLFOLDER" />
           <RemoveFolder Id="RemoveProgramMenuDir" Directory="ProgramMenuDir" On="uninstall" />
@@ -63,6 +67,7 @@
         <Shortcut Id="DesktopShortcut"
                   Name="Arahkan"
                   Description="Arahkan Desktop and Gateway"
+                  Icon="Arahkan.ico"
                   Target="[#DesktopExe]"
                   WorkingDirectory="INSTALLFOLDER" />
         <RegistryValue Root="HKLM"

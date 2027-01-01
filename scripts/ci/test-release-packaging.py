@@ -96,6 +96,7 @@ class ReleasePackagingTest(unittest.TestCase):
         (self.bundle_dir / "arahkan-host.js").write_text("// host\n" * 64, encoding="utf-8")
         (self.bundle_dir / "dashboard-session.js").write_text("// session\n" * 64, encoding="utf-8")
         (self.bundle_dir / "styles.css").write_text("/* css */\n" * 64, encoding="utf-8")
+        shutil.copyfile(ROOT / "apps/web/web/favicon.png", self.bundle_dir / "favicon.png")
         (self.bundle_dir / "ui.wgsl").write_text("// wgsl\n" * 64, encoding="utf-8")
 
         self._old_packaging_bundle = packaging.WEB_BUNDLE
@@ -172,6 +173,7 @@ class ReleasePackagingTest(unittest.TestCase):
             self.assertEqual(win_names[:3], ["arahkan-daemon.exe", "arahkan.toml.example", "LICENSE"])
             self.assertIn("web/index.html", win_names)
             self.assertIn("web/surface.wasm", win_names)
+            self.assertIn("web/favicon.png", win_names)
             for info in bundle.infolist():
                 self.assertEqual(info.compress_type, zipfile.ZIP_DEFLATED)
                 self.assertEqual(info.date_time, (1980, 1, 1, 0, 0, 0))
@@ -189,6 +191,7 @@ class ReleasePackagingTest(unittest.TestCase):
                 bundle.namelist()[:4],
                 ["arahkan-daemon.exe", "arahkan-desktop.exe", "arahkan.toml.example", "LICENSE"],
             )
+            self.assertEqual(bundle.read("arahkan.ico"), (ROOT / "distribution/windows/arahkan.ico").read_bytes())
 
         # Deflate level 9 must compress the fixture strictly smaller than level 6.
         level6_zip = self.tmp / "level6.zip"
@@ -224,6 +227,7 @@ class ReleasePackagingTest(unittest.TestCase):
         self.assertEqual(web.name, "arahkan-0.1.0-web.tar.xz")
         with tarfile.open(web, "r:xz") as bundle:
             self.assertIn("index.html", bundle.getnames())
+            self.assertIn("favicon.png", bundle.getnames())
             self.assertIn("surface.wasm", bundle.getnames())
             for member in bundle.getmembers():
                 self.assertEqual(member.mtime, 0)
@@ -237,6 +241,7 @@ class ReleasePackagingTest(unittest.TestCase):
         self.assertEqual(packaging.core_version("1.2.3"), "1.2.3")
         plist = (ROOT / "distribution/macos/Info.plist").read_text(encoding="utf-8")
         self.assertIn("<key>CFBundleExecutable</key>\n\t<string>arahkan-desktop</string>", plist)
+        self.assertIn("<key>CFBundleIconFile</key>\n\t<string>Arahkan.icns</string>", plist)
         with self.assertRaisesRegex(ValueError, "Desktop binary"):
             packaging.package_macos_app(
                 "0.1.0", self.binary, self.tmp / "macos-out", self.tmp / "macos-work", self.tmp / "missing-desktop"
@@ -275,6 +280,10 @@ class ReleasePackagingTest(unittest.TestCase):
         dmg, cli = artifacts
         self.assertEqual(dmg.name, "arahkan-0.1.0-macos-arm64.dmg")
         self.assertEqual(cli.name, "arahkan-0.1.0-macos-arm64.tar.xz")
+        self.assertEqual(
+            (work / "Arahkan.app/Contents/Resources/Arahkan.icns").read_bytes(),
+            (ROOT / "distribution/macos/Arahkan.icns").read_bytes(),
+        )
         packaging.verify(self.out, [dmg.name, cli.name])
 
         create_cmds = [cmd for cmd in calls if cmd[:2] == ["hdiutil", "create"]]
@@ -504,6 +513,13 @@ class ReleasePackagingTest(unittest.TestCase):
         root = ET.fromstring(wxs_path.read_text(encoding="utf-8"))
         ns = {"wix": "http://wixtoolset.org/schemas/v4/wxs"}
 
+        icon = root.find(".//wix:Icon[@Id='Arahkan.ico']", ns)
+        self.assertIsNotNone(icon)
+        self.assertEqual(icon.attrib.get("SourceFile"), "$(var.IconPath)")
+        product_icon = root.find(".//wix:Property[@Id='ARPPRODUCTICON']", ns)
+        self.assertIsNotNone(product_icon)
+        self.assertEqual(product_icon.attrib.get("Value"), "Arahkan.ico")
+
         def shortcut_component(standard_directory_id: str) -> ET.Element:
             standard = root.find(
                 f".//wix:StandardDirectory[@Id='{standard_directory_id}']", ns
@@ -521,6 +537,7 @@ class ReleasePackagingTest(unittest.TestCase):
             )
             self.assertEqual(shortcut.attrib.get("Name"), "Arahkan")
             self.assertEqual(shortcut.attrib.get("Target"), "[#DesktopExe]")
+            self.assertEqual(shortcut.attrib.get("Icon"), "Arahkan.ico")
             self.assertEqual(
                 shortcut.attrib.get("WorkingDirectory"), "INSTALLFOLDER"
             )

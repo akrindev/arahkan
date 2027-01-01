@@ -12,6 +12,8 @@
 	<string>arahkan-desktop</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
+	<key>CFBundleIconFile</key>
+	<string>Arahkan.icns</string>
 	<key>CFBundleShortVersionString</key>
 	<string>0.1.0</string> <!-- stamped with the core release version by scripts/ci/package-release.py -->
 	<key>CFBundleVersion</key>

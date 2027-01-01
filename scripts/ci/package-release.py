@@ -128,6 +128,7 @@ WEB_BUNDLE_FILES = (
     "arahkan-host.js",
     "dashboard-session.js",
     "styles.css",
+    "favicon.png",
     "surface.wasm",
     "ui.wgsl",
 )
@@ -155,6 +156,8 @@ def daemon_files(binary: Path, windows: bool, desktop: Path | None = None) -> li
         ("LICENSE", ROOT / "LICENSE", 0o644),
         *web_bundle_files(),
     ])
+    if windows and desktop is not None:
+        files.append(("arahkan.ico", ROOT / "distribution/windows/arahkan.ico", 0o644))
     return files
 
 
@@ -230,6 +233,7 @@ def package_macos_app(
     (macos_dir / "arahkan-desktop").chmod(0o755)
     resources_web = app / "Contents" / "Resources" / "web"
     resources_web.mkdir(parents=True)
+    shutil.copyfile(ROOT / "distribution/macos/Arahkan.icns", resources_web.parent / "Arahkan.icns")
     for _name, source, _mode in web_bundle_files():
         shutil.copyfile(source, resources_web / source.name)
     plist = stamp_plist(
