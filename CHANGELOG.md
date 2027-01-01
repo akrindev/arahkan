@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.0](https://github.com/akrindev/arahkan/compare/v0.2.2...v0.3.0) (2027-01-01)
+
+
+### Features
+
+* **distribution:** simplifies installation and adds application icons ([#100](https://github.com/akrindev/arahkan/issues/100)) ([7fd08ba](https://github.com/akrindev/arahkan/commit/7fd08bacb04ff4d41b6902d63a3958dccf28b19f))
+* **gateway:** adds scoped Client API Keys ([#102](https://github.com/akrindev/arahkan/issues/102)) ([e523f0d](https://github.com/akrindev/arahkan/commit/e523f0dbca3c0b4ac7132711cf206fe58373d5bc))
+
 ## [0.2.2](https://github.com/akrindev/arahkan/compare/v0.2.1...v0.2.2) (2027-01-01)
 
 
