@@ -499,6 +499,58 @@ class ReleasePackagingTest(unittest.TestCase):
         self.assertEqual(media.attrib.get("EmbedCab"), "yes")
         self.assertEqual(media.attrib.get("CompressionLevel"), "high")
 
+    def test_windows_wix_installs_desktop_and_start_menu_shortcuts(self) -> None:
+        wxs_path = ROOT / "distribution/windows/arahkan.wxs"
+        root = ET.fromstring(wxs_path.read_text(encoding="utf-8"))
+        ns = {"wix": "http://wixtoolset.org/schemas/v4/wxs"}
+
+        def shortcut_component(standard_directory_id: str) -> ET.Element:
+            standard = root.find(
+                f".//wix:StandardDirectory[@Id='{standard_directory_id}']", ns
+            )
+            self.assertIsNotNone(
+                standard, f"missing StandardDirectory {standard_directory_id}"
+            )
+            component = standard.find(".//wix:Component", ns)
+            self.assertIsNotNone(
+                component, f"missing shortcut component in {standard_directory_id}"
+            )
+            shortcut = component.find("wix:Shortcut", ns)
+            self.assertIsNotNone(
+                shortcut, f"missing shortcut in {standard_directory_id}"
+            )
+            self.assertEqual(shortcut.attrib.get("Name"), "Arahkan")
+            self.assertEqual(shortcut.attrib.get("Target"), "[#DesktopExe]")
+            self.assertEqual(
+                shortcut.attrib.get("WorkingDirectory"), "INSTALLFOLDER"
+            )
+            return component
+
+        desktop_component = shortcut_component("DesktopFolder")
+        program_menu_component = shortcut_component("ProgramMenuFolder")
+
+        program_menu = root.find(
+            ".//wix:StandardDirectory[@Id='ProgramMenuFolder']", ns
+        )
+        program_menu_dir = program_menu.find("wix:Directory", ns)
+        self.assertIsNotNone(program_menu_dir)
+        self.assertEqual(program_menu_dir.attrib.get("Name"), "Arahkan")
+        remove_folder = program_menu_component.find("wix:RemoveFolder", ns)
+        self.assertIsNotNone(remove_folder)
+        self.assertEqual(
+            remove_folder.attrib.get("Directory"),
+            program_menu_dir.attrib.get("Id"),
+        )
+        self.assertEqual(remove_folder.attrib.get("On"), "uninstall")
+
+        feature = root.find(".//wix:Feature[@Id='MainFeature']", ns)
+        self.assertIsNotNone(feature)
+        referenced = {
+            ref.attrib.get("Id") for ref in feature.findall("wix:ComponentRef", ns)
+        }
+        self.assertIn(desktop_component.attrib.get("Id"), referenced)
+        self.assertIn(program_menu_component.attrib.get("Id"), referenced)
+
     def test_tar_cli_extracts_packaged_tar_xz_cleanly(self) -> None:
         if shutil.which("tar") is None or shutil.which("xz") is None:
             self.skipTest("tar or xz not available")

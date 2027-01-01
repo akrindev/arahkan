@@ -36,9 +36,48 @@
         </Directory>
       </Directory>
     </StandardDirectory>
+    <!-- Per-machine scope resolves ProgramMenuFolder and DesktopFolder to
+         the common Start Menu and the public Desktop. Each shortcut
+         component carries an HKLM registry keypath because a component
+         holding only a shortcut has no file to serve as its keypath. -->
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ProgramMenuDir" Name="Arahkan">
+        <Component Id="ProgramMenuShortcutComponent" Guid="c1ecb1da-7d1b-4f03-8def-e2a49ce0d028">
+          <Shortcut Id="ProgramMenuShortcut"
+                    Name="Arahkan"
+                    Description="Arahkan Desktop and Gateway"
+                    Target="[#DesktopExe]"
+                    WorkingDirectory="INSTALLFOLDER" />
+          <RemoveFolder Id="RemoveProgramMenuDir" Directory="ProgramMenuDir" On="uninstall" />
+          <RegistryValue Root="HKLM"
+                         Key="Software\Arahkan"
+                         Name="ProgramMenuShortcutInstalled"
+                         Type="integer"
+                         Value="1"
+                         KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="DesktopFolder">
+      <Component Id="DesktopShortcutComponent" Guid="a386a602-98c7-4aae-bbb0-920fe0d5503f">
+        <Shortcut Id="DesktopShortcut"
+                  Name="Arahkan"
+                  Description="Arahkan Desktop and Gateway"
+                  Target="[#DesktopExe]"
+                  WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKLM"
+                       Key="Software\Arahkan"
+                       Name="DesktopShortcutInstalled"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
     <Feature Id="MainFeature" Title="Arahkan Desktop and Gateway" Level="1">
       <ComponentRef Id="DaemonComponent" />
       <ComponentRef Id="WebBundleComponent" />
+      <ComponentRef Id="ProgramMenuShortcutComponent" />
+      <ComponentRef Id="DesktopShortcutComponent" />
     </Feature>
   </Package>
 </Wix>
