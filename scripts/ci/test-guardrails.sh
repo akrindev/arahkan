@@ -303,7 +303,7 @@ for setting in ("    environment: release", "      id-token: write"):
 if any(re.search(r"\b(?:NPM_BOOTSTRAP_TOKEN|NODE_AUTH_TOKEN|NPM_TOKEN)\b|:_authToken", line) for line in npm_job_lines):
     raise SystemExit("FAIL: npm publication must use Trusted Publishing without a static npm token")
 npm_job_text = "\n".join(npm_job_lines)
-if "for pkg in arahkan-linux-x64 arahkan-darwin-arm64 arahkan-win32-x64 arahkan;" not in npm_job_text:
+if "for pkg in arahkan-linux-x64 arahkan-darwin-arm64 arahkan-windows-x64 arahkan;" not in npm_job_text:
     raise SystemExit("FAIL: npm publication must publish platform packages before root arahkan")
 if "--provenance" not in npm_job_text or "dist.integrity" not in npm_job_text:
     raise SystemExit("FAIL: npm publication must verify dist.integrity and pass --provenance")

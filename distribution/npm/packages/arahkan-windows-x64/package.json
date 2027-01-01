@@ -1,5 +1,5 @@
 {
-  "name": "arahkan-win32-x64",
+  "name": "arahkan-windows-x64",
   "version": "0.2.0",
   "description": "Windows x64 native Gateway binary for Arahkan",
   "license": "MIT",

@@ -818,7 +818,7 @@ jobs:
           path: |
             ${{ runner.temp }}/npm-tarballs/arahkan-linux-x64-${{ needs.linux.outputs.preview_version }}.tgz
             ${{ runner.temp }}/npm-tarballs/arahkan-darwin-arm64-${{ needs.linux.outputs.preview_version }}.tgz
-            ${{ runner.temp }}/npm-tarballs/arahkan-win32-x64-${{ needs.linux.outputs.preview_version }}.tgz
+            ${{ runner.temp }}/npm-tarballs/arahkan-windows-x64-${{ needs.linux.outputs.preview_version }}.tgz
             ${{ runner.temp }}/npm-tarballs/arahkan-${{ needs.linux.outputs.preview_version }}.tgz
           if-no-files-found: error
           compression-level: 0
@@ -1012,7 +1012,7 @@ jobs:
             "arahkan-${RELEASE_VERSION}.tgz" \
             "arahkan-darwin-arm64-${RELEASE_VERSION}.tgz" \
             "arahkan-linux-x64-${RELEASE_VERSION}.tgz" \
-            "arahkan-win32-x64-${RELEASE_VERSION}.tgz" >> SHA256SUMS.txt
+            "arahkan-windows-x64-${RELEASE_VERSION}.tgz" >> SHA256SUMS.txt
 
       - name: Attest Gateway release assets
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -1040,7 +1040,7 @@ jobs:
             "arahkan-${RELEASE_VERSION}.tgz"
             "arahkan-darwin-arm64-${RELEASE_VERSION}.tgz"
             "arahkan-linux-x64-${RELEASE_VERSION}.tgz"
-            "arahkan-win32-x64-${RELEASE_VERSION}.tgz"
+            "arahkan-windows-x64-${RELEASE_VERSION}.tgz"
           )
           repo="$GITHUB_REPOSITORY"
           details="$RUNNER_TEMP/gateway-release.json"
@@ -1051,7 +1051,7 @@ jobs:
           if gh release view "$tag" --repo "$repo" --json isDraft,targetCommitish,assets > "$details" 2>/dev/null; then
             if jq -e '.isDraft == false' "$details" >/dev/null; then
               [[ "$(gh api "repos/$repo/commits/$tag" --jq .sha)" == "$GITHUB_SHA" ]]
-              jq -e --arg v "$RELEASE_VERSION" '([.assets[].name] | sort) == (["SHA256SUMS.txt","arahkan-linux-x64.tar.xz","arahkan-macos-arm64.tar.xz","arahkan-windows-x64.zip","arahkan-\($v).tgz","arahkan-darwin-arm64-\($v).tgz","arahkan-linux-x64-\($v).tgz","arahkan-win32-x64-\($v).tgz"] | sort)' "$details" >/dev/null
+              jq -e --arg v "$RELEASE_VERSION" '([.assets[].name] | sort) == (["SHA256SUMS.txt","arahkan-linux-x64.tar.xz","arahkan-macos-arm64.tar.xz","arahkan-windows-x64.zip","arahkan-\($v).tgz","arahkan-darwin-arm64-\($v).tgz","arahkan-linux-x64-\($v).tgz","arahkan-windows-x64-\($v).tgz"] | sort)' "$details" >/dev/null
               echo "$tag is already published"
               exit 0
             fi
@@ -1109,7 +1109,7 @@ jobs:
           fi
           # Publish platform packages before the root launcher so users never
           # resolve an optionalDependency version that is not yet on npm.
-          for pkg in arahkan-linux-x64 arahkan-darwin-arm64 arahkan-win32-x64 arahkan; do
+          for pkg in arahkan-linux-x64 arahkan-darwin-arm64 arahkan-windows-x64 arahkan; do
             archive="${pkg}-${RELEASE_VERSION}.tgz"
             if [[ ! -f "$archive" ]]; then
               echo "::error::Missing npm tarball ${archive}"

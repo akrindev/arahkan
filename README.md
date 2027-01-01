@@ -22,7 +22,7 @@
 
 ## Install with Bun
 
-Install the Gateway CLI from npm using [Bun](https://bun.sh/). The `arahkan` package installs only the matching platform binary via `optionalDependencies` (`arahkan-linux-x64`, `arahkan-darwin-arm64`, or `arahkan-win32-x64`), so keep optional dependencies enabled (do not pass `--omit=optional` or `--no-optional`).
+Install the Gateway CLI from npm using [Bun](https://bun.sh/). The `arahkan` package installs only the matching platform binary via `optionalDependencies` (`arahkan-linux-x64`, `arahkan-darwin-arm64`, or `arahkan-windows-x64`), so keep optional dependencies enabled (do not pass `--omit=optional` or `--no-optional`).
 
 ```sh
 bun add -g arahkan

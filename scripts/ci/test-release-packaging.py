@@ -394,7 +394,7 @@ class ReleasePackagingTest(unittest.TestCase):
         platforms = {
             "arahkan-linux-x64": ("linux", "x64", "arahkan-daemon"),
             "arahkan-darwin-arm64": ("darwin", "arm64", "arahkan-daemon"),
-            "arahkan-win32-x64": ("win32", "x64", "arahkan-daemon.exe"),
+            "arahkan-windows-x64": ("win32", "x64", "arahkan-daemon.exe"),
         }
         manifest = json.loads((root_dir / "package.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["name"], "arahkan")

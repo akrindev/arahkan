@@ -19,6 +19,6 @@
   "optionalDependencies": {
     "arahkan-linux-x64": "0.2.0",
     "arahkan-darwin-arm64": "0.2.0",
-    "arahkan-win32-x64": "0.2.0"
+    "arahkan-windows-x64": "0.2.0"
   }
 }
