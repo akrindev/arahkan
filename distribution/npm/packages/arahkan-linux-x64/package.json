@@ -1,6 +1,6 @@
 {
   "name": "arahkan-linux-x64",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "Linux x64 native Gateway binary for Arahkan",
   "license": "MIT",
   "repository": {
