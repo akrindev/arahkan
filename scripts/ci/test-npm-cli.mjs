@@ -25,6 +25,21 @@ const HOST_MAP = {
   "win32-x64": { pkg: "arahkan-windows-x64", bin: "bin/arahkan-daemon.exe" },
 };
 
+// Bun auto-installs missing packages from the registry when no node_modules
+// directory exists. The staged layouts below deliberately omit the platform
+// package in some cases, and that package now exists on npm, so auto-install
+// would fetch it and mask the missing-package diagnostic under test. Disable
+// it for every child CLI invocation so resolution sees only the staged layout.
+const RUNTIME_ARGS = process.versions.bun ? ["--no-install"] : [];
+
+function runCli(pkgDir, args, options = {}) {
+  return spawnSync(process.execPath, [...RUNTIME_ARGS, join(pkgDir, "cli.cjs"), ...args], {
+    cwd: pkgDir,
+    encoding: "utf8",
+    ...options,
+  });
+}
+
 const hostKey = `${process.platform}-${process.arch}`;
 const hostEntry = HOST_MAP[hostKey];
 assert.ok(hostEntry, `test-npm-cli.mjs expects a supported host platform, got ${hostKey}`);
@@ -64,10 +79,7 @@ try {
   {
     const pkgDir = join(sandbox, "missing-opt");
     stageRootPackage(pkgDir);
-    const res = spawnSync(process.execPath, [join(pkgDir, "cli.cjs"), "--version"], {
-      cwd: pkgDir,
-      encoding: "utf8",
-    });
+    const res = runCli(pkgDir, ["--version"]);
     assert.notEqual(res.status, 0, `expected non-zero exit when ${hostEntry.pkg} is missing`);
     assert.match(
       res.stderr,
@@ -127,11 +139,7 @@ try {
 
     const envClean = { ...process.env };
     delete envClean.ARAHKAN_WEB_ROOT;
-    const res = spawnSync(process.execPath, [join(pkgDir, "cli.cjs"), "--version", "--extra"], {
-      cwd: pkgDir,
-      env: envClean,
-      encoding: "utf8",
-    });
+    const res = runCli(pkgDir, ["--version", "--extra"], { env: envClean });
     assert.equal(res.status, 0, `expected exit 0, got ${res.status}; stderr:\n${res.stderr}`);
     assert.equal(
       res.stdout,
@@ -140,10 +148,8 @@ try {
     );
 
     const customWeb = join(sandbox, "custom-web");
-    const resOverride = spawnSync(process.execPath, [join(pkgDir, "cli.cjs"), "--version"], {
-      cwd: pkgDir,
+    const resOverride = runCli(pkgDir, ["--version"], {
       env: { ...envClean, ARAHKAN_WEB_ROOT: customWeb },
-      encoding: "utf8",
     });
     assert.equal(resOverride.status, 0, `expected exit 0 with override; stderr:\n${resOverride.stderr}`);
     assert.equal(resOverride.stdout, `ARGS=--version\nWEB=${customWeb}\n`);
@@ -156,20 +162,14 @@ try {
     stageRootPackage(pkgDir);
     mkdirSync(workDir, { recursive: true });
 
-    const first = spawnSync(process.execPath, [join(pkgDir, "cli.cjs"), "--init"], {
-      cwd: workDir,
-      encoding: "utf8",
-    });
+    const first = runCli(pkgDir, ["--init"], { cwd: workDir });
     assert.equal(first.status, 0, `expected --init exit 0, stderr:\n${first.stderr}`);
     assert.equal(
       readFileSync(join(workDir, "arahkan.toml"), "utf8"),
       readFileSync(EXAMPLE_CONFIG, "utf8"),
     );
 
-    const second = spawnSync(process.execPath, [join(pkgDir, "cli.cjs"), "--init"], {
-      cwd: workDir,
-      encoding: "utf8",
-    });
+    const second = runCli(pkgDir, ["--init"], { cwd: workDir });
     assert.notEqual(second.status, 0, "expected second --init to refuse overwrite");
   }
 
@@ -188,7 +188,7 @@ while true; do sleep 1; done
     );
 
     await new Promise((resolvePromise, rejectPromise) => {
-      const child = spawn(process.execPath, [join(pkgDir, "cli.cjs")], {
+      const child = spawn(process.execPath, [...RUNTIME_ARGS, join(pkgDir, "cli.cjs")], {
         cwd: pkgDir,
         stdio: ["ignore", "pipe", "pipe"],
       });
