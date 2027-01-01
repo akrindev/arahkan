@@ -22,7 +22,7 @@ ARCHIVES = {
 NPM_PLATFORM_PACKAGES = (
     ("linux-x64", "arahkan-linux-x64", "arahkan-daemon"),
     ("macos-arm64", "arahkan-darwin-arm64", "arahkan-daemon"),
-    ("windows-x64", "arahkan-win32-x64", "arahkan-daemon.exe"),
+    ("windows-x64", "arahkan-windows-x64", "arahkan-daemon.exe"),
 )
 VERSION_MARKER = re.compile(
     r'^(pub const VERSION: str = ")(\d+\.\d+\.\d+)(?:-[\w.-]+)?(" // x-release-please-version)$',

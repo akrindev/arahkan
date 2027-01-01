@@ -8,7 +8,7 @@ const { join } = require("node:path");
 const PLATFORM_PACKAGES = {
   "linux-x64": { pkg: "arahkan-linux-x64", bin: "bin/arahkan-daemon" },
   "darwin-arm64": { pkg: "arahkan-darwin-arm64", bin: "bin/arahkan-daemon" },
-  "win32-x64": { pkg: "arahkan-win32-x64", bin: "bin/arahkan-daemon.exe" },
+  "win32-x64": { pkg: "arahkan-windows-x64", bin: "bin/arahkan-daemon.exe" },
 };
 
 function main(args) {
@@ -17,7 +17,7 @@ function main(args) {
   if (!entry) {
     console.error(
       `Arahkan has no npm package for ${platform}. ` +
-      "Supported platforms are Linux x64 (arahkan-linux-x64), macOS arm64 (arahkan-darwin-arm64), and Windows x64 (arahkan-win32-x64). " +
+      "Supported platforms are Linux x64 (arahkan-linux-x64), macOS arm64 (arahkan-darwin-arm64), and Windows x64 (arahkan-windows-x64). " +
       "Download a standalone archive from https://github.com/akrindev/arahkan/releases or build from source.",
     );
     process.exitCode = 1;

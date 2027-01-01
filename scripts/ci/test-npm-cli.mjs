@@ -22,7 +22,7 @@ const EXAMPLE_CONFIG = join(ROOT, "docs/examples/arahkan.toml");
 const HOST_MAP = {
   "linux-x64": { pkg: "arahkan-linux-x64", bin: "bin/arahkan-daemon" },
   "darwin-arm64": { pkg: "arahkan-darwin-arm64", bin: "bin/arahkan-daemon" },
-  "win32-x64": { pkg: "arahkan-win32-x64", bin: "bin/arahkan-daemon.exe" },
+  "win32-x64": { pkg: "arahkan-windows-x64", bin: "bin/arahkan-daemon.exe" },
 };
 
 const hostKey = `${process.platform}-${process.arch}`;

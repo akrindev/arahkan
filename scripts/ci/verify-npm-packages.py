@@ -35,7 +35,7 @@ PLATFORM_SPECS = {
         "bin": "bin/arahkan-daemon",
         "exec": True,
     },
-    "arahkan-win32-x64": {
+    "arahkan-windows-x64": {
         "os": ["win32"],
         "cpu": ["x64"],
         "bin": "bin/arahkan-daemon.exe",
@@ -46,7 +46,7 @@ PLATFORM_SPECS = {
 PUBLISH_ORDER = (
     "arahkan-linux-x64",
     "arahkan-darwin-arm64",
-    "arahkan-win32-x64",
+    "arahkan-windows-x64",
     "arahkan",
 )
 
@@ -70,7 +70,7 @@ def host_platform_package() -> str:
     mapping = {
         "linux-x64": "arahkan-linux-x64",
         "darwin-arm64": "arahkan-darwin-arm64",
-        "win32-x64": "arahkan-win32-x64",
+        "win32-x64": "arahkan-windows-x64",
     }
     if key not in mapping:
         raise RuntimeError(f"unsupported host platform for Bun smoke test: {key}")
