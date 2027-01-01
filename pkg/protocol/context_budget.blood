@@ -1,0 +1,193 @@
+namespace arahkan.protocol
+
+priv const IMAGE_TOKEN_ESTIMATE: u64 = 1024
+priv const BYTES_PER_TOKEN_DIVISOR: u64 = 3
+priv const MESSAGE_OVERHEAD_TOKENS: u64 = 4
+priv const TOOL_DEF_OVERHEAD_TOKENS: u64 = 8
+priv const TOOL_PART_OVERHEAD_TOKENS: u64 = 4
+
+priv fn estimate_text_tokens(text: str) -> u64 {
+    let n = text.len()
+    if n == 0 {
+        return 0
+    }
+    let q = n / BYTES_PER_TOKEN_DIVISOR
+    let rem: u64 = if n % BYTES_PER_TOKEN_DIVISOR > 0 { 1 } else { 0 }
+    q.saturating_add(rem)
+}
+
+/// Conservatively estimates prompt input tokens from a CanonicalRequest without external
+/// tokenizer vocabularies, using saturating arithmetic across all text, tool, reasoning,
+/// and image parts.
+pub fn estimate_input_tokens(req: CanonicalRequest) -> u64 {
+    let total: u64 = 0
+
+    if req.system is .Some(sys) {
+        if !sys.is_empty() {
+            total = total.saturating_add(MESSAGE_OVERHEAD_TOKENS)
+            total = total.saturating_add(estimate_text_tokens(sys))
+        }
+    }
+
+    for tool in req.tools {
+        total = total.saturating_add(TOOL_DEF_OVERHEAD_TOKENS)
+        total = total.saturating_add(estimate_text_tokens(tool.name))
+        total = total.saturating_add(estimate_text_tokens(tool.description))
+        total = total.saturating_add(estimate_text_tokens(tool.parameters_json))
+    }
+
+    if req.response_format is .JsonSchema { name, schema_json, .. } {
+        total = total.saturating_add(TOOL_PART_OVERHEAD_TOKENS)
+        total = total.saturating_add(estimate_text_tokens(name))
+        total = total.saturating_add(estimate_text_tokens(schema_json))
+    }
+
+    for msg in req.messages {
+        total = total.saturating_add(MESSAGE_OVERHEAD_TOKENS)
+        for part in msg.parts {
+            match part {
+                .Text { text } => {
+                    total = total.saturating_add(estimate_text_tokens(text))
+                }
+                .ImageUrl { .. } | .ImageBase64 { .. } => {
+                    total = total.saturating_add(IMAGE_TOKEN_ESTIMATE)
+                }
+                .ToolCall { id, name, arguments_json } => {
+                    total = total.saturating_add(TOOL_PART_OVERHEAD_TOKENS)
+                    total = total.saturating_add(estimate_text_tokens(id))
+                    total = total.saturating_add(estimate_text_tokens(name))
+                    total = total.saturating_add(estimate_text_tokens(arguments_json))
+                }
+                .ToolResult { tool_call_id, name, content, .. } => {
+                    total = total.saturating_add(TOOL_PART_OVERHEAD_TOKENS)
+                    total = total.saturating_add(estimate_text_tokens(tool_call_id))
+                    if name is .Some(n) {
+                        total = total.saturating_add(estimate_text_tokens(n))
+                    }
+                    total = total.saturating_add(estimate_text_tokens(content))
+                }
+                .Reasoning { text, .. } => {
+                    total = total.saturating_add(estimate_text_tokens(text))
+                }
+            }
+        }
+    }
+
+    total
+}
+
+priv struct ErrorPayloadFields {
+    priv code: str
+    priv err_type: str
+    priv status: str
+    priv message: str
+}
+
+priv fn read_error_fields(root: std.json.Cursor) -> Option<ErrorPayloadFields> {
+    if !cur_is_object(root) {
+        return .None
+    }
+    let .Some(err_obj) = json_opt_field(root, "error") else {
+        return .None
+    }
+    if !cur_is_object(err_obj) {
+        return .None
+    }
+    .Some(ErrorPayloadFields {
+        code: json_opt_str(err_obj, "code") ?? "",
+        err_type: json_opt_str(err_obj, "type") ?? "",
+        status: json_opt_str(err_obj, "status") ?? "",
+        message: json_opt_str(err_obj, "message") ?? "",
+    })
+}
+
+priv fn extract_error_fields(
+    dialect: arahkan.domain.Dialect,
+    body: [u8],
+) -> Option<ErrorPayloadFields> {
+    if body.is_empty() {
+        return .None
+    }
+    let cur = std.json.Cursor.new(body)
+    if cur_is_object(cur) {
+        return read_error_fields(cur)
+    }
+    if dialect is .Gemini && cur_is_array(cur) {
+        let it = cur
+        let .Some(first) = cur_next_elem(mut it) else {
+            return .None
+        }
+        return read_error_fields(first)
+    }
+    .None
+}
+
+priv fn message_indicates_context_overflow(lower: str) -> bool {
+    lower.contains("context_length_exceeded")
+        || lower.contains("maximum context length")
+        || lower.contains("context length exceeded")
+        || lower.contains("context window exceeded")
+        || lower.contains("exceeds the context window")
+        || lower.contains("exceeds the model's context")
+        || lower.contains("exceeds model context")
+        || lower.contains("exceed context limit")
+        || lower.contains("exceeds context limit")
+        || lower.contains("prompt is too long")
+        || lower.contains("prompt too long")
+        || lower.contains("too many tokens")
+        || lower.contains("exceeds the maximum number of tokens")
+        || lower.contains("maximum number of tokens allowed")
+        || lower.contains("exceeds the token limit")
+        || lower.contains("token limit exceeded")
+        || lower.contains("reduce the length of the messages")
+        || (lower.contains("input token count") && (lower.contains("exceed") || lower.contains("maximum")))
+}
+
+/// Classifies upstream HTTP 400 error payloads that unambiguously indicate context-window
+/// or prompt-length overflow across OpenAI, Anthropic, and Gemini dialects without
+/// misclassifying ordinary 400 syntax or parameter validation errors.
+pub fn is_context_overflow_error(
+    dialect: arahkan.domain.Dialect,
+    status: u16,
+    body: [u8],
+) -> bool {
+    if status != 400 {
+        return false
+    }
+    let .Some(fields) = extract_error_fields(dialect, body) else {
+        return false
+    }
+    match dialect {
+        .OpenAiChat | .OpenAiResponses => {
+            if fields.code.eq_ignore_ascii_case("context_length_exceeded")
+                || fields.code.eq_ignore_ascii_case("context_window_exceeded")
+                || fields.code.eq_ignore_ascii_case("prompt_too_long")
+                || fields.code.eq_ignore_ascii_case("model_context_window_exceeded")
+                || fields.err_type.eq_ignore_ascii_case("context_length_exceeded") {
+                return true
+            }
+            if !fields.err_type.is_empty()
+                && !fields.err_type.eq_ignore_ascii_case("invalid_request_error")
+                && !fields.err_type.eq_ignore_ascii_case("badrequesterror") {
+                return false
+            }
+            if !fields.code.is_empty()
+                && !fields.code.eq_ignore_ascii_case("invalid_request_error")
+                && !fields.code.eq_ignore_ascii_case("bad_request")
+                && fields.code != "400" {
+                return false
+            }
+        }
+        .AnthropicMessages => {
+            if !fields.err_type.is_empty() && !fields.err_type.eq_ignore_ascii_case("invalid_request_error") {
+                return false
+            }
+        }
+        .Gemini => {
+            if !fields.status.is_empty() && !fields.status.eq_ignore_ascii_case("INVALID_ARGUMENT") {
+                return false
+            }
+        }
+    }
+    message_indicates_context_overflow(std.text.ascii_lower_str(fields.message))
+}

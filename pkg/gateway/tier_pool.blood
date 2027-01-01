@@ -131,8 +131,12 @@ priv fn any_pool_target_still_healthy(
     rt: RouterRuntime,
     targets: [arahkan.router.ResolvedTarget],
     now_ms: u64,
+    overflow: ContextOverflowState,
 ) -> bool needs { QuotaRuntime, OAuthRuntime } {
     for target in targets {
+        if overflow.should_skip(target) {
+            continue
+        }
         if rt.can_attempt(target, now_ms)
             && !(target.oauth && OAuthRuntime.needs_reauth(target.account_id))
             && QuotaRuntime.check_budget_before_dispatch(target.account_id, now_ms) is .Allowed

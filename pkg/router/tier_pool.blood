@@ -23,7 +23,6 @@ pub fn resolve_pool_targets(
     requested_tokens: u64,
 ) -> Vec<ResolvedTarget> {
     let targets: Vec<ResolvedTarget> = []
-    let context_tokens = std.num.max(pool.max_context_tokens, requested_tokens)
     for account in config.accounts {
         if !account.enabled || account.tier != pool.tier { continue }
         let tagged = for tag in pool.tags {
@@ -33,18 +32,23 @@ pub fn resolve_pool_targets(
         let .Some(provider) = config.find_provider(account.provider_id) else { continue }
         let .Some(models) = catalog.get_view(account.provider_id) else { continue }
         for model in models {
+            let below_pool_floor = pool.max_context_tokens > 0 && model.max_context_tokens < pool.max_context_tokens
+            let below_request_tokens = model.max_context_tokens > 0 && model.max_context_tokens < requested_tokens
             if !model_usable_for_dialect(model.id, provider.dialect)
-                || model.max_context_tokens < context_tokens
+                || below_pool_floor
+                || below_request_tokens
                 || !model.capabilities.supports(pool.capabilities)
                 || !model.capabilities.supports(required) {
                 continue
             }
-            targets.push(resolved_target(route_name, arahkan.domain.RouteTargetConfig {
+            let rt = resolved_target(route_name, arahkan.domain.RouteTargetConfig {
                 account_id: account.id.clone(),
                 model_id: model.id.clone(),
                 capabilities: model.capabilities,
                 cost_per_million_micro_usd: model.cost_per_million_micro_usd,
-            }, account, provider))
+            }, account, provider)
+            rt.max_context_tokens = model.max_context_tokens
+            targets.push(move rt)
         }
     }
     targets

@@ -260,6 +260,511 @@ test "Gateway Tier Pool prefers the Target with more remaining quota on its tigh
     }
 }
 
+priv fn context_overflow_tier_pool_config(options: str) -> arahkan.domain.GatewayConfig fails { arahkan.domain.ConfigError } {
+    let raw = r#"
+[[providers]]
+id = "custom"
+dialect = "openai_chat"
+base_url = "https://example.test"
+auth_kind = "bearer"
+
+[[providers.model_metadata]]
+id = "small-32k"
+max_context_tokens = 32000
+
+[[providers.model_metadata]]
+id = "sibling-32k"
+max_context_tokens = 32000
+
+[[providers.model_metadata]]
+id = "large-200k"
+max_context_tokens = 200000
+
+[[accounts]]
+id = "free-acct"
+provider = "custom"
+secret_ref = "free-key"
+tier = "free"
+
+[[accounts]]
+id = "paid-acct"
+provider = "custom"
+secret_ref = "paid-key"
+tier = "pay-as-you-go"
+
+[[tier_pools]]
+name = "free-pool"
+tier = "free"
+
+[[tier_pools]]
+name = "paid-pool"
+tier = "pay-as-you-go"
+
+[[routes]]
+name = "smart"
+tier_pools = ["free-pool", "paid-pool"]
+"#
+    raw.push(options)
+    arahkan.domain.parse_config(raw)?
+}
+
+priv fn free_only_small_vs_paid_large_config(options: str) -> arahkan.domain.GatewayConfig fails { arahkan.domain.ConfigError } {
+    let raw = r#"
+[[providers]]
+id = "free-prov"
+dialect = "openai_chat"
+base_url = "https://free.example.test"
+auth_kind = "bearer"
+
+[[providers.model_metadata]]
+id = "free-32k"
+max_context_tokens = 32000
+
+[[providers]]
+id = "paid-prov"
+dialect = "openai_chat"
+base_url = "https://paid.example.test"
+auth_kind = "bearer"
+
+[[providers.model_metadata]]
+id = "paid-200k"
+max_context_tokens = 200000
+
+[[accounts]]
+id = "free-acct"
+provider = "free-prov"
+secret_ref = "free-key"
+tier = "free"
+
+[[accounts]]
+id = "paid-acct"
+provider = "paid-prov"
+secret_ref = "paid-key"
+tier = "pay-as-you-go"
+
+[[tier_pools]]
+name = "free-pool"
+tier = "free"
+
+[[tier_pools]]
+name = "paid-pool"
+tier = "pay-as-you-go"
+
+[[routes]]
+name = "smart"
+tier_pools = ["free-pool", "paid-pool"]
+"#
+    raw.push(options)
+    arahkan.domain.parse_config(raw)?
+}
+
+priv layer ContextOverflowVmSecrets: SecretStore {
+    fn get(secret_ref: str) -> arahkan.domain.SecretBytes fails { SecretError } {
+        memory_secret_lookup(
+            [
+                SecretEntry.from_str("free-key", "sk-free-vm"),
+                SecretEntry.from_str("paid-key", "sk-paid-vm"),
+                SecretEntry.from_str("ant-key", "sk-ant-vm"),
+                SecretEntry.from_str("gem-key", "sk-gem-vm"),
+            ],
+            .None,
+            secret_ref,
+        )?
+    }
+
+    fn put(_secret_ref: str, move secret: arahkan.domain.SecretBytes) fails { SecretError } {
+        arahkan.domain.SecretBytes.zeroize(move secret)
+    }
+
+    fn delete(_secret_ref: str) fails { SecretError } {}
+}
+
+@derive(Copy)
+priv enum ContextOverflowVmScenario {
+    PreDispatchSkipSmall
+    Http400OpenAiFailover
+    Http400CrossDialectFailover
+    Http400StreamFailover
+    Http400OrdinaryNoRetry
+    Http400FreeNoPaidSpillover
+}
+
+priv layer ContextOverflowVmTransport(sc: ContextOverflowVmScenario): UpstreamTransport {
+    fn open(req: UpstreamRequest, move auth: UpstreamAuth) -> UpstreamStream fails { TransportError } {
+        defer UpstreamAuth.zeroize(move auth)
+        let body = std.text.from_utf8_slice(req.body.view_of()) ?? ""
+        match sc {
+            .PreDispatchSkipSmall => {
+                // small-32k and sibling-32k must never be dispatched for a >32k prompt.
+                assert !body.contains(r#""model":"small-32k""#)
+                assert !body.contains(r#""model":"sibling-32k""#)
+                assert body.contains(r#""model":"large-200k""#)
+                UpstreamStream.from_chunks(
+                    UpstreamResponseHead { status: 200, content_type: "application/json", headers: [] },
+                    [std.bytes.of_str(r#"{"id":"cmpl-large","choices":[{"message":{"role":"assistant","content":"ok"}}]}"#)],
+                )
+            }
+            .Http400OpenAiFailover => {
+                // sibling-32k has the same 32k ceiling as small-32k and must be skipped.
+                assert !body.contains(r#""model":"sibling-32k""#)
+                if body.contains(r#""model":"small-32k""#) {
+                    return UpstreamStream.from_chunks(
+                        UpstreamResponseHead { status: 400, content_type: "application/json", headers: [] },
+                        [std.bytes.of_str(r#"{"error":{"message":"This model's maximum context length is 32000 tokens. However, your messages resulted in 35000 tokens.","type":"invalid_request_error","code":"context_length_exceeded"}}"#)],
+                    )
+                }
+                assert body.contains(r#""model":"large-200k""#)
+                UpstreamStream.from_chunks(
+                    UpstreamResponseHead { status: 200, content_type: "application/json", headers: [] },
+                    [std.bytes.of_str(r#"{"id":"cmpl-failover","choices":[{"message":{"role":"assistant","content":"recovered"}}]}"#)],
+                )
+            }
+            .Http400CrossDialectFailover => {
+                if req.url.contains("anthropic") {
+                    return UpstreamStream.from_chunks(
+                        UpstreamResponseHead { status: 400, content_type: "application/json", headers: [] },
+                        [std.bytes.of_str(r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 45000 tokens > 32000 maximum"}}"#)],
+                    )
+                }
+                if req.url.contains("gemini") {
+                    return UpstreamStream.from_chunks(
+                        UpstreamResponseHead { status: 400, content_type: "application/json", headers: [] },
+                        [std.bytes.of_str(r#"{"error":{"code":400,"message":"The input token count (70000) exceeds the maximum number of tokens allowed (64000).","status":"INVALID_ARGUMENT"}}"#)],
+                    )
+                }
+                assert body.contains(r#""model":"unknown-large""#)
+                UpstreamStream.from_chunks(
+                    UpstreamResponseHead { status: 200, content_type: "application/json", headers: [] },
+                    [std.bytes.of_str(r#"{"id":"cmpl-x","choices":[{"message":{"role":"assistant","content":"cross-ok"}}]}"#)],
+                )
+            }
+            .Http400StreamFailover => {
+                assert !body.contains(r#""model":"sibling-32k""#)
+                if body.contains(r#""model":"small-32k""#) {
+                    return UpstreamStream.from_chunks(
+                        UpstreamResponseHead { status: 400, content_type: "application/json", headers: [] },
+                        [std.bytes.of_str(r#"{"error":{"message":"This model's maximum context length is 32000 tokens.","type":"invalid_request_error","code":"context_length_exceeded"}}"#)],
+                    )
+                }
+                assert body.contains(r#""model":"large-200k""#)
+                UpstreamStream.from_chunks(
+                    UpstreamResponseHead { status: 200, content_type: "text/event-stream", headers: [] },
+                    [
+                        std.bytes.of_str("data: {\"id\":\"s1\",\"choices\":[{\"delta\":{\"content\":\"stream-ok\"}}]}\n\n"),
+                        std.bytes.of_str("data: [DONE]\n\n"),
+                    ],
+                )
+            }
+            .Http400OrdinaryNoRetry => {
+                // Ordinary HTTP 400 validation error must return immediately without trying large-200k.
+                assert body.contains(r#""model":"small-32k""#)
+                UpstreamStream.from_chunks(
+                    UpstreamResponseHead { status: 400, content_type: "application/json", headers: [] },
+                    [std.bytes.of_str(r#"{"error":{"message":"'temperature' must be a number","type":"invalid_request_error","param":"temperature","code":"invalid_type"}}"#)],
+                )
+            }
+            .Http400FreeNoPaidSpillover => {
+                // Paid upstream must never be contacted when allow_paid_spillover = false.
+                assert !req.url.contains("paid.example.test")
+                assert body.contains(r#""model":"free-32k""#)
+                UpstreamStream.from_chunks(
+                    UpstreamResponseHead { status: 400, content_type: "application/json", headers: [] },
+                    [std.bytes.of_str(r#"{"error":{"message":"This model's maximum context length is 32000 tokens.","type":"invalid_request_error","code":"context_length_exceeded"}}"#)],
+                )
+            }
+        }
+    }
+
+    fn read_chunk(mut stream: UpstreamStream) -> Option<Vec<u8>> fails { TransportError } {
+        UpstreamStream.next_inline(mut stream)?
+    }
+
+    fn close(move stream: UpstreamStream) {
+        UpstreamStream.close_inline(move stream)
+    }
+}
+
+test "VM: large prompt skips 32k Target pre-dispatch and selects 200k Target directly" {
+    let cfg = context_overflow_tier_pool_config("")?
+    let big_prompt = std.text.repeat("abcdefghij", 10_500) // 105,000 bytes -> ~35,000 estimated tokens > 32,000
+    let req_body = r#"{"model":"smart","max_tokens":2048,"messages":[{"role":"user","content":""#
+    req_body.push(big_prompt)
+    req_body.push(r#""}]}"#)
+
+    provide { OAuthRuntime.Off, ContextOverflowVmSecrets, ContextOverflowVmTransport(.PreDispatchSkipSmall) } {
+        let res = dispatch_request(cfg, .Post, "/v1/chat/completions", std.bytes.of_str(req_body).view_of())
+        assert res.response.status == 200
+        let .Some(obs) = res.observation else {
+            assert false
+            return
+        }
+        assert obs.model_id == "large-200k"
+    }
+
+    // Saturating arithmetic on std.u64.MAX max_tokens must not trap and fails closed on free pool.
+    let overflow_req = r#"{"model":"smart","max_tokens":18446744073709551615,"messages":[{"role":"user","content":"hi"}]}"#
+    provide { OAuthRuntime.Off, ContextOverflowVmSecrets, ContextOverflowVmTransport(.PreDispatchSkipSmall) } {
+        let res = dispatch_request(cfg, .Post, "/v1/chat/completions", std.bytes.of_str(overflow_req).view_of())
+        assert res.response.status == 429
+        assert res.response.header("x-arahkan-limit-reason") == .Some("free_pool_exhausted")
+    }
+}
+
+test "VM: unexpected HTTP 400 context overflow triggers pre-first-byte failover across dialects with X-Arahkan-Warnings" {
+    let cfg = context_overflow_tier_pool_config("")?
+    let small_req = r#"{"model":"smart","messages":[{"role":"user","content":"short prompt"}]}"#
+
+    provide { OAuthRuntime.Off, ContextOverflowVmSecrets, ContextOverflowVmTransport(.Http400OpenAiFailover) } {
+        let res = dispatch_request(cfg, .Post, "/v1/chat/completions", std.bytes.of_str(small_req).view_of())
+        assert res.response.status == 200
+        let warn = res.response.header("x-arahkan-warnings") ?? ""
+        assert warn.contains("context_overflow")
+        assert warn.contains("small-32k")
+        let .Some(obs) = res.observation else {
+            assert false
+            return
+        }
+        assert obs.model_id == "large-200k"
+        assert !obs.warnings.is_empty()
+    }
+
+    // Streaming request failing over pre-first-byte from HTTP 400 to HTTP 200 SSE.
+    let stream_req = r#"{"model":"smart","stream":true,"messages":[{"role":"user","content":"short prompt"}]}"#
+    provide { OAuthRuntime.Off, ContextOverflowVmSecrets, ContextOverflowVmTransport(.Http400StreamFailover) } {
+        let res = dispatch_request(cfg, .Post, "/v1/chat/completions", std.bytes.of_str(stream_req).view_of())
+        assert res.response.status == 200
+        assert res.response.content_type.starts_with("text/event-stream")
+        let warn = res.response.header("x-arahkan-warnings") ?? ""
+        assert warn.contains("context_overflow")
+        let .Some(obs) = res.observation else {
+            assert false
+            return
+        }
+        assert obs.model_id == "large-200k"
+    }
+
+    // Cross-dialect static Route: Anthropic 400 -> Gemini 400 -> OpenAI unknown ceiling 200.
+    let cross_cfg = arahkan.domain.parse_config(r#"
+[[providers]]
+id = "anthropic-custom"
+dialect = "anthropic_messages"
+base_url = "https://anthropic.example.test"
+auth_kind = "x_api_key"
+[[providers.model_metadata]]
+id = "claude-32k"
+max_context_tokens = 32000
+
+[[providers]]
+id = "gemini-custom"
+dialect = "gemini"
+base_url = "https://gemini.example.test"
+auth_kind = "x_goog_api_key"
+[[providers.model_metadata]]
+id = "gemini-64k"
+max_context_tokens = 64000
+
+[[providers]]
+id = "openai-custom"
+dialect = "openai_chat"
+base_url = "https://openai.example.test"
+auth_kind = "bearer"
+
+[[accounts]]
+id = "a1"
+provider = "anthropic-custom"
+secret_ref = "ant-key"
+[[accounts]]
+id = "a2"
+provider = "gemini-custom"
+secret_ref = "gem-key"
+[[accounts]]
+id = "a3"
+provider = "openai-custom"
+secret_ref = "free-key"
+
+[[routes]]
+name = "multi"
+strategy = "priority-fallback"
+[[routes.targets]]
+account = "a1"
+model = "claude-32k"
+priority = 1
+[[routes.targets]]
+account = "a2"
+model = "gemini-64k"
+priority = 2
+[[routes.targets]]
+account = "a3"
+model = "unknown-large"
+priority = 3
+"#)?
+    let multi_req = r#"{"model":"multi","messages":[{"role":"user","content":"hello"}]}"#
+    provide { OAuthRuntime.Off, ContextOverflowVmSecrets, ContextOverflowVmTransport(.Http400CrossDialectFailover) } {
+        let res = dispatch_request(cross_cfg, .Post, "/v1/chat/completions", std.bytes.of_str(multi_req).view_of())
+        assert res.response.status == 200
+        let warn = res.response.header("x-arahkan-warnings") ?? ""
+        assert warn.contains("context_overflow")
+        assert warn.contains("claude-32k")
+        assert warn.contains("gemini-64k")
+        let .Some(obs) = res.observation else {
+            assert false
+            return
+        }
+        assert obs.model_id == "unknown-large"
+    }
+}
+
+test "VM: ordinary HTTP 400 validation error returns immediately without retry" {
+    let cfg = context_overflow_tier_pool_config("")?
+    let req = r#"{"model":"smart","messages":[{"role":"user","content":"hi"}]}"#
+    provide { OAuthRuntime.Off, ContextOverflowVmSecrets, ContextOverflowVmTransport(.Http400OrdinaryNoRetry) } {
+        let res = dispatch_request(cfg, .Post, "/v1/chat/completions", std.bytes.of_str(req).view_of())
+        assert res.response.status == 400
+        assert res.response.header("x-arahkan-warnings").is_none()
+        let .Some(obs) = res.observation else {
+            assert false
+            return
+        }
+        assert obs.model_id == "small-32k"
+    }
+}
+
+test "VM: free-only Tier Pool with allow_paid_spillover=false refuses paid spillover on pre-dispatch and HTTP 400 context overflow" {
+    let cfg = free_only_small_vs_paid_large_config("")?
+
+    // Pre-dispatch: large prompt exceeds free-32k; must fail closed without contacting paid-200k.
+    let big_prompt = std.text.repeat("abcdefghij", 10_500)
+    let big_req = r#"{"model":"smart","messages":[{"role":"user","content":""#
+    big_req.push(big_prompt)
+    big_req.push(r#""}]}"#)
+    provide { OAuthRuntime.Off, ContextOverflowVmSecrets, ContextOverflowVmTransport(.Http400FreeNoPaidSpillover) } {
+        let res = dispatch_request(cfg, .Post, "/v1/chat/completions", std.bytes.of_str(big_req).view_of())
+        assert res.response.status == 429
+        assert res.response.header("x-arahkan-limit-reason") == .Some("free_pool_exhausted")
+    }
+
+    // Upstream HTTP 400 context overflow on free-32k; must fail closed without contacting paid-200k.
+    let small_req = r#"{"model":"smart","messages":[{"role":"user","content":"short"}]}"#
+    provide { OAuthRuntime.Off, ContextOverflowVmSecrets, ContextOverflowVmTransport(.Http400FreeNoPaidSpillover) } {
+        let res = dispatch_request(cfg, .Post, "/v1/chat/completions", std.bytes.of_str(small_req).view_of())
+        assert res.response.status == 429
+        assert res.response.header("x-arahkan-limit-reason") == .Some("free_pool_exhausted")
+    }
+}
+
+@tag("native")
+test "Gateway context-overflow HTTP 400 fails over without tripping circuit breaker and respects allow_paid_spillover" {
+    let cfg = context_overflow_tier_pool_config("")?
+    let rt = RouterRuntime.new(cfg.default_profile, arahkan.router.CircuitBreakerConfig {
+        failure_threshold: 1,
+        cooldown_ms: 15_000,
+        max_cooldown_ms: 300_000,
+    })
+    let rt_inspect = RouterRuntime.share(rt)
+    defer RouterRuntime.release(move rt_inspect)
+
+    provide {
+        std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(),
+        QuotaRuntime.Off, OAuthRuntime.Off, OAuthLogin.Off, ControlPlane.Off,
+        GatewayExchangeWithRuntime(cfg, move rt, false),
+    } {
+        SecretStore.put("free-key", arahkan.domain.SecretBytes.from_str("sk-free"))?
+        SecretStore.put("paid-key", arahkan.domain.SecretBytes.from_str("sk-paid"))?
+
+        // Warm up small-32k with a fast success so small-32k stays preferred under quota-aware latency tie-breaking.
+        std.sys.Clock.Test.set_step(std.time.nanos(0))
+        UpstreamTransportCtrl.push_auth_response(
+            .Bearer, "sk-free",
+            UpstreamResponseHead { status: 200, content_type: "application/json", headers: [] },
+            [std.bytes.of_str(r#"{"id":"cmpl-warm","choices":[]}"#)],
+        )
+        let r0 = http.call_exchange(
+            http.TestReq.post("/v1/chat/completions")
+                .body_json(r#"{"model":"smart","messages":[{"role":"user","content":"warm"}]}"#),
+        )
+        assert r0.status == 200
+
+        // Repeat HTTP 400 context overflow twice with failure_threshold = 1 to prove no failure counter increments.
+        std.sys.Clock.Test.set_step(std.time.millis(5))
+        for _ in 0..2 {
+            UpstreamTransportCtrl.push_auth_response(
+                .Bearer, "sk-free",
+                UpstreamResponseHead { status: 400, content_type: "application/json", headers: [] },
+                [std.bytes.of_str(r#"{"error":{"message":"This model's maximum context length is 32000 tokens.","type":"invalid_request_error","code":"context_length_exceeded"}}"#)],
+            )
+            UpstreamTransportCtrl.push_auth_response(
+                .Bearer, "sk-free",
+                UpstreamResponseHead { status: 200, content_type: "application/json", headers: [] },
+                [std.bytes.of_str(r#"{"id":"cmpl-big","choices":[]}"#)],
+            )
+            let r1 = http.call_exchange(
+                http.TestReq.post("/v1/chat/completions")
+                    .body_json(r#"{"model":"smart","messages":[{"role":"user","content":"short"}]}"#),
+            )
+            assert r1.status == 200
+            assert (r1.header("x-arahkan-warnings") ?? "").contains("context_overflow")
+        }
+
+        // Circuit breakers for Provider, Account, and Target remain Closed despite failure_threshold = 1.
+        let now_ms = std.sys.Clock.Test.reading() / 1_000_000
+        assert rt_inspect.circuit_snapshot(.Provider, "custom", now_ms) == .Closed
+        assert rt_inspect.circuit_snapshot(.Account, "free-acct", now_ms) == .Closed
+        assert rt_inspect.circuit_snapshot(.Target, "free-acct:small-32k", now_ms) == .Closed
+
+        let sent1 = UpstreamTransportCtrl.recorded_requests()
+        assert sent1.len() == 5
+        assert (std.text.from_utf8_slice(sent1[1].body) ?? "").contains(r#""model":"small-32k""#)
+        assert (std.text.from_utf8_slice(sent1[2].body) ?? "").contains(r#""model":"large-200k""#)
+        assert (std.text.from_utf8_slice(sent1[3].body) ?? "").contains(r#""model":"small-32k""#)
+        assert (std.text.from_utf8_slice(sent1[4].body) ?? "").contains(r#""model":"large-200k""#)
+
+        // Subsequent small request still dispatches to small-32k because its circuit was not tripped.
+        UpstreamTransportCtrl.push_auth_response(
+            .Bearer, "sk-free",
+            UpstreamResponseHead { status: 200, content_type: "application/json", headers: [] },
+            [std.bytes.of_str(r#"{"id":"cmpl-small-ok","choices":[]}"#)],
+        )
+        let r2 = http.call_exchange(
+            http.TestReq.post("/v1/chat/completions")
+                .body_json(r#"{"model":"smart","messages":[{"role":"user","content":"tiny"}]}"#),
+        )
+        assert r2.status == 200
+        let sent2 = UpstreamTransportCtrl.recorded_requests()
+        assert sent2.len() == 6
+        assert (std.text.from_utf8_slice(sent2[5].body) ?? "").contains(r#""model":"small-32k""#)
+    }
+
+    // With allow_paid_spillover = true, context overflow on free-32k spills over to paid-200k cleanly.
+    let spill_cfg = free_only_small_vs_paid_large_config("allow_paid_spillover = true\n")?
+    provide {
+        std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(),
+        QuotaRuntime.Off, OAuthRuntime.Off, OAuthLogin.Off, ControlPlane.Off,
+        GatewayExchange(spill_cfg),
+    } {
+        SecretStore.put("free-key", arahkan.domain.SecretBytes.from_str("sk-free"))?
+        SecretStore.put("paid-key", arahkan.domain.SecretBytes.from_str("sk-paid"))?
+        UpstreamTransportCtrl.push_auth_response(
+            .Bearer, "sk-free",
+            UpstreamResponseHead { status: 400, content_type: "application/json", headers: [] },
+            [std.bytes.of_str(r#"{"error":{"message":"This model's maximum context length is 32000 tokens.","type":"invalid_request_error","code":"context_length_exceeded"}}"#)],
+        )
+        UpstreamTransportCtrl.push_auth_response(
+            .Bearer, "sk-paid",
+            UpstreamResponseHead { status: 200, content_type: "application/json", headers: [] },
+            [std.bytes.of_str(r#"{"id":"cmpl-paid-spill","choices":[]}"#)],
+        )
+        let r3 = http.call_exchange(
+            http.TestReq.post("/v1/chat/completions")
+                .body_json(r#"{"model":"smart","messages":[{"role":"user","content":"short"}]}"#),
+        )
+        assert r3.status == 200
+        assert (r3.header("x-arahkan-warnings") ?? "").contains("context_overflow")
+        let sent3 = UpstreamTransportCtrl.recorded_requests()
+        assert sent3.len() == 2
+        assert sent3[1].url.contains("paid.example.test")
+    }
+}
+
 @tag("native")
 test "Gateway Tier Pools discover, dispatch through UpstreamTransport.Memory, and cost built-in cloud and loopback Providers" {
     let cfg = arahkan.domain.parse_config(r#"
