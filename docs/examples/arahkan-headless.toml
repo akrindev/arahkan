@@ -15,6 +15,8 @@ tls_key_path = "/etc/arahkan/tls/tls.key"
 host = "0.0.0.0"
 port = 8788
 
+# Built-in cloud Providers (no [[providers]] block required): openai, anthropic,
+# gemini, openrouter, groq, deepseek, mistral, xai, together, fireworks.
 [[accounts]]
 id = "openai-main"
 provider = "openai"
