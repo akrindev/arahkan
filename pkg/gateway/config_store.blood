@@ -1,19 +1,15 @@
 namespace arahkan.gateway
 
-priv fn is_absolute_config_path(path: str) -> bool {
-    if path.starts_with("/") || path.starts_with("\\") {
-        return true
-    }
-    path.len() >= 3 && path.byte(1) == ':' && (path.byte(2) == '/' || path.byte(2) == '\\')
-}
-
-priv fn join_config_parent(parent: str, leaf: str) -> str {
-    if parent.is_empty() { leaf.clone() } else { std.path.join(parent, leaf) }
+priv fn join_config_parent(flavor: std.path.PathFlavor, parent: str, leaf: str) -> str {
+    if parent.is_empty() { leaf.clone() } else { std.path.join_in(flavor, parent, leaf) }
 }
 
 /// Follows a config symlink chain to the file an operator actually edits, so
 /// the atomic rename replaces that file and never the link itself.
-priv fn resolve_config_target(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn resolve_config_target_in(
+    flavor: std.path.PathFlavor,
+    path: str,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let current = path.clone()
     for _ in 0..8 {
         let st = try {
@@ -32,10 +28,10 @@ priv fn resolve_config_target(path: str) -> str needs { std.sys.Fs } fails { std
             .Other => fail std.sys.io(.Invalid, current)
             .Symlink => {
                 let link = std.sys.Fs.read_link(current)?
-                current = if is_absolute_config_path(link) {
+                current = if std.path.is_abs_in(flavor, link) {
                     link.clone()
                 } else {
-                    join_config_parent(std.path.parent(current) ?? "", link)
+                    join_config_parent(flavor, std.path.parent_in(flavor, current) ?? "", link)
                 }
             }
         }
@@ -64,17 +60,26 @@ priv fn write_bytes_atomic_mode(
     bytes: [u8],
     mode: u32,
 ) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_bytes_atomic_mode_in(std.path.host_flavor(), path, bytes, mode)?
+}
+
+priv fn write_bytes_atomic_mode_in(
+    flavor: std.path.PathFlavor,
+    path: str,
+    bytes: [u8],
+    mode: u32,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
     if path.trim_view().is_empty() {
         fail std.sys.io(.Invalid, path)
     }
-    let target = resolve_config_target(path)?
-    let parent = std.path.parent(target) ?? ""
-    let leaf = std.path.file_name(target) catch {
+    let target = resolve_config_target_in(flavor, path)?
+    let parent = std.path.parent_in(flavor, target) ?? ""
+    let leaf = std.path.file_name_in(flavor, target) catch {
         std.NotFound {} => fail std.sys.io(.Invalid, target)
     }
     for attempt in 0..16 {
         let (pid, nonce) = std.sys.Fs.temp_seed(leaf)
-        let temp = join_config_parent(parent, ".${leaf}.tmp-$pid-$nonce-$attempt")
+        let temp = join_config_parent(flavor, parent, ".${leaf}.tmp-$pid-$nonce-$attempt")
         let fd = try {
             std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, mode)?
         } catch {

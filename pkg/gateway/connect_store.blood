@@ -83,9 +83,20 @@ pub fn read_connect_path_env() -> arahkan.domain.ConnectPathEnv needs { std.sys.
     }
 }
 
-priv fn ensure_connect_parent_dir(path: str) needs { std.sys.Fs } fails { ConnectStoreError } {
-    let parent = std.path.parent(path) ?? ""
-    if parent.is_empty() || parent == "." || parent == "/" {
+priv fn connect_path_flavor(platform: arahkan.domain.ConnectPlatform) -> std.path.PathFlavor {
+    if platform is .Windows {
+        .Windows
+    } else {
+        .Posix
+    }
+}
+
+priv fn ensure_connect_parent_dir(
+    flavor: std.path.PathFlavor,
+    path: str,
+) needs { std.sys.Fs } fails { ConnectStoreError } {
+    let parent = std.path.parent_in(flavor, path) ?? ""
+    if parent.is_empty() || parent == "." || std.path.is_root_in(flavor, parent) {
         return
     }
     try {
@@ -95,7 +106,10 @@ priv fn ensure_connect_parent_dir(path: str) needs { std.sys.Fs } fails { Connec
     }
 }
 
-priv fn ensure_connect_owner_only_dir(dir: str) needs { std.sys.Fs } fails { ConnectStoreError } {
+priv fn ensure_connect_owner_only_dir(
+    flavor: std.path.PathFlavor,
+    dir: str,
+) needs { std.sys.Fs } fails { ConnectStoreError } {
     let exists = try {
         std.sys.Fs.exists(dir)?
     } catch {
@@ -104,7 +118,7 @@ priv fn ensure_connect_owner_only_dir(dir: str) needs { std.sys.Fs } fails { Con
     if exists {
         return
     }
-    ensure_connect_parent_dir(dir)?
+    ensure_connect_parent_dir(flavor, dir)?
     try {
         std.sys.Fs.create_dir_mode(dir, 0o700u32)?
     } catch {
@@ -144,13 +158,14 @@ pub fn list_connect_tools(
     platform: arahkan.domain.ConnectPlatform,
     env: arahkan.domain.ConnectPathEnv,
 ) -> Vec<ConnectToolStatus> needs { std.sys.Fs } {
+    let flavor = connect_path_flavor(platform)
     let backup_root = (try arahkan.domain.resolve_connect_backup_dir(platform, env)).ok()
     let statuses: Vec<ConnectToolStatus> = []
     for tool in arahkan.domain.ConnectTool.all() {
         let target_opt = (try arahkan.domain.resolve_connect_target_path(tool, platform, env)).ok()
         let exists = if target_opt is .Some(p) { path_exists_quiet(p) } else { false }
         let has_bak = if backup_root is .Some(root) {
-            has_any_backup(std.path.join(root, tool.slug()))
+            has_any_backup(std.path.join_in(flavor, root, tool.slug()))
         } else {
             false
         }
@@ -258,12 +273,13 @@ pub fn preview_connect_tool(
 }
 
 priv fn pick_backup_stem(
+    flavor: std.path.PathFlavor,
     tool_backup_dir: str,
     now_ms: u64,
 ) -> (str, u64) needs { std.sys.Fs } fails { ConnectStoreError } {
     for seq in 0u64..10000u64 {
         let stem = "$now_ms-$seq"
-        let meta_path = std.path.join(tool_backup_dir, "$stem.meta.json")
+        let meta_path = std.path.join_in(flavor, tool_backup_dir, "$stem.meta.json")
         let exists = try {
             std.sys.Fs.exists(meta_path)?
         } catch {
@@ -277,6 +293,7 @@ priv fn pick_backup_stem(
 }
 
 priv fn target_write_mode(
+    flavor: std.path.PathFlavor,
     target_path: str,
     existed_before: bool,
     token: arahkan.domain.ConnectToken,
@@ -285,7 +302,7 @@ priv fn target_write_mode(
         return 0o600u32
     }
     if existed_before {
-        let resolved = (try resolve_config_target(target_path)).ok() ?? target_path.clone()
+        let resolved = (try resolve_config_target_in(flavor, target_path)).ok() ?? target_path.clone()
         if (try std.sys.Fs.lstat(resolved)) is .Ok(st) {
             let masked = st.mode.to_u32() & 0o777u32
             if masked != 0u32 {
@@ -338,21 +355,22 @@ pub fn apply_connect_tool(
         }
     }
 
+    let flavor = connect_path_flavor(platform)
     let backup_root = arahkan.domain.resolve_connect_backup_dir(platform, env) catch {
         err => fail .Domain { err }
     }
-    let tool_backup_dir = std.path.join(backup_root, tool.slug())
-    ensure_connect_owner_only_dir(backup_root)?
-    ensure_connect_owner_only_dir(tool_backup_dir)?
+    let tool_backup_dir = std.path.join_in(flavor, backup_root, tool.slug())
+    ensure_connect_owner_only_dir(flavor, backup_root)?
+    ensure_connect_owner_only_dir(flavor, tool_backup_dir)?
 
     let now_ms = wall_ms()
-    let (stem, seq) = pick_backup_stem(tool_backup_dir, now_ms)?
+    let (stem, seq) = pick_backup_stem(flavor, tool_backup_dir, now_ms)?
     let backup_file_name: Option<str> = .None
     let backup_file_path: Option<str> = .None
     if loaded.existed_before {
         let leaf = "$stem.bak"
-        let bak_path = std.path.join(tool_backup_dir, leaf)
-        write_bytes_atomic_mode(bak_path, loaded.existing_bytes.view_of(), 0o600u32) catch {
+        let bak_path = std.path.join_in(flavor, tool_backup_dir, leaf)
+        write_bytes_atomic_mode_in(flavor, bak_path, loaded.existing_bytes.view_of(), 0o600u32) catch {
             std.sys.IoError { kind, .. } => fail .Io { path: bak_path, message: "$kind" }
         }
         backup_file_name = .Some(leaf)
@@ -368,9 +386,9 @@ pub fn apply_connect_tool(
         existed: loaded.existed_before,
         backup_file: backup_file_name,
     }
-    let meta_path = std.path.join(tool_backup_dir, "$stem.meta.json")
+    let meta_path = std.path.join_in(flavor, tool_backup_dir, "$stem.meta.json")
     let meta_text = "${std.json.encode(record)}\n"
-    write_bytes_atomic_mode(meta_path, std.bytes.of_str(meta_text).view_of(), 0o600u32) catch {
+    write_bytes_atomic_mode_in(flavor, meta_path, std.bytes.of_str(meta_text).view_of(), 0o600u32) catch {
         std.sys.IoError { kind, .. } => {
             if backup_file_path is .Some(bak_path) {
                 std.sys.Fs.remove(bak_path) ?? ()
@@ -382,9 +400,9 @@ pub fn apply_connect_tool(
     // If writing the target fails, remove the staged backup so no orphaned
     // restore record remains on top of the backup stack.
     try {
-        ensure_connect_parent_dir(loaded.target_path)?
-        let write_mode = target_write_mode(loaded.target_path, loaded.existed_before, options.token)
-        write_bytes_atomic_mode(loaded.target_path, std.bytes.of_str(rendered).view_of(), write_mode) catch {
+        ensure_connect_parent_dir(flavor, loaded.target_path)?
+        let write_mode = target_write_mode(flavor, loaded.target_path, loaded.existed_before, options.token)
+        write_bytes_atomic_mode_in(flavor, loaded.target_path, std.bytes.of_str(rendered).view_of(), write_mode) catch {
             std.sys.IoError { kind, .. } => fail .Io { path: loaded.target_path.clone(), message: "$kind" }
         }
     } catch {
@@ -439,10 +457,11 @@ pub fn restore_connect_tool(
         }
     }
 
+    let flavor = connect_path_flavor(platform)
     let backup_root = arahkan.domain.resolve_connect_backup_dir(platform, env) catch {
         err => fail .Domain { err }
     }
-    let tool_backup_dir = std.path.join(backup_root, tool.slug())
+    let tool_backup_dir = std.path.join_in(flavor, backup_root, tool.slug())
     let entries = try {
         std.sys.Fs.list(tool_backup_dir)?
     } catch {
@@ -459,7 +478,7 @@ pub fn restore_connect_tool(
         if !entry.name.ends_with(".meta.json") {
             continue
         }
-        let meta_path = std.path.join(tool_backup_dir, entry.name)
+        let meta_path = std.path.join_in(flavor, tool_backup_dir, entry.name)
         let text = std.sys.Fs.read_text(meta_path) catch {
             std.sys.IoError { kind, .. } => fail .Io { path: meta_path, message: "$kind" }
             std.Malformed {} => fail .CorruptBackup { path: meta_path, message: "metadata is not valid UTF-8" }
@@ -499,13 +518,13 @@ pub fn restore_connect_tool(
         if !is_safe_backup_leaf(bak_leaf) {
             fail .CorruptBackup { path: selected.meta_path, message: "invalid backup file name '$bak_leaf'" }
         }
-        let bak_path = std.path.join(tool_backup_dir, bak_leaf)
+        let bak_path = std.path.join_in(flavor, tool_backup_dir, bak_leaf)
         let raw_bytes = std.sys.Fs.read(bak_path) catch {
             std.sys.IoError { kind, .. } => fail .Io { path: bak_path, message: "$kind" }
         }
-        ensure_connect_parent_dir(restore_target)?
-        let restore_mode = target_write_mode(restore_target, path_exists_quiet(restore_target), .None)
-        write_bytes_atomic_mode(restore_target, raw_bytes.view_of(), restore_mode) catch {
+        ensure_connect_parent_dir(flavor, restore_target)?
+        let restore_mode = target_write_mode(flavor, restore_target, path_exists_quiet(restore_target), .None)
+        write_bytes_atomic_mode_in(flavor, restore_target, raw_bytes.view_of(), restore_mode) catch {
             std.sys.IoError { kind, .. } => fail .Io { path: restore_target.clone(), message: "$kind" }
         }
         std.sys.Fs.remove(selected.meta_path) ?? ()

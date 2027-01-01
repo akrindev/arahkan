@@ -30,7 +30,7 @@ test "config store writes owner-only files on the host filesystem" {
     provide { std.sys.Env.Snapshot, std.sys.SystemFs } {
         let tmp = std.r#test.TempDir.with_prefix("arahkan-config-store")?
         defer { tmp.close() ?? () }
-        let target = std.path.join(tmp.path(), "real.toml")
+        let target = std.path.join_in(std.path.host_flavor(), tmp.path(), "real.toml")
         std.sys.Fs.write(target, std.bytes.of_str("old\n"))?
         persist_config_toml(target, "new\n")?
         assert std.sys.Fs.read_text(target)? == "new\n"
