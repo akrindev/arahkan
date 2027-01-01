@@ -26,11 +26,21 @@ pub struct ResolvedTarget {
     pub tier: arahkan.domain.BillingTier = .PayAsYouGo
     pub cost_per_million_micro_usd: u64 = 0
     pub capabilities: arahkan.domain.CapabilityMask = arahkan.domain.CapabilityMask.all()
+    pub max_context_tokens: u64 = 0
 }
 
 priv struct RankedTarget {
     priv order_idx: u64
     priv target: ResolvedTarget
+}
+
+priv fn provider_model_max_context(provider: arahkan.domain.ProviderConfig, model_id: str) -> u64 {
+    for m in provider.model_metadata {
+        if m.id == model_id {
+            return m.max_context_tokens
+        }
+    }
+    0u64
 }
 
 priv fn resolved_target(
@@ -56,6 +66,7 @@ priv fn resolved_target(
         tier: account.tier,
         cost_per_million_micro_usd: target.cost_per_million_micro_usd,
         capabilities: target.capabilities,
+        max_context_tokens: provider_model_max_context(provider, target.model_id),
     }
 }
 

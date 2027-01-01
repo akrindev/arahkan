@@ -327,3 +327,90 @@ test "3-scope circuit breaker isolates Provider, Account, and Target failures, e
     cb.record_failure("anthropic", "acct-a", "claude", .Timeout, 6001)
     assert !cb.can_attempt("anthropic", "acct-b", "claude", 6001)
 }
+
+test "resolve_pool_targets filters undersized models when max_context_tokens > 0, preserves unknown ceilings, and populates ResolvedTarget.max_context_tokens" {
+    let cfg = arahkan.domain.parse_config(r#"
+[[providers]]
+id = "custom"
+dialect = "openai_chat"
+base_url = "https://example.test"
+auth_kind = "none"
+
+[[providers.model_metadata]]
+id = "small-32k"
+max_context_tokens = 32000
+
+[[providers.model_metadata]]
+id = "large-200k"
+max_context_tokens = 200000
+
+[[accounts]]
+id = "free-acct"
+provider = "custom"
+tier = "free"
+
+[[tier_pools]]
+name = "free-open"
+tier = "free"
+
+[[tier_pools]]
+name = "free-min-64k"
+tier = "free"
+max_context_tokens = 64000
+
+[[routes]]
+name = "pool-route"
+tier_pools = ["free-open"]
+
+[[routes]]
+name = "static-route"
+[[routes.targets]]
+account = "free-acct"
+model = "small-32k"
+priority = 1
+[[routes.targets]]
+account = "free-acct"
+model = "large-200k"
+priority = 2
+"#)?
+
+    let catalog = Map.new<str, Vec<arahkan.domain.RoutingModel>>()
+    catalog.insert("custom", [
+        arahkan.domain.RoutingModel {
+            id: "small-32k",
+            capabilities: arahkan.domain.CapabilityMask.all(),
+            max_context_tokens: 32_000,
+        },
+        arahkan.domain.RoutingModel {
+            id: "large-200k",
+            capabilities: arahkan.domain.CapabilityMask.all(),
+            max_context_tokens: 200_000,
+        },
+        arahkan.domain.RoutingModel {
+            id: "unknown-ceiling",
+            capabilities: arahkan.domain.CapabilityMask.all(),
+            max_context_tokens: 0,
+        },
+    ])
+
+    let open_pool = cfg.tier_pools[0].clone()
+    let resolved = resolve_pool_targets(cfg, "pool-route", open_pool, catalog, arahkan.domain.CapabilityMask {}, 40_000)
+    assert resolved.len() == 2
+    assert resolved[0].model_id == "large-200k"
+    assert resolved[0].max_context_tokens == 200_000
+    assert resolved[1].model_id == "unknown-ceiling"
+    assert resolved[1].max_context_tokens == 0
+
+    // Pool with explicit max_context_tokens floor still excludes unknown (0) and undersized models.
+    let min_pool = cfg.tier_pools[1].clone()
+    let filtered = resolve_pool_targets(cfg, "pool-route", min_pool, catalog, arahkan.domain.CapabilityMask {}, 1000)
+    assert filtered.len() == 1
+    assert filtered[0].model_id == "large-200k"
+    assert filtered[0].max_context_tokens == 200_000
+
+    // Static routes also carry provider model_metadata max_context_tokens on ResolvedTarget.
+    let static_targets = resolve_route_targets(cfg, "static-route")?
+    assert static_targets.len() == 2
+    assert static_targets[0].max_context_tokens == 32_000
+    assert static_targets[1].max_context_tokens == 200_000
+}

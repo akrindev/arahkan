@@ -1,0 +1,265 @@
+namespace arahkan.protocol
+
+test "estimate_input_tokens returns zero for an empty request" {
+    let req = CanonicalRequest { model: "test" }
+    assert estimate_input_tokens(req) == 0
+}
+
+test "estimate_input_tokens covers system, messages, tools, tool calls, tool results, reasoning, and images" {
+    let empty = CanonicalRequest { model: "test" }
+    let base = estimate_input_tokens(empty)
+
+    let with_system = CanonicalRequest {
+        model: "test",
+        system: .Some("You are a helpful coding assistant that writes concise Blood code."),
+    }
+    let sys_tokens = estimate_input_tokens(with_system)
+    assert sys_tokens > base
+
+    let with_text = CanonicalRequest {
+        model: "test",
+        messages: [
+            CanonicalMessage {
+                role: .User,
+                parts: [.Text { text: "Explain deterministic token estimation in detail." }],
+            },
+        ],
+    }
+    assert estimate_input_tokens(with_text) > 0
+
+    let with_tool_def = CanonicalRequest {
+        model: "test",
+        tools: [
+            CanonicalToolDef {
+                name: "search_docs",
+                description: "Search project documentation and architecture decision records.",
+                parameters_json: r#"{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}"#,
+            },
+        ],
+    }
+    assert estimate_input_tokens(with_tool_def) > 0
+
+    let with_tool_call = CanonicalRequest {
+        model: "test",
+        messages: [
+            CanonicalMessage {
+                role: .Assistant,
+                parts: [
+                    .ToolCall {
+                        id: "call_1",
+                        name: "search_docs",
+                        arguments_json: r#"{"query":"context overflow failover in tier pools"}"#,
+                    },
+                ],
+            },
+        ],
+    }
+    assert estimate_input_tokens(with_tool_call) > 0
+
+    let with_tool_result = CanonicalRequest {
+        model: "test",
+        messages: [
+            CanonicalMessage {
+                role: .Tool,
+                parts: [
+                    .ToolResult {
+                        tool_call_id: "call_1",
+                        name: .Some("search_docs"),
+                        content: "Tier pools filter models by max_context_tokens before dispatch.",
+                        is_error: false,
+                    },
+                ],
+            },
+        ],
+    }
+    assert estimate_input_tokens(with_tool_result) > 0
+
+    let with_reasoning = CanonicalRequest {
+        model: "test",
+        messages: [
+            CanonicalMessage {
+                role: .Assistant,
+                parts: [
+                    .Reasoning {
+                        text: "Checking whether the prompt exceeds the smaller model context window.",
+                        signature: .None,
+                    },
+                ],
+            },
+        ],
+    }
+    assert estimate_input_tokens(with_reasoning) > 0
+
+    let with_image_url = CanonicalRequest {
+        model: "test",
+        messages: [
+            CanonicalMessage {
+                role: .User,
+                parts: [.ImageUrl { url: "https://example.com/diagram.png", detail: .Some("high") }],
+            },
+        ],
+    }
+    let with_image_b64 = CanonicalRequest {
+        model: "test",
+        messages: [
+            CanonicalMessage {
+                role: .User,
+                parts: [.ImageBase64 { media_type: "image/png", data: "iVBORw0KGgo=" }],
+            },
+        ],
+    }
+    let img_url_tokens = estimate_input_tokens(with_image_url)
+    let img_b64_tokens = estimate_input_tokens(with_image_b64)
+    // Both image variants receive the same conservative fixed image token budget.
+    assert img_url_tokens == img_b64_tokens
+    assert img_url_tokens >= 512
+
+    // Combined request is strictly larger than any single component and deterministic across calls.
+    let combined = CanonicalRequest {
+        model: "test",
+        system: .Some("System instructions."),
+        tools: [
+            CanonicalToolDef {
+                name: "read_file",
+                description: "Reads a file.",
+                parameters_json: r#"{"type":"object","properties":{"path":{"type":"string"}}}"#,
+            },
+        ],
+        messages: [
+            CanonicalMessage {
+                role: .User,
+                parts: [
+                    .Text { text: "Inspect this screenshot." },
+                    .ImageUrl { url: "https://example.com/ui.png" },
+                ],
+            },
+            CanonicalMessage {
+                role: .Assistant,
+                parts: [
+                    .Reasoning { text: "Need to inspect the layout file." },
+                    .ToolCall { id: "c1", name: "read_file", arguments_json: r#"{"path":"layout.blood"}"# },
+                ],
+            },
+            CanonicalMessage {
+                role: .Tool,
+                parts: [
+                    .ToolResult { tool_call_id: "c1", name: .Some("read_file"), content: "pub fn layout() {}" },
+                ],
+            },
+        ],
+    }
+    let est_a = estimate_input_tokens(combined)
+    let est_b = estimate_input_tokens(combined)
+    assert est_a == est_b
+    assert est_a > img_url_tokens
+}
+
+test "estimate_input_tokens scales conservatively with long text prompts" {
+    let chunk = "0123456789abcdef0123456789abcdef" // 32 bytes
+    let buf = std.bytes.Bytes.with_capacity(32 * 4000)
+    for _ in 0..4000 {
+        buf.push_str(chunk)
+    }
+    let big_text = buf.to_str() ?? ""
+    assert big_text.len() == 128_000
+    let req = CanonicalRequest {
+        model: "test",
+        messages: [
+            CanonicalMessage {
+                role: .User,
+                parts: [.Text { text: move big_text }],
+            },
+        ],
+    }
+    // 128,000 bytes of dense text must conservatively exceed a 32,768-token context window.
+    let estimated = estimate_input_tokens(req)
+    assert estimated > 32_768
+    assert estimated < 128_000
+}
+
+test "is_context_overflow_error classifies OpenAI, Anthropic, and Gemini HTTP 400 overflow payloads" {
+    let openai_code = std.bytes.of_str(
+        r#"{"error":{"message":"This model's maximum context length is 8192 tokens. However, your messages resulted in 10240 tokens.","type":"invalid_request_error","param":"messages","code":"context_length_exceeded"}}"#,
+    )
+    assert is_context_overflow_error(.OpenAiChat, 400, openai_code.view_of())
+    assert is_context_overflow_error(.OpenAiResponses, 400, openai_code.view_of())
+
+    let openai_responses_msg = std.bytes.of_str(
+        r#"{"error":{"message":"Your input exceeds the context window of this model. Please adjust your input and try again.","type":"invalid_request_error"}}"#,
+    )
+    assert is_context_overflow_error(.OpenAiResponses, 400, openai_responses_msg.view_of())
+
+    let anthropic_prompt = std.bytes.of_str(
+        r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 205123 tokens > 200000 maximum"}}"#,
+    )
+    assert is_context_overflow_error(.AnthropicMessages, 400, anthropic_prompt.view_of())
+
+    let anthropic_limit = std.bytes.of_str(
+        r#"{"type":"error","error":{"type":"invalid_request_error","message":"input length and `max_tokens` exceed context limit: 195000 + 8192 > 200000"}}"#,
+    )
+    assert is_context_overflow_error(.AnthropicMessages, 400, anthropic_limit.view_of())
+
+    let gemini_tokens = std.bytes.of_str(
+        r#"{"error":{"code":400,"message":"The input token count (1500000) exceeds the maximum number of tokens allowed (1048576).","status":"INVALID_ARGUMENT"}}"#,
+    )
+    assert is_context_overflow_error(.Gemini, 400, gemini_tokens.view_of())
+
+    let gemini_stream_arr = std.bytes.of_str(
+        r#"[{"error":{"code":400,"message":"The input token count (1500000) exceeds the maximum number of tokens allowed (1048576).","status":"INVALID_ARGUMENT"}}]"#,
+    )
+    assert is_context_overflow_error(.Gemini, 400, gemini_stream_arr.view_of())
+}
+
+test "is_context_overflow_error rejects ordinary HTTP 400 validation errors and non-400 statuses" {
+    let openai_bad_json = std.bytes.of_str(
+        r#"{"error":{"message":"Invalid JSON in request body","type":"invalid_request_error","code":"invalid_json"}}"#,
+    )
+    assert !is_context_overflow_error(.OpenAiChat, 400, openai_bad_json.view_of())
+
+    let openai_bad_type = std.bytes.of_str(
+        r#"{"error":{"message":"'temperature' must be a number","type":"invalid_request_error","param":"temperature","code":"invalid_type"}}"#,
+    )
+    assert !is_context_overflow_error(.OpenAiChat, 400, openai_bad_type.view_of())
+
+    let openai_bad_max_tokens = std.bytes.of_str(
+        r#"{"error":{"message":"max_tokens must be an integer","type":"invalid_request_error","param":"max_tokens","code":"invalid_type"}}"#,
+    )
+    assert !is_context_overflow_error(.OpenAiChat, 400, openai_bad_max_tokens.view_of())
+
+    let anthropic_bad_param = std.bytes.of_str(
+        r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages: Field required"}}"#,
+    )
+    assert !is_context_overflow_error(.AnthropicMessages, 400, anthropic_bad_param.view_of())
+
+    let anthropic_bad_max_output = std.bytes.of_str(
+        r#"{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: 100000 > 8192, which is the maximum allowed number of output tokens"}}"#,
+    )
+    assert !is_context_overflow_error(.AnthropicMessages, 400, anthropic_bad_max_output.view_of())
+
+    let anthropic_auth = std.bytes.of_str(
+        r#"{"type":"error","error":{"type":"authentication_error","message":"prompt is too long"}}"#,
+    )
+    assert !is_context_overflow_error(.AnthropicMessages, 400, anthropic_auth.view_of())
+
+    let gemini_bad_json = std.bytes.of_str(
+        r#"{"error":{"code":400,"message":"Invalid JSON payload received. Unknown name \"foo\"","status":"INVALID_ARGUMENT"}}"#,
+    )
+    assert !is_context_overflow_error(.Gemini, 400, gemini_bad_json.view_of())
+
+    let gemini_perm = std.bytes.of_str(
+        r#"{"error":{"code":400,"message":"The input token count exceeds the maximum number of tokens allowed.","status":"PERMISSION_DENIED"}}"#,
+    )
+    assert !is_context_overflow_error(.Gemini, 400, gemini_perm.view_of())
+
+    // Non-JSON / empty bodies must never classify as context overflow.
+    assert !is_context_overflow_error(.OpenAiChat, 400, std.bytes.of_str("<html>400 Bad Request</html>").view_of())
+    assert !is_context_overflow_error(.OpenAiChat, 400, b"")
+
+    // Non-400 status codes must never classify as HTTP 400 context overflow.
+    let overflow = std.bytes.of_str(
+        r#"{"error":{"message":"This model's maximum context length is 8192 tokens.","type":"invalid_request_error","code":"context_length_exceeded"}}"#,
+    )
+    assert !is_context_overflow_error(.OpenAiChat, 429, overflow.view_of())
+    assert !is_context_overflow_error(.OpenAiChat, 500, overflow.view_of())
+    assert !is_context_overflow_error(.OpenAiChat, 200, overflow.view_of())
+}
