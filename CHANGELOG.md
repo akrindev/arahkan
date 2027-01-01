@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.1](https://github.com/akrindev/arahkan/compare/v0.2.0...v0.2.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* **npm:** renames Windows platform package to arahkan-windows-x64 ([#94](https://github.com/akrindev/arahkan/issues/94)) ([9f2f8f3](https://github.com/akrindev/arahkan/commit/9f2f8f3c65c1c1f5d4db964708cb8604fc6bcd8d))
+* **windows:** installs Desktop and Start Menu shortcuts from the MSI ([#95](https://github.com/akrindev/arahkan/issues/95)) ([60c28e8](https://github.com/akrindev/arahkan/commit/60c28e80c032b10048075a8191fb9c339bf25adf))
+
 ## [0.2.0](https://github.com/akrindev/arahkan/compare/v0.1.3...v0.2.0) (2027-01-01)
 
 

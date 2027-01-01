@@ -1,6 +1,6 @@
 {
   "name": "arahkan-darwin-arm64",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "macOS arm64 native Gateway binary for Arahkan",
   "license": "MIT",
   "repository": {
