@@ -4,10 +4,10 @@ use std::io::{BufReader, Cursor, ErrorKind, Read, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
-use aws_lc_rs::digest::{digest, SHA256};
+use aws_lc_rs::digest::{digest, Context, SHA256};
 use aws_lc_rs::hkdf::{KeyType, Salt, HKDF_SHA256};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use rustls::client::WebPkiServerVerifier;
@@ -31,6 +31,145 @@ pub const ARAHKAN_TLS_ERR_PANIC: i32 = -8;
 
 const AES256_KEY_LEN: usize = 32;
 const AES256_GCM_TAG_LEN: usize = 16;
+const CLIENT_CONFIG_CACHE_CAP: usize = 32;
+const SERVER_CONFIG_CACHE_CAP: usize = 8;
+
+struct CacheEntry<K, V> {
+    key: K,
+    value: Arc<V>,
+    last_used: u64,
+}
+
+struct BoundedLruCache<K: Eq, V> {
+    cap: usize,
+    entries: Vec<CacheEntry<K, V>>,
+    tick: u64,
+    hits: usize,
+    misses: usize,
+}
+
+impl<K: Eq, V> BoundedLruCache<K, V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            entries: Vec::new(),
+            tick: 0,
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    fn get(&mut self, key: &K) -> Option<Arc<V>> {
+        if let Some(entry) = self.entries.iter_mut().find(|e| &e.key == key) {
+            self.tick = self.tick.wrapping_add(1);
+            entry.last_used = self.tick;
+            self.hits += 1;
+            Some(Arc::clone(&entry.value))
+        } else {
+            self.misses += 1;
+            None
+        }
+    }
+
+    fn insert(&mut self, key: K, value: Arc<V>) -> Arc<V> {
+        if let Some(existing) = self.entries.iter_mut().find(|e| e.key == key) {
+            self.tick = self.tick.wrapping_add(1);
+            existing.last_used = self.tick;
+            return Arc::clone(&existing.value);
+        }
+        if self.cap == 0 {
+            return value;
+        }
+        if self.entries.len() >= self.cap {
+            if let Some((lru_idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used)
+            {
+                self.entries.swap_remove(lru_idx);
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.entries.push(CacheEntry {
+            key,
+            value: Arc::clone(&value),
+            last_used: self.tick,
+        });
+        value
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn stats(&self) -> (usize, usize, usize) {
+        (self.hits, self.misses, self.entries.len())
+    }
+}
+
+struct SharedConfigCache<K: Eq, V> {
+    inner: Mutex<BoundedLruCache<K, V>>,
+}
+
+impl<K: Eq + Clone, V> SharedConfigCache<K, V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            inner: Mutex::new(BoundedLruCache::new(cap)),
+        }
+    }
+
+    fn get_or_try_build<E, F>(&self, key: &K, build: F) -> Result<Arc<V>, E>
+    where
+        F: FnOnce() -> Result<V, E>,
+    {
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = guard.get(key) {
+                return Ok(hit);
+            }
+        }
+        let built = Arc::new(build()?);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(guard.insert(key.clone(), built))
+    }
+
+    fn clear(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+    }
+
+    fn stats(&self) -> (usize, usize, usize) {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.stats()
+    }
+}
+
+type ClientConfigCacheKey = (String, bool);
+
+fn client_config_cache() -> &'static SharedConfigCache<ClientConfigCacheKey, ClientConfig> {
+    static CACHE: OnceLock<SharedConfigCache<ClientConfigCacheKey, ClientConfig>> = OnceLock::new();
+    CACHE.get_or_init(|| SharedConfigCache::new(CLIENT_CONFIG_CACHE_CAP))
+}
+
+fn server_config_cache() -> &'static SharedConfigCache<[u8; 32], ServerConfig> {
+    static CACHE: OnceLock<SharedConfigCache<[u8; 32], ServerConfig>> = OnceLock::new();
+    CACHE.get_or_init(|| SharedConfigCache::new(SERVER_CONFIG_CACHE_CAP))
+}
+
+fn server_config_cache_key(cert_pem: &[u8], key_pem: &[u8], alpn_h2: bool) -> [u8; 32] {
+    let mut ctx = Context::new(&SHA256);
+    ctx.update(b"arahkan-tls-server-cfg-v1\0");
+    ctx.update(&(cert_pem.len() as u64).to_le_bytes());
+    ctx.update(cert_pem);
+    ctx.update(&(key_pem.len() as u64).to_le_bytes());
+    ctx.update(key_pem);
+    ctx.update(&[u8::from(alpn_h2)]);
+    let d = ctx.finish();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(d.as_ref());
+    out
+}
 
 thread_local! {
     static LAST_ERROR: RefCell<String> = const { RefCell::new(String::new()) };
@@ -297,8 +436,9 @@ pub extern "C" fn arahkan_tls_client_config_new(
                 return ptr::null_mut();
             }
         };
-        match build_client_config(path_str, alpn_h2) {
-            Ok(cfg) => Box::into_raw(Box::new(ArahkanTlsClientConfig { inner: Arc::new(cfg) })),
+        let key = (path_str.to_owned(), alpn_h2 != 0);
+        match client_config_cache().get_or_try_build(&key, || build_client_config(path_str, alpn_h2)) {
+            Ok(cfg) => Box::into_raw(Box::new(ArahkanTlsClientConfig { inner: cfg })),
             Err(msg) => {
                 set_last_error(msg);
                 ptr::null_mut()
@@ -316,6 +456,30 @@ pub extern "C" fn arahkan_tls_client_config_free(cfg: *mut ArahkanTlsClientConfi
             }
         }
     }));
+}
+
+#[no_mangle]
+pub extern "C" fn arahkan_tls_client_config_cache_clear() {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        client_config_cache().clear();
+    }));
+}
+
+#[no_mangle]
+pub extern "C" fn arahkan_tls_client_config_cache_stats(
+    out_hits: *mut usize,
+    out_misses: *mut usize,
+    out_entries: *mut usize,
+) -> i32 {
+    guard_i32(|| {
+        let (hits, misses, entries) = client_config_cache().stats();
+        unsafe {
+            write_out_size(out_hits, hits);
+            write_out_size(out_misses, misses);
+            write_out_size(out_entries, entries);
+        }
+        ARAHKAN_TLS_OK
+    })
 }
 
 fn build_server_config(
@@ -363,8 +527,9 @@ pub extern "C" fn arahkan_tls_server_config_new(
             set_last_error("null PEM pointer with non-zero length");
             return ptr::null_mut();
         };
-        match build_server_config(cert_pem, key_pem, alpn_h2) {
-            Ok(cfg) => Box::into_raw(Box::new(ArahkanTlsServerConfig { inner: Arc::new(cfg) })),
+        let key = server_config_cache_key(cert_pem, key_pem, alpn_h2 != 0);
+        match server_config_cache().get_or_try_build(&key, || build_server_config(cert_pem, key_pem, alpn_h2)) {
+            Ok(cfg) => Box::into_raw(Box::new(ArahkanTlsServerConfig { inner: cfg })),
             Err(msg) => {
                 set_last_error(msg);
                 ptr::null_mut()
@@ -382,6 +547,30 @@ pub extern "C" fn arahkan_tls_server_config_free(cfg: *mut ArahkanTlsServerConfi
             }
         }
     }));
+}
+
+#[no_mangle]
+pub extern "C" fn arahkan_tls_server_config_cache_clear() {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        server_config_cache().clear();
+    }));
+}
+
+#[no_mangle]
+pub extern "C" fn arahkan_tls_server_config_cache_stats(
+    out_hits: *mut usize,
+    out_misses: *mut usize,
+    out_entries: *mut usize,
+) -> i32 {
+    guard_i32(|| {
+        let (hits, misses, entries) = server_config_cache().stats();
+        unsafe {
+            write_out_size(out_hits, hits);
+            write_out_size(out_misses, misses);
+            write_out_size(out_entries, entries);
+        }
+        ARAHKAN_TLS_OK
+    })
 }
 
 #[no_mangle]
@@ -933,4 +1122,323 @@ pub extern "C" fn arahkan_random_bytes(out_ptr: *mut u8, out_len: usize) -> i32 
         }
         ARAHKAN_TLS_OK
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Barrier, Mutex};
+    use std::thread;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const TEST_CA_PEM: &str = r#"-----BEGIN CERTIFICATE-----
+MIIBmzCCAUGgAwIBAgIUU3mu76hxet+maGCsXgg40Hlun0IwCgYIKoZIzj0EAwIw
+GjEYMBYGA1UEAwwPQXJhaGthbiBUZXN0IENBMCAXDTI2MTIyNzAxMDEwOFoYDzIx
+MjYxMjAzMDEwMTA4WjAaMRgwFgYDVQQDDA9BcmFoa2FuIFRlc3QgQ0EwWTATBgcq
+hkjOPQIBBggqhkjOPQMBBwNCAARoyVRUV5GsmRS6N+1G9o70PO4eLvazLu0EfwNq
+roHmJ8zG0x5Lw+kW75NMbTAUlxn75HC9dj3bLvbhmAdcVSCwo2MwYTAdBgNVHQ4E
+FgQUiqGj4e1bTZ020nWwSbR9N00XMMwwHwYDVR0jBBgwFoAUiqGj4e1bTZ020nWw
+SbR9N00XMMwwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZI
+zj0EAwIDSAAwRQIhAPzfBUYULsiJDSxUbhBq8rxhcVlZk/wyzIUKRPTCbGDcAiBX
+ls4ImD0ms6eZUH0FIumWvC6fMgGCOgxE0k2QdOIJ2g==
+-----END CERTIFICATE-----
+"#;
+
+    const TEST_UNTRUSTED_CA_PEM: &str = r#"-----BEGIN CERTIFICATE-----
+MIIBpTCCAUugAwIBAgIUE7AaKjQ82PLwMhi9Xyo/hrOmB50wCgYIKoZIzj0EAwIw
+HzEdMBsGA1UEAwwUQXJhaGthbiBVbnRydXN0ZWQgQ0EwIBcNMjYxMjI3MDEwMTA4
+WhgPMjEyNjEyMDMwMTAxMDhaMB8xHTAbBgNVBAMMFEFyYWhrYW4gVW50cnVzdGVk
+IENBMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE87yCAVcIw3hYDlA5Yl4iDAbI
+V3VIduThyHWmF0xsAsPYa5bWYCaUR2GpnsNCLphBhlWuuuCFdPnCtuCGJzoJ3aNj
+MGEwHQYDVR0OBBYEFBcWvqwcjm03SmCWaantRgaJxYrgMB8GA1UdIwQYMBaAFBcW
+vqwcjm03SmCWaantRgaJxYrgMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQD
+AgEGMAoGCCqGSM49BAMCA0gAMEUCIEeqG1Kj1Wn0NhjOLeaCwnPZ43gkxhGOuu1h
+Msgdu1TMAiEA7EZ4zatl8ETqw9ghny0dPVhQnbyXEp7pqce5xi9NOQw=
+-----END CERTIFICATE-----
+"#;
+
+    const TEST_SERVER_CERT_PEM: &str = r#"-----BEGIN CERTIFICATE-----
+MIIBwzCCAWigAwIBAgIUeuhSVPRXfc2l8/kZzM+di14ZQMIwCgYIKoZIzj0EAwIw
+GjEYMBYGA1UEAwwPQXJhaGthbiBUZXN0IENBMCAXDTI2MTIyNzAxMDEwOFoYDzIx
+MjYxMjAzMDEwMTA4WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIB
+BggqhkjOPQMBBwNCAAS5IJtFXSFO4xzD+c34HlPbpj67CQAtDnTY63lIkECZJhQB
+cDYBeyzNb+bYfu68iQseP3fSs8Gx2V/yOamj+8WZo4GPMIGMMAkGA1UdEwQCMAAw
+DgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMBoGA1UdEQQTMBGC
+CWxvY2FsaG9zdIcEfwAAATAdBgNVHQ4EFgQUUpNthWRq0KHU6FaAKMDALgGDANcw
+HwYDVR0jBBgwFoAUiqGj4e1bTZ020nWwSbR9N00XMMwwCgYIKoZIzj0EAwIDSQAw
+RgIhALtud2C6aq0qRv5R0hkKe3Jv4YC4yUrbugxYUV5HfsEOAiEA2dK/R46LA4Iz
+LjaZkf//Ynz5da13ZG3nU2Db24qOA6A=
+-----END CERTIFICATE-----
+"#;
+
+    const TEST_SERVER_KEY_PEM: &str = r#"-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgYZqr5qLr/CI/Aj5u
+bmtLpWHRH5kMh3uiIPufesfq4bqhRANCAAS5IJtFXSFO4xzD+c34HlPbpj67CQAt
+DnTY63lIkECZJhQBcDYBeyzNb+bYfu68iQseP3fSs8Gx2V/yOamj+8WZ
+-----END PRIVATE KEY-----
+"#;
+
+    static GLOBAL_CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn temp_pem_path(label: &str, pem: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "arahkan-tls-ffi-{label}-{}-{nanos}.pem",
+            std::process::id()
+        ));
+        std::fs::write(&path, pem).expect("write temp test PEM");
+        path
+    }
+
+    fn drive_memory_handshake(client: &mut ClientConnection, server: &mut ServerConnection) {
+        let mut c2s = Vec::new();
+        let mut s2c = Vec::new();
+        for _ in 0..32 {
+            while client.wants_write() {
+                client.write_tls(&mut c2s).expect("client write_tls");
+            }
+            if !c2s.is_empty() {
+                let mut cur = Cursor::new(&c2s);
+                server.read_tls(&mut cur).expect("server read_tls");
+                server.process_new_packets().expect("server process_new_packets");
+                c2s.clear();
+            }
+            while server.wants_write() {
+                server.write_tls(&mut s2c).expect("server write_tls");
+            }
+            if !s2c.is_empty() {
+                let mut cur = Cursor::new(&s2c);
+                client.read_tls(&mut cur).expect("client read_tls");
+                client.process_new_packets().expect("client process_new_packets");
+                s2c.clear();
+            }
+            if !client.is_handshaking() && !server.is_handshaking() {
+                return;
+            }
+        }
+        panic!("TLS handshake did not converge");
+    }
+
+    #[test]
+    fn bounded_lru_cache_reuses_evicts_and_clears() {
+        let cache: SharedConfigCache<(String, bool), usize> = SharedConfigCache::new(2);
+        let builds = AtomicUsize::new(0);
+
+        let a1 = cache
+            .get_or_try_build(&("a.pem".to_owned(), true), || {
+                Ok::<_, String>(builds.fetch_add(1, Ordering::SeqCst))
+            })
+            .unwrap();
+        let a2 = cache
+            .get_or_try_build(&("a.pem".to_owned(), true), || {
+                Ok::<_, String>(builds.fetch_add(1, Ordering::SeqCst))
+            })
+            .unwrap();
+        assert!(Arc::ptr_eq(&a1, &a2));
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+
+        let _b = cache
+            .get_or_try_build(&("b.pem".to_owned(), true), || {
+                Ok::<_, String>(builds.fetch_add(1, Ordering::SeqCst))
+            })
+            .unwrap();
+        // Touch `a` so `b` becomes least-recently-used.
+        let _a3 = cache
+            .get_or_try_build(&("a.pem".to_owned(), true), || {
+                Ok::<_, String>(builds.fetch_add(1, Ordering::SeqCst))
+            })
+            .unwrap();
+        // Inserting `c` must evict `b`, keeping `a` cached.
+        let _c = cache
+            .get_or_try_build(&("c.pem".to_owned(), false), || {
+                Ok::<_, String>(builds.fetch_add(1, Ordering::SeqCst))
+            })
+            .unwrap();
+        let (hits, misses, entries) = cache.stats();
+        assert_eq!(hits, 2);
+        assert_eq!(misses, 3);
+        assert_eq!(entries, 2);
+
+        // `a` is still a hit; `a1` remains valid even after clear().
+        let a4 = cache
+            .get_or_try_build(&("a.pem".to_owned(), true), || {
+                Ok::<_, String>(builds.fetch_add(1, Ordering::SeqCst))
+            })
+            .unwrap();
+        assert!(Arc::ptr_eq(&a1, &a4));
+
+        // Failed build never poisons cache.
+        let err = cache.get_or_try_build(&("bad.pem".to_owned(), false), || Err("boom".to_owned()));
+        assert!(err.is_err());
+        assert_eq!(cache.stats().2, 2);
+
+        // `a1`, `a2`, `_a3`, `a4` + 1 cache entry = 5 strong refs before clear().
+        assert_eq!(Arc::strong_count(&a1), 5);
+        cache.clear();
+        assert_eq!(cache.stats().2, 0);
+        assert_eq!(Arc::strong_count(&a1), 4);
+        drop(a2);
+        drop(_a3);
+        drop(a4);
+        assert_eq!(Arc::strong_count(&a1), 1);
+    }
+
+    #[test]
+    fn bounded_lru_cache_converges_under_concurrent_misses() {
+        let cache: Arc<SharedConfigCache<(String, bool), usize>> =
+            Arc::new(SharedConfigCache::new(8));
+        let barrier = Arc::new(Barrier::new(8));
+        let builds = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let c = Arc::clone(&cache);
+            let b = Arc::clone(&barrier);
+            let n = Arc::clone(&builds);
+            handles.push(thread::spawn(move || {
+                b.wait();
+                c.get_or_try_build(&("shared.pem".to_owned(), true), || {
+                    Ok::<_, String>(n.fetch_add(1, Ordering::SeqCst))
+                })
+                .unwrap()
+            }));
+        }
+        let results: Vec<Arc<usize>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for item in &results[1..] {
+            assert!(Arc::ptr_eq(&results[0], item));
+        }
+        assert_eq!(cache.stats().2, 1);
+    }
+
+    #[test]
+    fn client_config_ffi_reuses_arc_distinguishes_keys_and_rejects_invalid() {
+        let _guard = GLOBAL_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        arahkan_tls_client_config_cache_clear();
+        let mut hits0 = 0usize;
+        let mut misses0 = 0usize;
+        let mut entries0 = 0usize;
+        assert_eq!(
+            arahkan_tls_client_config_cache_stats(&mut hits0, &mut misses0, &mut entries0),
+            ARAHKAN_TLS_OK
+        );
+        assert_eq!(entries0, 0);
+
+        let ca1 = temp_pem_path("ca1", TEST_CA_PEM);
+        let ca2 = temp_pem_path("ca2", TEST_UNTRUSTED_CA_PEM);
+        let p1 = ca1.to_str().unwrap().as_bytes();
+        let p2 = ca2.to_str().unwrap().as_bytes();
+
+        let c1a = arahkan_tls_client_config_new(p1.as_ptr(), p1.len(), 1);
+        let c1b = arahkan_tls_client_config_new(p1.as_ptr(), p1.len(), 2); // non-zero alpn_h2 normalizes to true
+        let c1_h1 = arahkan_tls_client_config_new(p1.as_ptr(), p1.len(), 0);
+        let c2 = arahkan_tls_client_config_new(p2.as_ptr(), p2.len(), 1);
+        assert!(!c1a.is_null() && !c1b.is_null() && !c1_h1.is_null() && !c2.is_null());
+
+        unsafe {
+            assert!(Arc::ptr_eq(&(*c1a).inner, &(*c1b).inner));
+            assert!(!Arc::ptr_eq(&(*c1a).inner, &(*c1_h1).inner));
+            assert!(!Arc::ptr_eq(&(*c1a).inner, &(*c2).inner));
+        }
+
+        // Invalid CA bundle path fails closed without poisoning cache.
+        let missing = b"/nonexistent/arahkan-missing-ca.pem";
+        let bad = arahkan_tls_client_config_new(missing.as_ptr(), missing.len(), 1);
+        assert!(bad.is_null());
+
+        let mut hits1 = 0usize;
+        let mut misses1 = 0usize;
+        let mut entries1 = 0usize;
+        assert_eq!(
+            arahkan_tls_client_config_cache_stats(&mut hits1, &mut misses1, &mut entries1),
+            ARAHKAN_TLS_OK
+        );
+        assert_eq!(hits1 - hits0, 1);
+        assert_eq!(misses1 - misses0, 4); // 3 valid + 1 invalid miss
+        assert_eq!(entries1, 3);
+
+        // Reuse across real handshakes with ServerConfig caching.
+        arahkan_tls_server_config_cache_clear();
+        let cert = TEST_SERVER_CERT_PEM.as_bytes();
+        let key = TEST_SERVER_KEY_PEM.as_bytes();
+        let s1 = arahkan_tls_server_config_new(cert.as_ptr(), cert.len(), key.as_ptr(), key.len(), 0);
+        let s2 = arahkan_tls_server_config_new(cert.as_ptr(), cert.len(), key.as_ptr(), key.len(), 0);
+        let s_bad = arahkan_tls_server_config_new(b"bad".as_ptr(), 3, key.as_ptr(), key.len(), 0);
+        assert!(!s1.is_null() && !s2.is_null());
+        assert!(s_bad.is_null());
+        unsafe {
+            assert!(Arc::ptr_eq(&(*s1).inner, &(*s2).inner));
+        }
+
+        let mut s_hits = 0usize;
+        let mut s_misses = 0usize;
+        let mut s_entries = 0usize;
+        assert_eq!(
+            arahkan_tls_server_config_cache_stats(&mut s_hits, &mut s_misses, &mut s_entries),
+            ARAHKAN_TLS_OK
+        );
+        assert!(s_hits >= 1);
+        assert_eq!(s_entries, 1);
+
+        for _ in 0..2 {
+            let mut client = ClientConnection::new(
+                unsafe { Arc::clone(&(*c1_h1).inner) },
+                ServerName::try_from("localhost".to_owned()).unwrap(),
+            )
+            .unwrap();
+            let mut server =
+                ServerConnection::new(unsafe { Arc::clone(&(*s1).inner) }).unwrap();
+            drive_memory_handshake(&mut client, &mut server);
+        }
+
+        // Concurrent FFI acquire/use/free safety.
+        let path_owned = p1.to_vec();
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let path_copy = path_owned.clone();
+                thread::spawn(move || {
+                    for _ in 0..4 {
+                        let cfg = arahkan_tls_client_config_new(path_copy.as_ptr(), path_copy.len(), 1);
+                        assert!(!cfg.is_null());
+                        let name = b"localhost";
+                        let conn = arahkan_tls_conn_new_client(cfg, name.as_ptr(), name.len());
+                        assert!(!conn.is_null());
+                        arahkan_tls_conn_free(conn);
+                        arahkan_tls_client_config_free(cfg);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        arahkan_tls_client_config_free(c1a);
+        arahkan_tls_client_config_free(c1b);
+        arahkan_tls_client_config_free(c1_h1);
+        arahkan_tls_client_config_free(c2);
+        arahkan_tls_server_config_free(s1);
+        arahkan_tls_server_config_free(s2);
+
+        arahkan_tls_client_config_cache_clear();
+        arahkan_tls_server_config_cache_clear();
+        let _ = std::fs::remove_file(ca1);
+        let _ = std::fs::remove_file(ca2);
+    }
+
+    #[test]
+    fn guard_helpers_catch_panics_without_unwinding() {
+        clear_last_error();
+        let rc = guard_i32(|| panic!("simulated ffi panic"));
+        assert_eq!(rc, ARAHKAN_TLS_ERR_PANIC);
+        let mut buf = [0u8; 64];
+        let mut len = 0usize;
+        assert_eq!(arahkan_tls_last_error(buf.as_mut_ptr(), buf.len(), &mut len), ARAHKAN_TLS_OK);
+        assert_eq!(&buf[..len], b"simulated ffi panic");
+
+        let p: *mut ArahkanTlsClientConfig = guard_ptr(|| panic!("simulated ptr panic"));
+        assert!(p.is_null());
+    }
 }

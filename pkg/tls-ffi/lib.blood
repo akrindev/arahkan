@@ -64,9 +64,13 @@ pub shareable extern service TlsFfi {
 
     fn client_config_new(ca_bundle_path: [u8], alpn_h2: u8) -> Option<TlsClientConfigHandle> = "arahkan_tls_client_config_new"
     fn client_config_free(config: TlsClientConfigHandle) = "arahkan_tls_client_config_free"
+    fn client_config_cache_clear() = "arahkan_tls_client_config_cache_clear"
+    fn client_config_cache_stats(mut out_hits: SizeOut, mut out_misses: SizeOut, mut out_entries: SizeOut) -> i32 = "arahkan_tls_client_config_cache_stats"
 
     fn server_config_new(cert_pem: [u8], key_pem: [u8], alpn_h2: u8) -> Option<TlsServerConfigHandle> = "arahkan_tls_server_config_new"
     fn server_config_free(config: TlsServerConfigHandle) = "arahkan_tls_server_config_free"
+    fn server_config_cache_clear() = "arahkan_tls_server_config_cache_clear"
+    fn server_config_cache_stats(mut out_hits: SizeOut, mut out_misses: SizeOut, mut out_entries: SizeOut) -> i32 = "arahkan_tls_server_config_cache_stats"
 
     fn conn_new_client(config: TlsClientConfigHandle, server_name: [u8]) -> Option<TlsConnHandle> = "arahkan_tls_conn_new_client"
     fn conn_new_server(config: TlsServerConfigHandle) -> Option<TlsConnHandle> = "arahkan_tls_conn_new_server"
@@ -285,15 +289,186 @@ pub fn validate_server_pem(cert_pem: [u8], key_pem: [u8]) -> bool needs { TlsFfi
     }
 }
 
+pub const CLIENT_CONFIG_CACHE_CAP: u64 = 32
+
+@derive(Copy, Eq, Show)
+pub struct ConfigCacheStats {
+    pub hits: u64
+    pub misses: u64
+    pub entries: u64
+}
+
+pub fn client_config_cache_stats() -> ConfigCacheStats needs { TlsFfi } {
+    let hits = SizeOut { value: 0 }
+    let misses = SizeOut { value: 0 }
+    let entries = SizeOut { value: 0 }
+    let _ = TlsFfi.client_config_cache_stats(mut hits, mut misses, mut entries)
+    ConfigCacheStats { hits: hits.value, misses: misses.value, entries: entries.value }
+}
+
+pub fn client_config_cache_clear() needs { TlsFfi } {
+    TlsFfi.client_config_cache_clear()
+}
+
+pub fn server_config_cache_stats() -> ConfigCacheStats needs { TlsFfi } {
+    let hits = SizeOut { value: 0 }
+    let misses = SizeOut { value: 0 }
+    let entries = SizeOut { value: 0 }
+    let _ = TlsFfi.server_config_cache_stats(mut hits, mut misses, mut entries)
+    ConfigCacheStats { hits: hits.value, misses: misses.value, entries: entries.value }
+}
+
+pub fn server_config_cache_clear() needs { TlsFfi } {
+    TlsFfi.server_config_cache_clear()
+}
+
+priv struct ClientConfigCacheKey {
+    priv ca_bundle_path: str
+    priv alpn_h2: bool
+}
+
+priv struct ClientConfigCacheEntry {
+    priv key: ClientConfigCacheKey
+    priv handle: TlsClientConfigHandle
+    priv last_used: u64
+}
+
+priv struct ClientConfigCacheState {
+    priv cap: u64
+    priv entries: Vec<ClientConfigCacheEntry>
+    priv tick: u64
+    priv hits: u64
+    priv misses: u64
+}
+
+priv fn new_client_config_cache_state(cap: u64) -> ClientConfigCacheState {
+    ClientConfigCacheState { cap, entries: [], tick: 0, hits: 0, misses: 0 }
+}
+
+priv fn find_client_cache_index(
+    entries: [ClientConfigCacheEntry],
+    ca_bundle_path: str,
+    alpn_h2: bool,
+) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].key.alpn_h2 == alpn_h2 && entries[i].key.ca_bundle_path == ca_bundle_path {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_lru_client_cache_index(entries: [ClientConfigCacheEntry]) -> u64 {
+    let lru_idx: u64 = 0
+    let lru_tick = entries[0].last_used
+    for i in 1..entries.len() {
+        if entries[i].last_used < lru_tick {
+            lru_tick = entries[i].last_used
+            lru_idx = i
+        }
+    }
+    lru_idx
+}
+
+priv fn client_cache_snapshot(cache: std.sync.Mutex<ClientConfigCacheState>) -> ConfigCacheStats {
+    std.sync.Mutex.with(cache, { st =>
+        ConfigCacheStats { hits: st.hits, misses: st.misses, entries: st.entries.len() }
+    })
+}
+
+priv fn release_client_config_cache(move cache: std.sync.Mutex<ClientConfigCacheState>) needs { TlsFfi } {
+    let st = std.sync.Mutex.into_inner(move cache)
+    for entry in st.entries {
+        TlsFfi.client_config_free(entry.handle)
+    }
+}
+
+// Acquires a cached ClientConfig handle keyed by (ca_bundle_path, alpn_h2 != 0)
+// and creates a Rustls client connection while holding the lock so eviction can
+// never free a handle mid-call. Slow disk/trust-store builds run outside the lock.
+priv fn open_cached_client_conn(
+    cache: std.sync.Mutex<ClientConfigCacheState>,
+    ca_str: str,
+    alpn_h2: u8,
+    host: str,
+) -> TlsConnHandle needs { TlsFfi } fails { arahkan.gateway.TlsError } {
+    let use_h2 = alpn_h2 != 0u8
+    let hit_res: Option<Option<TlsConnHandle>> = std.sync.Mutex.with(cache, { mut st =>
+        match find_client_cache_index(st.entries.view_of(), ca_str, use_h2) {
+            .Some(idx) => {
+                st.tick += 1
+                st.entries[idx].last_used = st.tick
+                st.hits += 1
+                .Some(TlsFfi.conn_new_client(st.entries[idx].handle, host))
+            }
+            .None => {
+                st.misses += 1
+                .None
+            }
+        }
+    })
+    if hit_res is .Some(conn_opt) {
+        let .Some(conn) = conn_opt else {
+            fail .BadServerName
+        }
+        return conn
+    }
+
+    let .Some(built) = TlsFfi.client_config_new(ca_str, alpn_h2) else {
+        fail .InvalidCaBundle
+    }
+    let to_free: Option<TlsClientConfigHandle> = .None
+    let conn_opt: Option<TlsConnHandle> = std.sync.Mutex.with(cache, { mut st =>
+        if st.cap == 0 {
+            to_free = .Some(built)
+            return TlsFfi.conn_new_client(built, host)
+        }
+        match find_client_cache_index(st.entries.view_of(), ca_str, use_h2) {
+            .Some(idx) => {
+                st.tick += 1
+                st.entries[idx].last_used = st.tick
+                to_free = .Some(built)
+                TlsFfi.conn_new_client(st.entries[idx].handle, host)
+            }
+            .None => {
+                st.tick += 1
+                let entry = ClientConfigCacheEntry {
+                    key: ClientConfigCacheKey { ca_bundle_path: ca_str.clone(), alpn_h2: use_h2 },
+                    handle: built,
+                    last_used: st.tick,
+                }
+                if st.entries.len() < st.cap {
+                    st.entries.push(move entry)
+                } else {
+                    let lru_idx = find_lru_client_cache_index(st.entries.view_of())
+                    to_free = .Some(st.entries[lru_idx].handle)
+                    st.entries[lru_idx] = move entry
+                }
+                TlsFfi.conn_new_client(built, host)
+            }
+        }
+    })
+    if to_free is .Some(old_handle) {
+        TlsFfi.client_config_free(old_handle)
+    }
+    let .Some(conn) = conn_opt else {
+        fail .BadServerName
+    }
+    conn
+}
+
 pub layer TlsTransport.Rustls(default_cfg: arahkan.gateway.TlsConfig): arahkan.gateway.TlsTransport needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, TlsFfi,
 } {
+    let client_cache: std.sync.Mutex<ClientConfigCacheState> = std.sync.Mutex.new(new_client_config_cache_state(CLIENT_CONFIG_CACHE_CAP))
+    defer release_client_config_cache(move client_cache)
+
     fn connect(
         move fd: std.os.Fd,
         server_name: str,
         config: arahkan.gateway.TlsConfig,
     ) -> arahkan.gateway.TlsSession fails { arahkan.gateway.TlsError } {
-        let host = server_name.trim_view()
+        let host = server_name.trim()
         if host.is_empty() {
             std.sys.Net.close_quiet(move fd)
             fail .BadServerName
@@ -310,15 +485,13 @@ pub layer TlsTransport.Rustls(default_cfg: arahkan.gateway.TlsConfig): arahkan.g
             .None => ""
         }
         let alpn_h2: u8 = if eff.allow_h2 { 1u8 } else { 0u8 }
-        let .Some(client_cfg) = TlsFfi.client_config_new(ca_str, alpn_h2) else {
-            std.sys.Net.close_quiet(move fd)
-            fail .InvalidCaBundle
-        }
-        defer TlsFfi.client_config_free(client_cfg)
-
-        let .Some(conn) = TlsFfi.conn_new_client(client_cfg, host) else {
-            std.sys.Net.close_quiet(move fd)
-            fail .BadServerName
+        let conn = try {
+            open_cached_client_conn(client_cache, ca_str, alpn_h2, host)?
+        } catch {
+            err => {
+                std.sys.Net.close_quiet(move fd)
+                fail err
+            }
         }
 
         let session = arahkan.gateway.TlsSession.from_opaque(conn.raw(), move fd, .None)

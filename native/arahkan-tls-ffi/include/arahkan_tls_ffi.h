@@ -33,6 +33,12 @@ ArahkanTlsClientConfig *arahkan_tls_client_config_new(
     uint8_t alpn_h2
 );
 void arahkan_tls_client_config_free(ArahkanTlsClientConfig *cfg);
+void arahkan_tls_client_config_cache_clear(void);
+int32_t arahkan_tls_client_config_cache_stats(
+    size_t *out_hits,
+    size_t *out_misses,
+    size_t *out_entries
+);
 
 ArahkanTlsServerConfig *arahkan_tls_server_config_new(
     const uint8_t *cert_pem_ptr,
@@ -42,6 +48,12 @@ ArahkanTlsServerConfig *arahkan_tls_server_config_new(
     uint8_t alpn_h2
 );
 void arahkan_tls_server_config_free(ArahkanTlsServerConfig *cfg);
+void arahkan_tls_server_config_cache_clear(void);
+int32_t arahkan_tls_server_config_cache_stats(
+    size_t *out_hits,
+    size_t *out_misses,
+    size_t *out_entries
+);
 
 ArahkanTlsConn *arahkan_tls_conn_new_client(
     const ArahkanTlsClientConfig *cfg,
