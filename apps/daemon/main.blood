@@ -77,25 +77,38 @@ priv fn secret_resolves(secret_ref: str) -> Option<Vec<u8>> needs { arahkan.gate
 }
 
 // Headless secrets must resolve at startup, not on first request: admin and
-// inference tokens exist, are non-empty, and differ, and every enabled
-// Upstream Account credential resolves through the explicit backend.
-priv fn headless_secrets_error(config: arahkan.domain.GatewayConfig) -> Option<str> needs { arahkan.gateway.SecretStore } {
+// inference credentials are distinct, and every enabled Upstream Account
+// credential resolves through the explicit backend.
+priv fn headless_secrets_error(config: arahkan.domain.GatewayConfig) -> Option<str> needs { arahkan.gateway.SecretStore, arahkan.gateway.ControlCrypto, std.sys.Clock } {
     let .Some(control_ref) = config.control_secret_ref else {
         return .Some("headless mode requires gateway.control_secret_ref")
-    }
-    let .Some(inference_ref) = config.inference_secret_ref else {
-        return .Some("headless mode requires gateway.inference_secret_ref")
     }
     let .Some(control_value) = secret_resolves(control_ref) else {
         return .Some("headless admin secret gateway.control_secret_ref did not resolve to a non-empty value")
     }
     defer arahkan.domain.zeroize_bytes(mut control_value)
-    let .Some(inference_value) = secret_resolves(inference_ref) else {
-        return .Some("headless inference secret gateway.inference_secret_ref did not resolve to a non-empty value")
+    if config.inference_secret_ref is .Some(inference_ref) {
+        let .Some(inference_value) = secret_resolves(inference_ref) else {
+            return .Some("headless inference secret gateway.inference_secret_ref did not resolve to a non-empty value")
+        }
+        defer arahkan.domain.zeroize_bytes(mut inference_value)
+        if control_value == inference_value {
+            return .Some("headless admin and inference secrets must have different values")
+        }
     }
-    defer arahkan.domain.zeroize_bytes(mut inference_value)
-    if control_value == inference_value {
-        return .Some("headless admin and inference secrets must have different values")
+    let now = arahkan.gateway.wall_ms()
+    let active_key = false
+    let admin_text = std.text.from_utf8_slice(control_value.view_of()) ?? ""
+    defer arahkan.gateway.zeroize_oauth_text(move admin_text)
+    let admin_id = arahkan.domain.client_key_id(admin_text)
+    for key in config.client_api_keys {
+        if key.active(now) { active_key = true }
+        if admin_id == .Some(key.key_id.clone()) && arahkan.gateway.client_key_matches(key, admin_text) {
+            return .Some("headless admin and inference secrets must have different values")
+        }
+    }
+    if config.inference_secret_ref.is_none() && !active_key {
+        return .Some("headless mode requires an unexpired enabled Client API Key or gateway.inference_secret_ref")
     }
     for account in config.accounts {
         if !account.enabled { continue }
@@ -305,7 +318,7 @@ priv fn run_inference_listener(
     config: arahkan.domain.GatewayConfig,
 ) -> bool needs {
     arahkan.gateway.UpstreamTransport, arahkan.gateway.SecretStore,
-    arahkan.gateway.QuotaRuntime, arahkan.gateway.OAuthRuntime,
+    arahkan.gateway.QuotaRuntime, arahkan.gateway.OAuthRuntime, arahkan.gateway.ControlCrypto,
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio,
 } {
     defer release_inference_server(move pending)

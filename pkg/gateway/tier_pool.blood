@@ -40,6 +40,36 @@ priv fn is_static_free_route(config: arahkan.domain.GatewayConfig, route: arahka
     true
 }
 
+priv struct RoutePoolSelection {
+    priv policy: arahkan.domain.TierPoolPolicy
+    priv primary: Option<arahkan.domain.BillingTier>
+    priv route_primary: Option<arahkan.domain.BillingTier>
+    priv static_free: bool
+}
+
+priv fn route_pool_selection(
+    config: arahkan.domain.GatewayConfig, route: arahkan.domain.RouteConfig,
+    profile: arahkan.domain.RouteProfile,
+) -> RoutePoolSelection {
+    let route_primary = primary_tier(config, route.tier_policy)
+    let static_free = is_static_free_route(config, route)
+    let policy = match config.profile_tier_policy(profile) {
+        // A profile cannot promote a paid pool ahead of a Route's free primary tier.
+        .Some(policy) if (!(route_primary is .Some(.Free)) && !static_free) || primary_tier(config, policy) == .Some(.Free) => move policy
+        _ => route.tier_policy.clone()
+    }
+    let primary = primary_tier(config, policy)
+    RoutePoolSelection { policy, primary, route_primary, static_free }
+}
+
+priv fn pool_selection_permits(
+    selection: RoutePoolSelection, route: arahkan.domain.RouteConfig, tier: arahkan.domain.BillingTier,
+) -> bool {
+    (!selection.static_free || tier is .Free)
+        && policy_allows(selection.primary, selection.policy, tier)
+        && policy_allows(selection.route_primary, route.tier_policy, tier)
+}
+
 priv fn prepare_tier_pool_dispatch(
     config: arahkan.domain.GatewayConfig,
     route_name: str,
@@ -48,30 +78,20 @@ priv fn prepare_tier_pool_dispatch(
     catalog: Map<str, Vec<arahkan.domain.RoutingModel>>,
 ) -> Option<TierPoolDispatch> {
     let .Some(route) = config.find_route(route_name) else { return .None }
-    let route_primary = primary_tier(config, route.tier_policy)
-    let static_free = is_static_free_route(config, route)
-    let policy = match config.profile_tier_policy(ctx.profile) {
-        // A profile cannot promote a paid pool ahead of a Route's free primary tier.
-        .Some(profile) if (!(route_primary is .Some(.Free)) && !static_free) || primary_tier(config, profile) == .Some(.Free) => move profile
-        _ => route.tier_policy.clone()
-    }
-    if policy.pools.is_empty() { return .None }
-    let primary = primary_tier(config, policy)
-    if primary.is_none() || (!route.tier_policy.pools.is_empty() && route_primary.is_none()) {
+    let selection = route_pool_selection(config, route, ctx.profile)
+    if selection.policy.pools.is_empty() { return .None }
+    if selection.primary.is_none() || (!route.tier_policy.pools.is_empty() && selection.route_primary.is_none()) {
         return .Some(TierPoolDispatch {})
     }
     let pools: Vec<Vec<arahkan.router.ResolvedTarget>> = []
     let has_other_tier = false
-    for name in policy.pools {
+    for name in selection.policy.pools {
         let .Some(pool) = config.find_tier_pool(name) else { continue }
-        if static_free && !(pool.tier is .Free) { continue }
-        if !policy_allows(primary, policy, pool.tier) || !policy_allows(route_primary, route.tier_policy, pool.tier) {
-            continue
-        }
+        if !pool_selection_permits(selection, route, pool.tier) { continue }
         if !(pool.tier is .Free) { has_other_tier = true }
         pools.push(arahkan.router.resolve_pool_targets(config, route_name, pool, catalog, ctx.required_capabilities, requested_tokens))
     }
-    let free_only = !has_other_tier && (primary == .Some(.Free) || route_primary == .Some(.Free))
+    let free_only = !has_other_tier && (selection.primary == .Some(.Free) || selection.route_primary == .Some(.Free))
     let strategy: arahkan.domain.RouteStrategy = match ctx.profile {
         .Fastest => .LowestLatency
         .CostSaver => .CostAware

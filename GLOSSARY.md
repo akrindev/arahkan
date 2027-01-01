@@ -50,6 +50,9 @@ _Avoid_: Pricing table, quota config, catalog JSON
 
 ### Control & Sync
 
+**Client API Key**:
+An inference credential issued by the **Gateway** to a client, scoped to specific **Routes** and **Tier Pools**.
+
 **Control Plane**:
 The authenticated management and live-state interface exposed by the **Gateway** for observing **Quota Windows**, inspecting the **Usage Ledger**, switching **Route Profiles**, and managing configuration across every user surface, kept separate from the inference request path.
 _Avoid_: Admin API, management server, IPC daemon

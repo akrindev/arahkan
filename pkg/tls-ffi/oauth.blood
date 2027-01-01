@@ -34,4 +34,12 @@ pub layer ControlCrypto.AwsLc: arahkan.gateway.ControlCrypto needs { TlsFfi } {
         defer arahkan.domain.zeroize_bytes(mut entropy)
         std.enc.base64_str(entropy.view_of(), .UrlNoPad)
     }
+
+    fn client_key_digest(token: [u8]) -> str fails { arahkan.gateway.ControlCryptoError } {
+        // The random key ID in the token is its public salt.
+        let digest: Vec<u8> = Vec.filled(32, 0u8)
+        let out = digest.items.slice_mut(0, digest.len())
+        if TlsFfi.sha256(token, mut out) != TLS_OK { fail .Unavailable }
+        std.enc.base64_str(digest.view_of(), .UrlNoPad)
+    }
 }

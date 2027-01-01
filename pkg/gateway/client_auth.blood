@@ -1,0 +1,67 @@
+namespace arahkan.gateway
+
+pub fn client_key_matches(key: arahkan.domain.ClientApiKey, token: str) -> bool needs { ControlCrypto } {
+    if key.revoked { return false }
+    let .Ok(digest) = try ControlCrypto.client_key_digest(token) else { return false }
+    inference_token_matches(digest, std.bytes.of_str(key.digest).view_of())
+}
+
+priv fn inference_principal(
+    config: arahkan.domain.GatewayConfig, req: http.Request, path: str, now_ms: u64,
+) -> Option<arahkan.domain.ClientPrincipal> needs { SecretStore, ControlCrypto } {
+    if path == "/health" { return .Some(.Anonymous) }
+    let token = req.bearer() ?? req.header("x-api-key") ?? ""
+    defer zeroize_oauth_text(move token)
+    if arahkan.domain.client_key_id(token) is .Some(id) {
+        for key in config.client_api_keys {
+            if key.key_id == id {
+                return if key.active(now_ms) && client_key_matches(key, token) { .Some(.Scoped(key.clone())) } else { .None }
+            }
+        }
+    }
+    let .Some(reference) = config.inference_secret_ref else {
+        // Disabled and revoked entries keep a previously protected listener closed.
+        return if config.client_api_keys.is_empty() {
+            .Some(.Anonymous)
+        } else { .None }
+    }
+    if token.is_empty() { return .None }
+    let .Ok(secret) = try SecretStore.get(reference) else { return .None }
+    defer arahkan.domain.SecretBytes.zeroize(move secret)
+    if inference_token_matches(token, secret.as_bytes()) { .Some(.Legacy) } else { .None }
+}
+
+priv fn erase_inference_credentials(mut req: http.Request) {
+    let end = req.head.headers.off.to_u64() + req.head.headers.len.to_u64()
+    if end > req.rx.len() { return }
+    for name in ["Authorization", "x-api-key"] {
+        let start = req.head.headers.off.to_u64()
+        while start < end {
+            let span = std.bytes.Span { off: start.to_u32(), len: (end - start).to_u32() }
+            let .Ok(value) = try http.header_in(req.rx.view_of(), span, name) else { break }
+            let offset = value.off.to_u64()
+            let limit = offset + value.len.to_u64()
+            start = http.line_end_of(req.rx.view_of(), limit, end) + 2
+            if limit > offset {
+                let raw = req.rx.slice_mut(offset, limit)
+                std.mem.volatile_zero(mut raw)
+            }
+        }
+    }
+}
+
+priv fn principal_allows_route(
+    principal: arahkan.domain.ClientPrincipal, config: arahkan.domain.GatewayConfig,
+    model: str, profile: arahkan.domain.RouteProfile,
+) -> bool {
+    let .Scoped(key) = principal else { return true }
+    if !key.allowed_routes.contains(model) { return false }
+    let .Some(route) = config.find_route(model) else { return false }
+    let selection = route_pool_selection(config, route, profile)
+    for name in selection.policy.pools {
+        if config.find_tier_pool(name) is .Some(pool) {
+            if pool_selection_permits(selection, route, pool.tier) && !key.allowed_tier_pools.contains(name) { return false }
+        }
+    }
+    true
+}

@@ -1,0 +1,155 @@
+namespace arahkan.gateway
+
+@derive(std.Json)
+priv struct ClientKeyMetadata {
+    priv key_id: str
+    priv prefix: str
+    priv label: str
+    priv allowed_routes: Vec<str>
+    priv allowed_tier_pools: Vec<str>
+    priv enabled: bool
+    priv expires_at_ms: Option<u64>
+}
+
+@derive(std.Json)
+priv struct ClientKeysResponse {
+    priv seq: u64
+    priv keys: Vec<ClientKeyMetadata>
+}
+
+@derive(std.Json)
+priv struct ClientKeyCreated {
+    priv seq: u64
+    priv metadata: ClientKeyMetadata
+    priv key: str
+}
+
+@derive(std.Json)
+priv struct ClientKeyCreate {
+    priv label: str
+    priv allowed_routes: Vec<str> = []
+    priv allowed_tier_pools: Vec<str> = []
+    priv expires_at_ms: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct ClientKeyPatch {
+    priv label: Option<str> = .None
+    priv allowed_routes: Option<Vec<str>> = .None
+    priv allowed_tier_pools: Option<Vec<str>> = .None
+    priv enabled: Option<bool> = .None
+    priv expires_at_ms: Option<u64> = .None
+    priv clear_expiry: bool = false
+}
+
+priv fn client_key_metadata(key: arahkan.domain.ClientApiKey, privacy_mode: bool) -> ClientKeyMetadata {
+    ClientKeyMetadata {
+        key_id: key.key_id.clone(),
+        prefix: "${arahkan.domain.CLIENT_KEY_PREFIX}${key.key_id}.",
+        label: if privacy_mode { arahkan.domain.PRIVACY_REDACTED_ID } else { key.label.clone() },
+        allowed_routes: if privacy_mode { [] } else { key.allowed_routes.clone() },
+        allowed_tier_pools: if privacy_mode { [] } else { key.allowed_tier_pools.clone() },
+        enabled: key.enabled,
+        expires_at_ms: key.expires_at_ms,
+    }
+}
+
+priv fn client_keys_response(view: ControlStateView) -> http.Outcome {
+    let keys: Vec<ClientKeyMetadata> = []
+    for key in view.config.client_api_keys {
+        if !key.revoked { keys.push(client_key_metadata(key, view.config.privacy_mode)) }
+    }
+    control_response(http.Response.json(200, ClientKeysResponse { seq: view.seq, keys }))
+}
+
+priv fn control_keys(
+    view: ControlStateView, req: http.Request, config_path: Option<str>, admin: bool, transport_secure: bool,
+) -> http.Outcome needs { ControlCrypto, QuotaRuntime } {
+    if !admin { return control_admin_required() }
+    let method = req.method()
+    if method is .Get || method is .Head { return client_keys_response(view) }
+    let body = req.body_bytes()
+    let expected: Option<u64> = if body.is_empty() { .None } else {
+        let .Ok(version) = try std.json.decode_bytes<arahkan.domain.DeleteRequest>(body) else { return invalid_control_body() }
+        version.expected_seq
+    }
+    if method is .Post && expected.is_none() {
+        return control_error(400, "expected_seq_required", "Creating a Client API Key requires expected_seq")
+    }
+    let seq = expected ?? view.seq
+    if seq != view.seq { return control_seq_conflict(seq, view.seq) }
+    if config_path.is_none() {
+        return control_error(503, "config_not_persistent", "Restart the Gateway with --config <path> to manage Client API Keys")
+    }
+    let next = view.config.clone()
+    let issued = ""
+    defer zeroize_oauth_text(move issued)
+    let created: Option<ClientKeyMetadata> = .None
+    if method is .Post {
+        if !allows_control_secret(req, transport_secure) {
+            return control_error(403, "insecure_origin", "Client API Key creation requires loopback or HTTPS")
+        }
+        let .Ok(input) = try std.json.decode_bytes<ClientKeyCreate>(body) else { return invalid_control_body() }
+        let .Ok(id) = try ControlCrypto.random_token() else { return client_key_crypto_unavailable() }
+        for key in next.client_api_keys {
+            if key.key_id == id { return client_key_crypto_unavailable() }
+        }
+        let .Ok(secret) = try ControlCrypto.random_token() else { return client_key_crypto_unavailable() }
+        defer zeroize_oauth_text(move secret)
+        issued = "${arahkan.domain.CLIENT_KEY_PREFIX}$id.$secret"
+        let .Ok(digest) = try ControlCrypto.client_key_digest(issued) else { return client_key_crypto_unavailable() }
+        let key = arahkan.domain.ClientApiKey {
+            key_id: id, label: input.label, digest,
+            allowed_routes: input.allowed_routes, allowed_tier_pools: input.allowed_tier_pools,
+            expires_at_ms: input.expires_at_ms,
+        }
+        created = .Some(client_key_metadata(key, next.privacy_mode))
+        next.client_api_keys.push(move key)
+    } else {
+        let .Some(id) = decode_path_segment(req.param(0) ?? "") else { return invalid_control_body() }
+        let index: Option<u64> = for i in 0..next.client_api_keys.len() {
+            if next.client_api_keys[i].key_id == id && !next.client_api_keys[i].revoked { break .Some(i) }
+        } else { .None }
+        let .Some(i) = index else { return control_error(404, "not_found", "Client API Key was not found") }
+        if method is .Delete {
+            next.client_api_keys[i].revoked = true
+            next.client_api_keys[i].enabled = false
+            next.client_api_keys[i].digest = ""
+        } else {
+            let .Ok(patch) = try std.json.decode_bytes<ClientKeyPatch>(body) else { return invalid_control_body() }
+            if patch.clear_expiry && patch.expires_at_ms.is_some() { return invalid_control_body() }
+            if patch.label is .Some(label) { next.client_api_keys[i].label = label }
+            if patch.allowed_routes is .Some(routes) { next.client_api_keys[i].allowed_routes = routes }
+            if patch.allowed_tier_pools is .Some(pools) { next.client_api_keys[i].allowed_tier_pools = pools }
+            if patch.enabled is .Some(enabled) { next.client_api_keys[i].enabled = enabled }
+            if patch.clear_expiry {
+                next.client_api_keys[i].expires_at_ms = .None
+            } else if patch.expires_at_ms.is_some() {
+                next.client_api_keys[i].expires_at_ms = patch.expires_at_ms
+            }
+        }
+    }
+    let encoded = arahkan.domain.serialize_config_toml(next)
+    let .Ok(normalized) = try arahkan.domain.parse_config(encoded) else {
+        return control_error(400, "invalid_config", "Client API Key label, scopes or expiration are invalid")
+    }
+    match QuotaRuntime.apply_control_config(normalized, .ConfigChanged, .Some(seq), config_path, encoded, "", "") {
+        .Applied => {
+            let current = QuotaRuntime.control_view(normalized)
+            if created is .Some(metadata) {
+                let payload = ClientKeyCreated { seq: current.seq, metadata, key: issued.clone() }
+                let reply = http.Response.json(201, payload)
+                let copy = std.mem.replace(mut payload.key, "")
+                zeroize_oauth_text(move copy)
+                return control_response(move reply)
+            }
+            client_keys_response(current)
+        }
+        .Conflict(latest) => control_seq_conflict(seq, latest)
+        _ => control_error(503, "config_unavailable", "Client API Key configuration could not be persisted")
+    }
+}
+
+priv fn client_key_crypto_unavailable() -> http.Outcome {
+    control_error(503, "client_key_unavailable", "Client API Key generation is unavailable")
+}

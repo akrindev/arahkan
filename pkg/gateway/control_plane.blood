@@ -338,9 +338,13 @@ priv fn handle_control_request(
             port: view.config.port,
             privacy_mode: view.config.privacy_mode,
         }))
+        "/api/v1/keys" => control_keys(view, req, config_path, admin, transport_secure),
         "/api/v1/profile" | "/api/v1/providers" | "/api/v1/accounts" | "/api/v1/routes" | "/api/v1/budgets" | "/api/v1/config" =>
             control_edit_response(path, view, req, config_path, admin, transport_secure)
         _ => {
+            if path.starts_with("/api/v1/keys/") && req.param(0).is_some() {
+                return control_keys(view, req, config_path, admin, transport_secure)
+            }
             if req.param(0).is_some() {
                 return control_edit_response(path, view, req, config_path, admin, transport_secure)
             }

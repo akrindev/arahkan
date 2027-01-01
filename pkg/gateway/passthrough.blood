@@ -622,12 +622,15 @@ priv fn drain_non_sse_rest(
     }
 }
 
-priv fn handle_openai_models(config: arahkan.domain.GatewayConfig, method: http.Method) -> DispatchResult {
+priv fn handle_openai_models(
+    config: arahkan.domain.GatewayConfig, method: http.Method,
+    principal: arahkan.domain.ClientPrincipal, profile: arahkan.domain.RouteProfile,
+) -> DispatchResult {
     match method {
         .Get | .Head => {
             let names: Vec<str> = []
             for r in config.routes {
-                names.push(r.name.clone())
+                if principal_allows_route(principal, config, r.name, profile) { names.push(r.name.clone()) }
             }
             let body = arahkan.protocol.encode_openai_models_list(names)
             DispatchResult {
@@ -1194,6 +1197,7 @@ priv fn prepare_inference(
     clean_path: str,
     body: [u8],
     profile: arahkan.domain.RouteProfile,
+    principal: arahkan.domain.ClientPrincipal,
 ) -> Result<(arahkan.protocol.OpenAiRequestMeta, u64, u64, arahkan.domain.CapabilityMask, u64), http.Response> {
     if !(method is .Post) {
         return .Err(http.Response.wrong_method_json("POST"))
@@ -1204,6 +1208,9 @@ priv fn prepare_inference(
         arahkan.protocol.Error { status, code, message } => {
             return .Err(client_error_response(client_dialect, status, "invalid_request_error", code, message))
         }
+    }
+    if !principal_allows_route(principal, config, meta.model, profile) {
+        return .Err(client_error_response(client_dialect, 403, "permission_error", "client_key_scope_denied", "Client API Key does not allow this Route or Tier Pool"))
     }
     let (connect_timeout_ms, idle_timeout_ms, strict_caps): (u64, u64, bool) = match config.find_route(meta.model) {
         .Some(r) => (r.connect_timeout_ms, r.idle_timeout_ms, r.strict_capabilities)
@@ -1253,8 +1260,9 @@ priv fn handle_inference_stateless(
     method: http.Method,
     clean_path: str,
     body: [u8],
+    principal: arahkan.domain.ClientPrincipal,
 ) -> Decision needs { UpstreamTransport, SecretStore, OAuthRuntime } {
-    let (meta, connect_timeout_ms, idle_timeout_ms, required_caps, requested_tokens) = match prepare_inference(config, client_dialect, method, clean_path, body, config.default_profile) {
+    let (meta, connect_timeout_ms, idle_timeout_ms, required_caps, requested_tokens) = match prepare_inference(config, client_dialect, method, clean_path, body, config.default_profile, principal) {
         .Ok(v) => v
         .Err(resp) => return .Buffered(DispatchResult { response: move resp, observation: .None })
     }
@@ -1376,9 +1384,10 @@ priv fn handle_inference_with_runtime(
     method: http.Method,
     clean_path: str,
     body: [u8],
+    principal: arahkan.domain.ClientPrincipal,
 ) -> Decision needs { UpstreamTransport, SecretStore, QuotaRuntime, OAuthRuntime } {
     let profile = rt.get_profile()
-    let (meta, connect_timeout_ms, idle_timeout_ms, required_caps, requested_tokens) = match prepare_inference(config, client_dialect, method, clean_path, body, profile) {
+    let (meta, connect_timeout_ms, idle_timeout_ms, required_caps, requested_tokens) = match prepare_inference(config, client_dialect, method, clean_path, body, profile, principal) {
         .Ok(v) => v
         .Err(resp) => return .Buffered(DispatchResult { response: move resp, observation: .None })
     }
@@ -1577,6 +1586,18 @@ pub fn begin_request_with_runtime(
     request_path: str,
     body: [u8],
 ) -> Decision needs { UpstreamTransport, SecretStore, QuotaRuntime, OAuthRuntime } {
+    begin_request_as(config, move rt_opt, now_ms, method, request_path, body, .Anonymous)
+}
+
+priv fn begin_request_as(
+    config: arahkan.domain.GatewayConfig,
+    move rt_opt: Option<RouterRuntime>,
+    now_ms: u64,
+    method: http.Method,
+    request_path: str,
+    body: [u8],
+    principal: arahkan.domain.ClientPrincipal,
+) -> Decision needs { UpstreamTransport, SecretStore, QuotaRuntime, OAuthRuntime } {
     let clean_path = arahkan.protocol.strip_query(request_path).to_owned()
     match arahkan.protocol.classify_path(clean_path) {
         .Health => {
@@ -1593,29 +1614,35 @@ pub fn begin_request_with_runtime(
             }
         }
         .OpenAiModels => {
-            rt_release_opt(move rt_opt)
-            .Buffered(handle_openai_models(config, method))
+            let profile = match move rt_opt {
+                .Some(rt) => {
+                    defer RouterRuntime.release(move rt)
+                    rt.get_profile()
+                }
+                .None => config.default_profile,
+            }
+            .Buffered(handle_openai_models(config, method, principal, profile))
         }
         .OpenAiChat | .OpenAiEmbeddings => match move rt_opt {
             .Some(rt) => {
                 defer RouterRuntime.release(move rt)
-                handle_inference_with_runtime(config, rt, now_ms, .OpenAiChat, method, clean_path, body)
+                handle_inference_with_runtime(config, rt, now_ms, .OpenAiChat, method, clean_path, body, principal)
             }
-            .None => handle_inference_stateless(config, .OpenAiChat, method, clean_path, body)
+            .None => handle_inference_stateless(config, .OpenAiChat, method, clean_path, body, principal)
         }
         .OpenAiResponses => match move rt_opt {
             .Some(rt) => {
                 defer RouterRuntime.release(move rt)
-                handle_inference_with_runtime(config, rt, now_ms, .OpenAiResponses, method, clean_path, body)
+                handle_inference_with_runtime(config, rt, now_ms, .OpenAiResponses, method, clean_path, body, principal)
             }
-            .None => handle_inference_stateless(config, .OpenAiResponses, method, clean_path, body)
+            .None => handle_inference_stateless(config, .OpenAiResponses, method, clean_path, body, principal)
         }
         .AnthropicMessages => match move rt_opt {
             .Some(rt) => {
                 defer RouterRuntime.release(move rt)
-                handle_inference_with_runtime(config, rt, now_ms, .AnthropicMessages, method, clean_path, body)
+                handle_inference_with_runtime(config, rt, now_ms, .AnthropicMessages, method, clean_path, body, principal)
             }
-            .None => handle_inference_stateless(config, .AnthropicMessages, method, clean_path, body)
+            .None => handle_inference_stateless(config, .AnthropicMessages, method, clean_path, body, principal)
         }
         .Unknown => {
             rt_release_opt(move rt_opt)
@@ -1645,10 +1672,10 @@ pub fn begin_request(
                 observation: .None,
             })
         }
-        .OpenAiModels => .Buffered(handle_openai_models(config, method))
-        .OpenAiChat | .OpenAiEmbeddings => handle_inference_stateless(config, .OpenAiChat, method, clean_path, body)
-        .OpenAiResponses => handle_inference_stateless(config, .OpenAiResponses, method, clean_path, body)
-        .AnthropicMessages => handle_inference_stateless(config, .AnthropicMessages, method, clean_path, body)
+        .OpenAiModels => .Buffered(handle_openai_models(config, method, .Anonymous, config.default_profile))
+        .OpenAiChat | .OpenAiEmbeddings => handle_inference_stateless(config, .OpenAiChat, method, clean_path, body, .Anonymous)
+        .OpenAiResponses => handle_inference_stateless(config, .OpenAiResponses, method, clean_path, body, .Anonymous)
+        .AnthropicMessages => handle_inference_stateless(config, .AnthropicMessages, method, clean_path, body, .Anonymous)
         .Unknown => .Buffered(DispatchResult {
             response: http.Response.status_json(404),
             observation: .None,
@@ -1687,7 +1714,19 @@ pub fn dispatch_request_with_runtime(
     request_path: str,
     body: [u8],
 ) -> DispatchResult needs { UpstreamTransport, SecretStore, QuotaRuntime, OAuthRuntime } {
-    match begin_request_with_runtime(config, move rt_opt, now_ms, method, request_path, body) {
+    dispatch_request_as(config, move rt_opt, now_ms, method, request_path, body, .Anonymous)
+}
+
+priv fn dispatch_request_as(
+    config: arahkan.domain.GatewayConfig,
+    move rt_opt: Option<RouterRuntime>,
+    now_ms: u64,
+    method: http.Method,
+    request_path: str,
+    body: [u8],
+    principal: arahkan.domain.ClientPrincipal,
+) -> DispatchResult needs { UpstreamTransport, SecretStore, QuotaRuntime, OAuthRuntime } {
+    match begin_request_as(config, move rt_opt, now_ms, method, request_path, body, principal) {
         .Buffered(result) => result
         .Streaming(active) => {
             let res = collect_sse_stream(move active)

@@ -15,3 +15,15 @@ test "AWS-LC computes the RFC 7636 S256 challenge and generates independent veri
         assert challenge == pkce_challenge(verifier)?
     }
 }
+
+@tag("native")
+test "AWS-LC generates independent Client API Key material and verifies salted SHA-256" {
+    provide { TlsFfi, ControlCrypto.AwsLc } {
+        let id = arahkan.gateway.ControlCrypto.random_token()?
+        let secret = arahkan.gateway.ControlCrypto.random_token()?
+        defer arahkan.gateway.zeroize_oauth_text(move secret)
+        assert id.len() == 43 && secret.len() == 43 && id != secret
+        assert arahkan.gateway.ControlCrypto.client_key_digest("ark_sample.secret")? == "Zv_X3iv3RklVLmtlvvShV93TRmogzkANIDgKHgdjsFY"
+        assert arahkan.gateway.ControlCrypto.client_key_digest("ark_other.secret")? != "Zv_X3iv3RklVLmtlvvShV93TRmogzkANIDgKHgdjsFY"
+    }
+}

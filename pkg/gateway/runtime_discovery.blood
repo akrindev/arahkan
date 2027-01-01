@@ -9,10 +9,14 @@ pub enum ControlCryptoError {
 
 pub shareable service ControlCrypto default ControlCrypto.Off {
     fn random_token() -> str fails { ControlCryptoError }
+    fn client_key_digest(token: [u8]) -> str fails { ControlCryptoError }
 }
 
 pub layer ControlCrypto.Off: ControlCrypto {
     fn random_token() -> str fails { ControlCryptoError } {
+        fail .Unavailable
+    }
+    fn client_key_digest(_token: [u8]) -> str fails { ControlCryptoError } {
         fail .Unavailable
     }
 }
@@ -39,6 +43,14 @@ pub layer ControlCrypto.Memory(seed: str): ControlCrypto {
             st.counter += 1
             "tok-${st.seed}-${st.counter}"
         })
+    }
+
+    // The deterministic test adapter does not represent persisted production keys.
+    fn client_key_digest(token: [u8]) -> str fails { ControlCryptoError } {
+        let digest = std.hash.blake3(token)
+        let bytes: Vec<u8> = []
+        for byte in digest { bytes.push(byte) }
+        std.enc.base64_str(bytes.view_of(), .UrlNoPad)
     }
 }
 

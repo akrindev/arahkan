@@ -453,7 +453,7 @@ priv fn control_edit_response(
             return control_error(400, "invalid_config", message)
         }
     }
-    match QuotaRuntime.apply_control_config(normalized, event, expected, config_path, encoded, secret_ref, secret_text) {
+    match QuotaRuntime.apply_control_config(normalized, event, .Some(expected ?? view.seq), config_path, encoded, secret_ref, secret_text) {
         .Applied => {
             if !cleanup_orphaned_secrets(view.config, normalized) {
                 return control_error(503, "secret_cleanup_failed",
