@@ -344,8 +344,8 @@ export function normalizeInferenceAddress(raw) {
   if (!trimmed) {
     return { ok: false, error: "Enter an http:// or https:// inference address reachable by your client." };
   }
-  if (/[\x00-\x20\x7f?#@\\]/.test(trimmed)) {
-    return { ok: false, error: "Address must not contain spaces, credentials, query parameters, or fragments." };
+  if (/[^\x21-\x7e]|[?#@\\]/.test(trimmed)) {
+    return { ok: false, error: "Address must use printable ASCII without spaces, credentials, query parameters, or fragments." };
   }
   if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
     return { ok: false, error: "Address must start with http:// or https://." };
@@ -450,13 +450,13 @@ export function buildConnectCommands({ toolSlug, route = "", baseUrl = "" }) {
       list,
       preview: "",
       apply: "",
-      tokenPreview: "",
       restore,
     };
   }
   const routeArg = shellQuoteArg(cleanRoute);
+  const routeFlag = cleanRoute.startsWith("-") ? `--route=${routeArg}` : `--route ${routeArg}`;
   const urlArg = shellQuoteArg(cleanUrl);
-  const baseCmd = `arahkan connect ${tool.slug} --route ${routeArg} --base-url ${urlArg}`;
+  const baseCmd = `arahkan connect ${tool.slug} ${routeFlag} --base-url ${urlArg}`;
   return {
     tool,
     ready: true,
@@ -464,7 +464,6 @@ export function buildConnectCommands({ toolSlug, route = "", baseUrl = "" }) {
     list,
     preview: `${baseCmd} --print-only`,
     apply: baseCmd,
-    tokenPreview: `${baseCmd} --token-env ARAHKAN_API_KEY --print-only`,
     restore,
   };
 }

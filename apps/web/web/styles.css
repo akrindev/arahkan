@@ -570,6 +570,13 @@ code { color: var(--text); background: var(--elevated); padding: 2px 4px; border
   color: var(--ready);
   background: var(--elevated);
 }
+.access-field-actions button[data-copy-error="true"]:not(:disabled),
+.access-field-actions button.primary[data-copy-error="true"]:not(:disabled),
+.access-command-row button[data-copy-error="true"]:not(:disabled) {
+  border-color: var(--warning);
+  color: var(--warning);
+  background: var(--elevated);
+}
 .access-route-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-inline-size: 0; max-inline-size: 100%; }
 .access-route-controls select,
 #access-tool-select {
@@ -611,7 +618,7 @@ code { color: var(--text); background: var(--elevated); padding: 2px 4px; border
 .access-empty-links { display: flex; flex-wrap: wrap; gap: 8px 16px; }
 .access-empty-links a { display: inline-flex; align-items: center; min-block-size: 44px; font-weight: 600; }
 .access-control-origin-row { background: var(--elevated); }
-.access-panel > .access-field-list:last-child .access-control-origin-row { border-radius: 0 0 7px 7px; }
+.access-panel:has(#access-copy-status[hidden]) .access-control-origin-row { border-radius: 0 0 7px 7px; }
 .access-copy-status {
   padding: 10px 16px;
   border-top: 1px solid var(--divider);

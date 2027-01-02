@@ -21,11 +21,11 @@ pub struct AccessView {
     pub bind_port: u16 = 0
     pub tls_enabled: bool = false
     pub control_origin: str = ""
-    pub active_profile: str = ""
     pub route_count: u64 = 0
     pub routes: Vec<AccessRouteOption> = []
 }
 
+// Uses string-only authority checks to avoid pulling std.url and Ipv6Addr into surface.wasm.
 priv fn is_loopback_control_origin(origin: str) -> bool {
     if origin.starts_with("http://") {
         return arahkan.domain.is_loopback_authority(origin[7..])
@@ -72,7 +72,6 @@ priv fn access_view(state: DashboardState) -> AccessView {
     let result = AccessView {
         redacted: usage_privacy_active(state),
         control_origin: state.gateway_origin.clone(),
-        active_profile: state.active_profile.clone(),
     }
     let .Some(config) = state.config else { return result }
     result.loaded = true

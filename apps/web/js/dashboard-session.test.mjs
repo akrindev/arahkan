@@ -422,7 +422,7 @@ test("normalizeInferenceAddress normalizes root and /v1 URLs and flags cleartext
   const plainRemote = normalizeInferenceAddress("http://192.168.1.50:8787");
   assert.equal(plainRemote.ok, true);
   assert.equal(plainRemote.cleartextRemote, true);
-  for (const bad of ["", "ftp://gw:8787", "https://user:pass@gw:8787", "https://gw:8787?x=1", "https://gw:8787#h", "not a url"]) {
+  for (const bad of ["", "ftp://gw:8787", "https://user:pass@gw:8787", "https://gw:8787?x=1", "https://gw:8787#h", "https://exämple.com:8787", "not a url"]) {
     assert.equal(normalizeInferenceAddress(bad).ok, false, `expected invalid: ${bad}`);
   }
 });
@@ -488,6 +488,14 @@ test("buildConnectCommands matches arahkan connect CLI flags for all 7 tools and
   });
   assert.equal(quoted.tool.mode, "ui-only");
   assert.equal(quoted.preview, "arahkan connect cursor --route 'team route'\\''s' --base-url https://infer.example:8787 --print-only");
+
+  const leadingDash = buildConnectCommands({
+    toolSlug: "codex",
+    route: "-fast",
+    baseUrl: "http://127.0.0.1:8787",
+  });
+  assert.equal(leadingDash.preview, "arahkan connect codex --route=-fast --base-url http://127.0.0.1:8787 --print-only");
+  assert.equal(leadingDash.apply, "arahkan connect codex --route=-fast --base-url http://127.0.0.1:8787");
 
   const missingAddr = buildConnectCommands({ toolSlug: "codex", route: "workbench", baseUrl: "" });
   assert.equal(missingAddr.ready, false);
