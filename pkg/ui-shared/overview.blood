@@ -198,6 +198,23 @@ priv fn overview_rows(state: DashboardState) -> Vec<ViewRow> {
             })
             return rows
         }
+        let any_observed_window = snapshot.windows.any { w => w.confidence != .Unknown }
+        if snapshot.needs_reauth.is_empty() && snapshot.budget_warnings.is_empty() && !any_observed_window {
+            if config.routes.is_empty() {
+                rows.push(ViewRow {
+                    kind: "setup", key: "first-route", label: "Configure your first Route",
+                    value: "Add a [[routes]] entry in arahkan.toml so clients have a Route name to call.", destination: "routes",
+                })
+            } else {
+                rows.push(ViewRow {
+                    kind: "setup", key: "connect-client", label: "Connect a client through Access",
+                    value: "Copy the inference endpoint and a usable Route name, then run arahkan connect from your terminal.", destination: "access",
+                })
+            }
+            if quota.is_empty() {
+                return rows
+            }
+        }
     }
     for entry in quota { rows.push(entry.clone()) }
     if quota.is_empty() {

@@ -356,3 +356,55 @@ test "Web Usage bridge accepts budgets independently, separates units, and redac
     assert view.rows.any { row => row.kind == "meter" && row.metric == "Requests" && row.status == "Exhausted" && row.period_sec == .Some(18000) }
     assert view.rows.any { row => row.kind == "meter" && row.metric == "Tokens" && row.source == "Usage API" }
 }
+
+test "Web Access bridge exposes inference endpoint, Routes, empty-Route state, and Privacy Mode redaction" {
+    let connected = handle_push(r#"{"event":{"type":"connection","state":"connected","now_ms":1000}}"#)
+    let selected = handle_push("{\"state\":${extract_state(connected)},\"event\":{\"type\":\"select_section\",\"id\":\"access\"}}")
+    let awaiting = std.json.Cursor.new(std.bytes.of_str(selected)).field("view")?.decode<arahkan.ui_shared.DashboardView>()?
+    assert awaiting.section == "access"
+    assert awaiting.nav.len() == 6
+    assert awaiting.rows.is_empty()
+    assert !(awaiting.access ?? arahkan.ui_shared.AccessView {}).loaded
+
+    let config = r#"{
+        "seq":5,
+        "gateway":{"host":"127.0.0.1","port":8787,"default_profile":"balanced","privacy_mode":false,"raw_retention_days":30,"tls_enabled":false},
+        "budgets":{},
+        "accounts":[{"id":"claude-team","provider_id":"anthropic","label":"Claude Team","enabled":true,"poll_usage":true,"tier":"subscription"}],
+        "routes":[{"name":"workbench","strategy":"priority-fallback","targets":[{"account_id":"claude-team","model_id":"claude-sonnet-4-5","priority":1}]}]
+    }"#
+    let populated = handle_push("{\"state\":${extract_state(selected)},\"event\":{\"type\":\"config\",\"config\":$config,\"now_ms\":1000}}")
+    let view = std.json.Cursor.new(std.bytes.of_str(populated)).field("view")?.decode<arahkan.ui_shared.DashboardView>()?
+    let access = view.access ?? arahkan.ui_shared.AccessView {}
+    assert access.loaded
+    assert access.endpoint_status == "known"
+    assert access.inference_root_url == "http://127.0.0.1:8787"
+    assert access.inference_openai_url == "http://127.0.0.1:8787/v1"
+    assert access.routes.len() == 1
+    assert access.routes[0].name == "workbench"
+    assert access.routes[0].provider_ids == ["anthropic"]
+
+    let no_routes_cfg = r#"{
+        "seq":6,
+        "gateway":{"host":"0.0.0.0","port":8787,"default_profile":"balanced","privacy_mode":false,"raw_retention_days":30},
+        "budgets":{},
+        "accounts":[],
+        "routes":[]
+    }"#
+    let empty_routes = handle_push("{\"state\":${extract_state(populated)},\"event\":{\"type\":\"config\",\"config\":$no_routes_cfg,\"now_ms\":1100}}")
+    let empty_access = (std.json.Cursor.new(std.bytes.of_str(empty_routes)).field("view")?.decode<arahkan.ui_shared.DashboardView>()?).access ?? arahkan.ui_shared.AccessView {}
+    assert empty_access.endpoint_status == "wildcard"
+    assert empty_access.inference_root_url.is_empty()
+    assert !empty_access.has_accounts
+    assert empty_access.route_count == 0
+    assert empty_access.routes.is_empty()
+
+    let redacted_snap = r#"{"seq":7,"active_profile":"balanced","privacy_redacted":true}"#
+    let redacted = handle_push("{\"state\":${extract_state(populated)},\"event\":{\"type\":\"snapshot\",\"snapshot\":$redacted_snap,\"now_ms\":1200}}")
+    let redacted_view = std.json.Cursor.new(std.bytes.of_str(redacted)).field("view")?.decode<arahkan.ui_shared.DashboardView>()?
+    let redacted_access = redacted_view.access ?? arahkan.ui_shared.AccessView {}
+    assert redacted_access.redacted
+    assert redacted_access.endpoint_status == "redacted"
+    assert redacted_access.routes.is_empty()
+    assert !std.json.encode(redacted_view).contains("workbench")
+}

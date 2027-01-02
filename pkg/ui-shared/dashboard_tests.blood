@@ -47,11 +47,11 @@ priv fn connected_state() -> DashboardState {
     state
 }
 
-test "Dashboard exposes the five sections with responsive breakpoints and AA tokens" {
+test "Dashboard exposes the six sections with responsive breakpoints and AA tokens" {
     let state = connected_state()
     let titles: Vec<str> = []
     for section in all_sections() { titles.push(section.title()) }
-    assert titles == ["Overview", "Providers & Accounts", "Routes & Profiles", "Usage & Budgets", "Settings"]
+    assert titles == ["Overview", "Providers & Accounts", "Routes & Profiles", "Usage & Budgets", "Access", "Settings"]
     assert breakpoint_for_width(390) == "compact"
     assert breakpoint_for_width(900) == "regular"
     assert breakpoint_for_width(1440) == "wide"
@@ -70,7 +70,7 @@ test "Dashboard exposes the five sections with responsive breakpoints and AA tok
     assert contrast_ratio(dark.accent, dark.surface) >= 4.5
     assert contrast_ratio(dark.on_accent, dark.accent) >= 4.5
     let view = render(state, 1440)
-    assert view.nav.len() == 5
+    assert view.nav.len() == 6
     assert view.section == "overview"
     assert !view.read_only
 }
@@ -772,4 +772,102 @@ test "Dashboard Usage does not mark small non-zero remaining capacity as Exhaust
     update(mut state, .ConfigReceived(move priv_cfg, 1100))
     assert state.budgets.is_none()
     assert !std.json.encode(state).contains("99.00")
+}
+
+test "Dashboard Access derives local HTTP and TLS endpoints, usable Routes, and unknown or redacted states" {
+    let state = connected_state()
+    update(mut state, .SelectSection(.Access))
+    let view = render(state, 1440)
+    let access = view.access ?? AccessView {}
+    assert access.loaded
+    assert !access.redacted
+    assert access.has_accounts
+    assert access.endpoint_status == "known"
+    assert access.inference_root_url == "http://127.0.0.1:8787"
+    assert access.inference_openai_url == "http://127.0.0.1:8787/v1"
+    assert access.route_count == 1
+    assert access.routes.len() == 1
+    assert access.routes[0].name == "default"
+    assert access.routes[0].provider_ids == ["acme"]
+    assert view.rows.any { row => row.kind == "stat" && row.value == "http://127.0.0.1:8787" }
+
+    // TLS enabled derives https:// truthfully.
+    let tls_cfg = sample_config()
+    tls_cfg.seq = 8
+    tls_cfg.gateway.port = 9443
+    tls_cfg.gateway.tls_enabled = true
+    update(mut state, .ConfigReceived(move tls_cfg, 1100))
+    let tls_access = render(state, 1440).access ?? AccessView {}
+    assert tls_access.endpoint_status == "known"
+    assert tls_access.inference_root_url == "https://127.0.0.1:9443"
+    assert tls_access.inference_openai_url == "https://127.0.0.1:9443/v1"
+
+    // Wildcard bind address cannot infer a public client address.
+    let wild_cfg = sample_config()
+    wild_cfg.seq = 9
+    wild_cfg.gateway.host = "0.0.0.0"
+    update(mut state, .ConfigReceived(move wild_cfg, 1200))
+    let wild_access = render(state, 1440).access ?? AccessView {}
+    assert wild_access.endpoint_status == "wildcard"
+    assert wild_access.inference_root_url.is_empty()
+    assert wild_access.inference_openai_url.is_empty()
+
+    // Privacy Mode marks endpoint redacted and withholds redacted Route names while preserving count.
+    let priv_cfg = sample_config()
+    priv_cfg.seq = 10
+    priv_cfg.gateway.privacy_mode = true
+    priv_cfg.gateway.host = "redacted"
+    priv_cfg.routes[0].name = "redacted"
+    update(mut state, .ConfigReceived(move priv_cfg, 1300))
+    let priv_access = render(state, 1440).access ?? AccessView {}
+    assert priv_access.redacted
+    assert priv_access.endpoint_status == "redacted"
+    assert priv_access.inference_root_url.is_empty()
+    assert priv_access.route_count == 1
+    assert priv_access.routes.is_empty()
+
+    // Remote Control Plane origin treats inference public address as unknown.
+    let remote = DashboardState.new()
+    update(mut remote, .SetGatewayOrigin("https://gateway.example:8443"))
+    update(mut remote, .ConnectionChanged(.Connected, 1000))
+    update(mut remote, .ConfigReceived(sample_config(), 1000))
+    update(mut remote, .SelectSection(.Access))
+    let remote_access = render(remote, 1440).access ?? AccessView {}
+    assert remote_access.endpoint_status == "remote_unknown"
+    assert remote_access.inference_root_url.is_empty()
+    assert remote_access.control_origin == "https://gateway.example:8443"
+}
+
+test "Dashboard Overview directs a configured Gateway with no observations to Access" {
+    let state = DashboardState.new()
+    update(mut state, .ConnectionChanged(.Connected, 1000))
+    let empty_snap = arahkan.quota.SnapshotV1 { seq: 7, generated_at_ms: 1000, active_profile: "balanced" }
+    update(mut state, .SnapshotReceived(empty_snap, 1000))
+
+    // Account configured but no Route -> directs to Routes.
+    let no_route_cfg = sample_config()
+    no_route_cfg.routes = []
+    update(mut state, .ConfigReceived(move no_route_cfg, 1000))
+    let route_step = render(state, 1440).rows.filter { row => row.kind == "setup" }
+    assert route_step.len() == 1
+    assert route_step[0].destination == "routes"
+
+    // Account and Route configured, still no observations (including Limit Feed Unknown defaults) -> directs to Access.
+    let ready_cfg = sample_config()
+    ready_cfg.seq = 8
+    update(mut state, .ConfigReceived(move ready_cfg, 1100))
+    let default_snap = arahkan.quota.SnapshotV1 {
+        seq: 8, generated_at_ms: 1100, active_profile: "balanced",
+        windows: [arahkan.quota.Window {
+            account_id: "alice", provider_id: "acme", metric: .Requests, kind: .Fixed,
+            limit_units: 100, remaining_units: 100, remaining_bps: 10_000,
+            source: .LimitFeedDefault, confidence: .Unknown,
+        }],
+    }
+    update(mut state, .SnapshotReceived(move default_snap, 1100))
+    let access_view = render(state, 1440)
+    let access_step = access_view.rows.filter { row => row.kind == "setup" }
+    assert access_step.len() == 1
+    assert access_step[0].destination == "access"
+    assert access_view.rows.any { row => row.kind == "meter" }
 }

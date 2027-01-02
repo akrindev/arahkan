@@ -1,0 +1,163 @@
+namespace arahkan.ui_shared
+
+@derive(Eq, Show, std.Json)
+pub struct AccessRouteOption {
+    pub name: str
+    pub strategy: str
+    pub target_count: u64 = 0
+    pub tier_pool_count: u64 = 0
+    pub provider_ids: Vec<str> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AccessView {
+    pub loaded: bool = false
+    pub redacted: bool = false
+    pub has_accounts: bool = false
+    pub endpoint_status: str = "unavailable"
+    pub inference_root_url: str = ""
+    pub inference_openai_url: str = ""
+    pub bind_host: str = ""
+    pub bind_port: u16 = 0
+    pub tls_enabled: bool = false
+    pub control_origin: str = ""
+    pub active_profile: str = ""
+    pub route_count: u64 = 0
+    pub routes: Vec<AccessRouteOption> = []
+}
+
+priv fn is_loopback_control_origin(origin: str) -> bool {
+    if origin.starts_with("http://") {
+        return arahkan.domain.is_loopback_authority(origin[7..])
+    }
+    if origin.starts_with("https://") {
+        return arahkan.domain.is_loopback_authority(origin[8..])
+    }
+    false
+}
+
+priv fn is_wildcard_bind_host(host: str) -> bool {
+    host == "0.0.0.0" || host == "::" || host == "[::]" || host == "*"
+}
+
+priv fn format_url_host(host: str) -> str {
+    if host.contains(":") && !host.starts_with("[") {
+        "[$host]"
+    } else {
+        host.clone()
+    }
+}
+
+priv fn route_provider_ids(
+    route: arahkan.domain.RouteView,
+    accounts: [arahkan.domain.MaskedAccountView],
+) -> Vec<str> {
+    let providers: Vec<str> = []
+    let seen = Set.new<str>()
+    for target in route.targets {
+        for account in accounts {
+            if account.id == target.account_id && !account.provider_id.is_empty()
+                && account.provider_id != arahkan.domain.PRIVACY_REDACTED_ID {
+                if seen.insert(account.provider_id.clone()) {
+                    providers.push(account.provider_id.clone())
+                }
+                break
+            }
+        }
+    }
+    providers
+}
+
+priv fn access_view(state: DashboardState) -> AccessView {
+    let result = AccessView {
+        redacted: usage_privacy_active(state),
+        control_origin: state.gateway_origin.clone(),
+        active_profile: state.active_profile.clone(),
+    }
+    let .Some(config) = state.config else { return result }
+    result.loaded = true
+    result.redacted = result.redacted || config.gateway.privacy_mode
+    result.has_accounts = !config.accounts.is_empty()
+    result.bind_port = config.gateway.port
+    result.tls_enabled = config.gateway.tls_enabled
+    result.route_count = config.routes.len()
+
+    let trimmed_host = config.gateway.host.trim()
+    let host_redacted = result.redacted || trimmed_host == arahkan.domain.PRIVACY_REDACTED_ID
+    if host_redacted {
+        result.endpoint_status = "redacted"
+    } else {
+        result.bind_host = trimmed_host.clone()
+        if trimmed_host.is_empty() || config.gateway.port == 0 {
+            result.endpoint_status = "unknown"
+        } else if is_wildcard_bind_host(trimmed_host) {
+            result.endpoint_status = "wildcard"
+        } else if !state.gateway_origin.is_empty() && !is_loopback_control_origin(state.gateway_origin) {
+            result.endpoint_status = "remote_unknown"
+        } else {
+            let scheme = if config.gateway.tls_enabled { "https" } else { "http" }
+            let host = format_url_host(trimmed_host)
+            let root = "$scheme://$host:${config.gateway.port}"
+            result.endpoint_status = "known"
+            result.inference_root_url = root.clone()
+            result.inference_openai_url = "$root/v1"
+        }
+    }
+
+    if !result.redacted {
+        for route in config.routes {
+            if route.name.trim_view().is_empty() || route.name == arahkan.domain.PRIVACY_REDACTED_ID {
+                continue
+            }
+            result.routes.push(AccessRouteOption {
+                name: route.name.clone(),
+                strategy: route.strategy.clone(),
+                target_count: route.targets.len(),
+                tier_pool_count: route.tier_pools.len(),
+                provider_ids: route_provider_ids(route, config.accounts.view_of()),
+            })
+        }
+    }
+    result
+}
+
+priv fn access_rows(details: AccessView) -> Vec<ViewRow> {
+    let rows: Vec<ViewRow> = []
+    if !details.loaded {
+        rows.push(row("empty", "Gateway configuration not loaded", "Connect to a Gateway to view client setup details."))
+        return rows
+    }
+    let endpoint_value = match details.endpoint_status {
+        "known" => details.inference_root_url.clone()
+        "wildcard" => "Enter client-reachable address (bound to ${details.bind_host}:${details.bind_port})"
+        "redacted" => "Redacted in Privacy Mode"
+        "remote_unknown" => "Enter client-reachable address for this remote Gateway"
+        _ => "Unknown inference address"
+    }
+    rows.push(ViewRow {
+        kind: "stat",
+        label: "Inference endpoint",
+        value: endpoint_value,
+        detail: if details.endpoint_status == "known" {
+            "OpenAI-compatible base URL: ${details.inference_openai_url}"
+        } else {
+            "Control Plane origin and inference endpoint are separate listeners."
+        },
+    })
+    if details.redacted {
+        rows.push(row("privacy", "Routes", "Route names are hidden while Privacy Mode is active."))
+    } else if details.routes.is_empty() {
+        rows.push(row(
+            "empty",
+            "No Routes configured",
+            "Add a [[routes]] entry in arahkan.toml and restart the Gateway so clients have a Route name to call.",
+        ))
+    } else {
+        let names = details.routes.map { entry => entry.name.clone() }
+        rows.push(row("stat", "Available Routes", std.text.join(names, ", ")))
+    }
+    rows.push(admin_note(
+        "This pairing session can read setup details. Client API Key listing, creation, editing, and revocation require an admin bearer token on the Control Plane.",
+    ))
+    rows
+}

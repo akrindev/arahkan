@@ -58,7 +58,7 @@ pub fn draw_desktop(
 ) {
     let view = arahkan.ui_shared.render(state.controller.dashboard, state.controller.config.desktop.dashboard_width)
     v.col("root", ui.Box { gap: 12.0, pad: ui.Insets.all(16.0), h: .Fill }) { mut v =>
-        // Top navigation bar spanning the five shared Dashboard sections.
+        // Top navigation bar spanning the six shared Dashboard sections.
         v.row("nav", ui.Box { gap: 8.0 }) { mut v =>
             for section in arahkan.ui_shared.all_sections() {
                 let id = section.id()

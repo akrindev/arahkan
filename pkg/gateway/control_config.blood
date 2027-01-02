@@ -33,6 +33,7 @@ priv fn control_config_response(path: str, view: ControlStateView) -> http.Outco
                 privacy_mode: config.privacy_mode, raw_retention_days: config.raw_retention_days,
                 cors_allow_origins: if config.privacy_mode { [] } else { config.control_plane.cors_allow_origins.clone() },
                 allow_private_network: config.control_plane.allow_private_network,
+                tls_enabled: config.tls_cert_path.is_some() && config.tls_key_path.is_some(),
             },
             budgets: arahkan.domain.budgets_view(config),
             providers: config.providers.map { provider => arahkan.domain.mask_provider_view(provider, config.privacy_mode) },

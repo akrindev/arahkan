@@ -304,6 +304,7 @@ pub struct MaskedGatewaySettingsView {
     pub raw_retention_days: u32
     pub cors_allow_origins: Vec<str> = []
     pub allow_private_network: bool = false
+    pub tls_enabled: bool = false
 }
 
 @derive(Eq, Show, std.Json)

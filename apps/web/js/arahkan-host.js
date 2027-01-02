@@ -5,8 +5,10 @@
 // by re-instantiating the module from the cached state without dropping SSE.
 
 import {
+  CONNECT_TOOLS,
   SessionCustody,
   SseConnection,
+  buildConnectCommands,
   classifyAccountToggleResponse,
   computeElapsedWindowPct,
   describeRouteActivity,
@@ -14,10 +16,12 @@ import {
   indexRouteChoices,
   isAllowedGatewayOrigin,
   mergeReadFailures,
+  normalizeInferenceAddress,
   parseRowAction,
   preserveRowOrder,
   readPairingLink,
   requestPairingSession,
+  resolveAccessEndpoint,
 } from "./dashboard-session.js";
 
 export const ABI_VERSION = 1;
@@ -70,6 +74,14 @@ let routeActivityClock;
 const pendingAccountToggles = new Map();
 const accountErrors = new Map();
 const expandedAccounts = new Set();
+let accessManualAddress = "";
+let accessManualRoute = "";
+let accessSelectedRoute = "";
+let accessSelectedTool = CONNECT_TOOLS[0].slug;
+let accessEditAddressOpen = false;
+let accessAddressError = "";
+let accessCopyStatusText = "";
+const copyResetTimers = new WeakMap();
 
 const $ = (id) => document.getElementById(id);
 
@@ -753,6 +765,12 @@ function resetPairing(status) {
   pendingAccountToggles.clear();
   accountErrors.clear();
   expandedAccounts.clear();
+  accessManualAddress = "";
+  accessManualRoute = "";
+  accessSelectedRoute = "";
+  accessEditAddressOpen = false;
+  accessAddressError = "";
+  accessCopyStatusText = "";
   $("pair-code").value = "";
   $("remember").checked = false;
 }
@@ -808,7 +826,10 @@ const ICONS = {
   providers: "M4 5h16v5H4z M4 14h16v5H4z M8 7.5h1 M8 16.5h1",
   routes: "M5 5h4v4H5z M15 5h4v4h-4z M10 16h4v4h-4z M7 9v3h10V9 M12 12v4",
   usage: "M4 18h16 M6 15v-4 M12 15V5 M18 15V8",
+  access: "M8 11a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z M11 12l8-8 2 2 M16 7l2 2",
   settings: "M4 8h6m4 0h6M4 16h10m4 0h2M10 5v6M14 13v6",
+  copy: "M9 9h10v10H9z M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1",
+  terminal: "M4 5h16v14H4z M8 10l3 2.5L8 15 M13 15h3",
   connected: "M5 12l4 4L19 6",
   waiting: "M12 7v5l3 2 M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18Z",
   offline: "M12 7v6 M12 17h.01 M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18Z",
@@ -888,13 +909,14 @@ function providerMark(id) {
 }
 
 const SECTION_LABELS = {
-  overview: "Overview", providers: "Providers", routes: "Routes", usage: "Usage", settings: "Settings",
+  overview: "Overview", providers: "Providers", routes: "Routes", usage: "Usage", access: "Access", settings: "Settings",
 };
 const SECTION_DESCRIPTIONS = {
   overview: "",
   providers: "Manage Upstream Accounts and inspect Provider configuration.",
   routes: "Switch the active Route Profile or inspect configured Routes.",
   usage: "Quota Windows by period and unit alongside monthly budget thresholds and warnings.",
+  access: "Copy the inference endpoint and a usable Route name, then configure a client from your terminal.",
   settings: "",
 };
 const GROUPS = {
@@ -1217,7 +1239,10 @@ function renderAttention(node, row) {
   }
   node.dataset.kind = row.kind;
   node.dataset.priority = String(row.first);
-  updateMark(node.firstChild, row.provider_id, ATTENTION_ICONS[row.kind]);
+  const setupIcon = row.kind === "setup" && Object.hasOwn(ICONS, row.destination)
+    ? row.destination
+    : ATTENTION_ICONS[row.kind];
+  updateMark(node.firstChild, row.provider_id, setupIcon);
   updateText(node.querySelector("strong"), row.label);
   updateText(node.querySelector("p"), [row.provider_id && (providerIdentity(row.provider_id)?.[0] ?? row.provider_id),
     row.detail, row.value, row.status].filter(Boolean).join(" · "), true);
@@ -1349,8 +1374,8 @@ function renderOverview() {
   if (title.lastChild.textContent !== heading) {
     title.replaceChildren(icon(setup ? "providers" : "offline"), heading);
   }
-  $("quota-ledger").hidden = setup;
   const quotas = view.rows.filter((row) => row.kind === "meter");
+  $("quota-ledger").hidden = setup && !quotas.length;
   $("quota-columns").hidden = !quotas.length;
   $("quota-legend").hidden = !quotas.some((row) => row.remaining_bps != null);
   reconcileOverview($("quota-rows"), quotas, renderQuota);
@@ -2393,6 +2418,373 @@ function renderUsageSection() {
   $("usage-legend-pace").hidden = !anyPace;
 }
 
+function setCopyButtonState(button, copied, idleLabel) {
+  const glyph = copied ? "connected" : "copy";
+  const label = copied ? "Copied" : idleLabel;
+  if (!button.firstChild || button.dataset.glyph !== glyph) {
+    button.dataset.glyph = glyph;
+    button.replaceChildren(icon(glyph), el("span", null, label));
+  } else {
+    updateText(button.lastChild, label);
+  }
+  button.dataset.copied = String(copied);
+}
+
+async function copyAccessValue(text, description, button, idleLabel) {
+  if (!text) return;
+  let copied = false;
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      copied = true;
+    } catch { /* fall back to execCommand copy below */ }
+  }
+  if (!copied) {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    area.style.pointerEvents = "none";
+    document.body.append(area);
+    const active = document.activeElement;
+    try {
+      area.select();
+      copied = document.execCommand("copy");
+    } catch {
+      copied = false;
+    } finally {
+      area.remove();
+      if (active instanceof HTMLElement) active.focus({ preventScroll: true });
+    }
+  }
+  if (!copied) {
+    accessCopyStatusText = `Could not copy ${description} automatically. Select the value and copy it manually.`;
+    const status = $("access-copy-status");
+    status.dataset.tone = "warning";
+    updateText(status, accessCopyStatusText);
+    status.hidden = false;
+    return;
+  }
+  const previousTimer = copyResetTimers.get(button);
+  if (previousTimer) clearTimeout(previousTimer);
+  setCopyButtonState(button, true, idleLabel);
+  accessCopyStatusText = `Copied ${description}.`;
+  const status = $("access-copy-status");
+  status.dataset.tone = "ready";
+  updateText(status, accessCopyStatusText, true);
+  status.hidden = false;
+  copyResetTimers.set(button, setTimeout(() => {
+    setCopyButtonState(button, false, idleLabel);
+  }, 2000));
+}
+
+function accessAddressPromptText(access, baseStatus, controlOrigin) {
+  if (baseStatus === "redacted") {
+    return "Privacy Mode redacts the Gateway bind host. Enter the inference address reachable from your client to copy endpoints and CLI commands.";
+  }
+  if (baseStatus === "wildcard") {
+    const bind = access.bind_host && access.bind_port ? `${access.bind_host}:${access.bind_port}` : "all interfaces";
+    return `This Gateway binds ${bind}, so a client-facing address cannot be inferred. Enter the hostname or IP address your client can reach.`;
+  }
+  if (baseStatus === "remote_unknown") {
+    return `Connected through remote Control Plane ${controlOrigin}. The inference endpoint is separate and cannot be inferred; enter the address reachable by your client.`;
+  }
+  if (baseStatus === "known") {
+    return "Override the detected inference endpoint if clients reach this Gateway through a reverse proxy, tunnel, or different hostname.";
+  }
+  return "The Gateway did not report a reachable inference address. Enter the http:// or https:// address your client can reach.";
+}
+
+function renderAccessSection() {
+  const active = view.section === "access" && view.last_sync_ms > 0;
+  const content = $("access-content");
+  content.hidden = !active;
+  if (!active) return;
+
+  const access = view.access ?? { loaded: false, redacted: false, has_accounts: false, endpoint_status: "unavailable", routes: [], route_count: 0 };
+  const controlOrigin = session.origin || location.origin;
+  const endpoint = resolveAccessEndpoint(access, controlOrigin, accessManualAddress);
+  const configFailed = !access.loaded || readFailures.config;
+  const stale = !synchronized && view.last_sync_ms > 0;
+
+  const noticeParts = [];
+  if (!access.loaded) {
+    noticeParts.push("Gateway configuration could not be loaded. Retry reads to inspect the inference endpoint and configured Routes.");
+  } else if (readFailures.config) {
+    noticeParts.push("Gateway configuration could not be refreshed. Showing the last known client setup details.");
+  }
+  if (stale) noticeParts.push("Snapshot stale. Setup values reflect the last synchronized Gateway configuration.");
+  if (access.redacted) {
+    noticeParts.push("Privacy Mode active. Bind host and Route names are redacted until you enter values reachable by your client.");
+  }
+  const noticeText = noticeParts.join(" ");
+  const retryBtn = $("access-retry");
+  if (!configFailed && document.activeElement === retryBtn) $("section-title").focus();
+  $("access-notice").hidden = !noticeText;
+  const noticeEl = $("access-notice-text");
+  const noticeGlyph = configFailed || stale ? "offline" : "lock";
+  if (noticeText) {
+    if (noticeEl.dataset.glyph !== noticeGlyph) {
+      noticeEl.dataset.glyph = noticeGlyph;
+      noticeEl.replaceChildren(icon(noticeGlyph), el("span", null, noticeText));
+    } else {
+      updateText(noticeEl.lastChild, noticeText);
+    }
+  } else {
+    noticeEl.replaceChildren();
+    delete noticeEl.dataset.glyph;
+  }
+  retryBtn.hidden = !configFailed || !session.token;
+
+  const metaParts = [];
+  if (endpoint.status === "manual") {
+    metaParts.push("Custom address");
+  } else if (endpoint.status === "known") {
+    metaParts.push(access.tls_enabled ? "HTTPS · TLS enabled" : "HTTP · loopback");
+  } else if (access.loaded) {
+    metaParts.push("Address required");
+  }
+  if (access.loaded) {
+    if (access.redacted && access.route_count > 0) metaParts.push(`${access.route_count} redacted ${access.route_count === 1 ? "Route" : "Routes"}`);
+    else metaParts.push(`${access.route_count} ${access.route_count === 1 ? "Route" : "Routes"}`);
+  }
+  updateText($("access-endpoint-meta"), metaParts.join(" · "));
+
+  const showAddressBox = access.loaded && (endpoint.needsManual || accessEditAddressOpen);
+  $("access-address-box").hidden = !showAddressBox;
+  if (showAddressBox) {
+    const promptEl = $("access-address-prompt");
+    const promptGlyph = endpoint.needsManual ? "offline" : "access";
+    const promptText = accessAddressPromptText(access, endpoint.baseStatus, controlOrigin);
+    if (promptEl.dataset.glyph !== promptGlyph) {
+      promptEl.dataset.glyph = promptGlyph;
+      promptEl.replaceChildren(icon(promptGlyph), el("span", null, promptText));
+    } else {
+      updateText(promptEl.lastChild, promptText);
+    }
+    const addrInput = $("access-address-input");
+    if (document.activeElement !== addrInput && !accessAddressError) {
+      addrInput.value = accessManualAddress || endpoint.rootUrl || "";
+    }
+    addrInput.setAttribute("aria-invalid", String(Boolean(accessAddressError)));
+    setNotice("access-address-error", accessAddressError);
+    const clearBtn = $("access-address-clear");
+    clearBtn.hidden = !accessManualAddress && !accessEditAddressOpen;
+    updateText(clearBtn, accessManualAddress && endpoint.baseStatus === "known" ? "Use Gateway address"
+      : accessManualAddress ? "Clear address" : "Cancel");
+  } else {
+    setNotice("access-address-error", "");
+  }
+
+  const cleartextEl = $("access-cleartext-warning");
+  cleartextEl.hidden = !endpoint.cleartextRemote;
+  if (endpoint.cleartextRemote) {
+    const warnText = "This address uses plain http:// on a non-loopback host. arahkan connect refuses tokens over non-loopback http://; use https:// for remote Gateways.";
+    if (!cleartextEl.firstChild) cleartextEl.replaceChildren(icon("offline"), el("span", null, warnText));
+    else updateText(cleartextEl.lastChild, warnText);
+  }
+
+  const hasEndpoint = Boolean(endpoint.rootUrl);
+  updateText($("access-root-value"), hasEndpoint ? endpoint.rootUrl : "Enter a client-reachable address above");
+  $("access-root-value").dataset.empty = String(!hasEndpoint);
+  updateText(
+    $("access-root-hint"),
+    endpoint.status === "manual"
+      ? "Using your entered client-reachable address. Pass this URL to arahkan connect --base-url or Anthropic-compatible clients."
+      : hasEndpoint
+        ? "Root inference listener derived from Gateway configuration. Pass to arahkan connect --base-url or Anthropic-compatible clients."
+        : "Inference endpoint could not be derived automatically from the current Gateway address.",
+  );
+
+  const editAddrBtn = $("access-edit-address");
+  editAddrBtn.hidden = !access.loaded || endpoint.needsManual || accessEditAddressOpen;
+  updateText(editAddrBtn, accessManualAddress ? "Change address" : "Use custom address");
+
+  const copyRootBtn = $("access-copy-root");
+  copyRootBtn.disabled = !hasEndpoint;
+  copyRootBtn.dataset.copyValue = endpoint.rootUrl;
+  if (copyRootBtn.dataset.copied !== "true") setCopyButtonState(copyRootBtn, false, "Copy endpoint");
+
+  updateText($("access-openai-value"), hasEndpoint ? endpoint.openaiUrl : "Available once an inference address is set");
+  $("access-openai-value").dataset.empty = String(!hasEndpoint);
+  const copyOpenAiBtn = $("access-copy-openai");
+  copyOpenAiBtn.disabled = !hasEndpoint;
+  copyOpenAiBtn.dataset.copyValue = endpoint.openaiUrl;
+  if (copyOpenAiBtn.dataset.copied !== "true") setCopyButtonState(copyOpenAiBtn, false, "Copy /v1 URL");
+
+  updateText($("access-control-origin"), controlOrigin);
+
+  // Route selection, redacted manual Route input, or empty-Route guidance
+  const routes = access.routes ?? [];
+  const routeSelect = $("access-route-select");
+  const hasRoutes = routes.length > 0;
+  const redactedWithRoutes = access.loaded && access.redacted && access.route_count > 0;
+  const noRoutes = access.loaded && access.route_count === 0;
+
+  let chosenRoute = "";
+  let chosenRouteObj = null;
+  if (hasRoutes) {
+    if (!routes.some((entry) => entry.name === accessSelectedRoute)) {
+      accessSelectedRoute = routes[0].name;
+    }
+    chosenRoute = accessSelectedRoute;
+    chosenRouteObj = routes.find((entry) => entry.name === chosenRoute) ?? routes[0];
+    reconcile(routeSelect, routes, (entry) => entry.name, (node, entry) => {
+      if (!node) node = el("option");
+      updateText(node, entry.name);
+      if (node.value !== entry.name) node.value = entry.name;
+      return node;
+    });
+    if (routeSelect.value !== chosenRoute) routeSelect.value = chosenRoute;
+  } else if (redactedWithRoutes) {
+    chosenRoute = accessManualRoute.trim();
+  }
+
+  $("access-route-picker").hidden = routes.length <= 1;
+  $("access-route-single").hidden = routes.length !== 1;
+  if (routes.length === 1) updateText($("access-route-single"), chosenRoute);
+
+  $("access-route-manual-wrap").hidden = !redactedWithRoutes;
+  if (redactedWithRoutes) {
+    const manualInput = $("access-route-manual");
+    if (document.activeElement !== manualInput && manualInput.value !== accessManualRoute) {
+      manualInput.value = accessManualRoute;
+    }
+  }
+
+  const routeMeta = $("access-route-meta");
+  routeMeta.hidden = !chosenRouteObj && !redactedWithRoutes;
+  if (chosenRouteObj) {
+    const metaNodes = [];
+    for (const providerId of chosenRouteObj.provider_ids ?? []) {
+      const chip = el("span", "access-provider-chip");
+      chip.append(providerMark(providerId), el("span", null, providerIdentity(providerId)?.[0] ?? providerId));
+      metaNodes.push(chip);
+    }
+    const strategyLabel = ROUTE_STRATEGIES[chosenRouteObj.strategy]?.[0] ?? chosenRouteObj.strategy;
+    const summaryParts = [strategyLabel];
+    if (chosenRouteObj.target_count > 0) {
+      summaryParts.push(`${chosenRouteObj.target_count} ${chosenRouteObj.target_count === 1 ? "Target" : "Targets"}`);
+    }
+    if (chosenRouteObj.tier_pool_count > 0) {
+      summaryParts.push(`${chosenRouteObj.tier_pool_count} ${chosenRouteObj.tier_pool_count === 1 ? "Tier Pool" : "Tier Pools"}`);
+    }
+    metaNodes.push(el("span", "muted", summaryParts.join(" · ")));
+    routeMeta.replaceChildren(...metaNodes);
+  } else if (redactedWithRoutes) {
+    routeMeta.replaceChildren(el(
+      "span",
+      "muted",
+      `${access.route_count} configured ${access.route_count === 1 ? "Route is" : "Routes are"} hidden in Privacy Mode.`,
+    ));
+  }
+
+  $("access-route-empty").hidden = !noRoutes;
+  if (noRoutes) {
+    updateText(
+      $("access-route-empty-title"),
+      access.has_accounts ? "No Routes configured on this Gateway" : "No Upstream Accounts or Routes configured",
+    );
+    updateText(
+      $("access-route-empty-body"),
+      access.has_accounts
+        ? "Clients send requests to a Route name. Add a [[routes]] entry in arahkan.toml referencing an Upstream Account or Tier Pool, then restart the Gateway."
+        : "Add a Provider, an [[accounts]] entry, and a [[routes]] entry in arahkan.toml, then restart the Gateway before connecting a client.",
+    );
+    $("access-link-providers").hidden = access.has_accounts;
+  }
+
+  $("access-route-actions").hidden = noRoutes;
+  const copyRouteBtn = $("access-copy-route");
+  copyRouteBtn.disabled = !chosenRoute;
+  copyRouteBtn.dataset.copyValue = chosenRoute;
+  if (copyRouteBtn.dataset.copied !== "true") setCopyButtonState(copyRouteBtn, false, "Copy Route");
+
+  const statusEl = $("access-copy-status");
+  statusEl.hidden = !accessCopyStatusText;
+  if (accessCopyStatusText) updateText(statusEl, accessCopyStatusText);
+
+  // Terminal CLI setup commands
+  const toolSelect = $("access-tool-select");
+  if (!toolSelect.children.length) {
+    for (const tool of CONNECT_TOOLS) {
+      const opt = el("option", null, `${tool.name} (${tool.slug})`);
+      opt.value = tool.slug;
+      toolSelect.append(opt);
+    }
+  }
+  if (toolSelect.value !== accessSelectedTool) toolSelect.value = accessSelectedTool;
+
+  const cli = buildConnectCommands({
+    toolSlug: accessSelectedTool,
+    route: chosenRoute,
+    baseUrl: endpoint.rootUrl,
+  });
+  updateText(
+    $("access-tool-note"),
+    cli.tool.mode === "ui-only"
+      ? `${cli.tool.targetHint} · prints UI steps and modifies no local files.`
+      : `Target file: ${cli.tool.targetHint} · saves a backup before writing.`,
+  );
+
+  const blockedEl = $("access-cli-blocked");
+  blockedEl.hidden = cli.ready;
+  if (!cli.ready) {
+    const blockedMsg = cli.missing === "both"
+      ? (noRoutes
+        ? "Configure a Route on this Gateway and enter a client-reachable address above to generate --print-only and apply commands."
+        : "Enter a client-reachable inference address and Route name above to generate --print-only and apply commands.")
+      : cli.missing === "address"
+        ? "Enter a client-reachable inference address above to generate --print-only and apply commands."
+        : (noRoutes
+          ? "Configure at least one Route in arahkan.toml so arahkan connect has a --route value to target."
+          : "Enter a known Route name above to generate --print-only and apply commands.");
+    if (!blockedEl.firstChild) blockedEl.replaceChildren(icon("offline"), el("span", null, blockedMsg));
+    else updateText(blockedEl.lastChild, blockedMsg);
+  }
+
+  $("access-cmd-preview-row").hidden = !cli.ready;
+  $("access-cmd-apply-row").hidden = !cli.ready;
+  if (cli.ready) {
+    updateText($("access-cmd-preview"), cli.preview);
+    const copyPreviewBtn = $("access-copy-preview");
+    copyPreviewBtn.dataset.copyValue = cli.preview;
+    if (copyPreviewBtn.dataset.copied !== "true") setCopyButtonState(copyPreviewBtn, false, "Copy preview");
+
+    updateText($("access-cmd-apply"), cli.apply);
+    updateText(
+      $("access-cmd-apply-note"),
+      cli.tool.mode === "ui-only"
+        ? "Prints step-by-step Settings UI values for this tool without modifying any file on disk."
+        : "Updates the tool configuration in place and stores a restore backup under Arahkan's backup directory.",
+    );
+    const copyApplyBtn = $("access-copy-apply");
+    copyApplyBtn.dataset.copyValue = cli.apply;
+    if (copyApplyBtn.dataset.copied !== "true") setCopyButtonState(copyApplyBtn, false, "Copy apply");
+  }
+
+  updateText(
+    $("access-cmd-restore-label"),
+    cli.ready ? "3. Restore previous configuration" : "Restore previous configuration",
+  );
+  updateText($("access-cmd-restore"), cli.restore);
+  updateText(
+    $("access-cmd-restore-note"),
+    cli.tool.mode === "ui-only"
+      ? "Prints instructions for disconnecting this tool in its Settings UI (no files were modified)."
+      : "Restores the most recent backup (or removes a file created by connect). Do not combine --restore with --route, --base-url, or --print-only.",
+  );
+  const copyRestoreBtn = $("access-copy-restore");
+  copyRestoreBtn.dataset.copyValue = cli.restore;
+  if (copyRestoreBtn.dataset.copied !== "true") setCopyButtonState(copyRestoreBtn, false, "Copy restore");
+
+  updateText($("access-cmd-list"), cli.list);
+  const copyListBtn = $("access-copy-list");
+  copyListBtn.dataset.copyValue = cli.list;
+  if (copyListBtn.dataset.copied !== "true") setCopyButtonState(copyListBtn, false, "Copy list");
+}
+
 const syncTimeFormat = new Intl.DateTimeFormat(undefined, { timeStyle: "medium" });
 
 function renderGateway() {
@@ -2481,8 +2873,14 @@ function renderNavigation() {
 async function selectSection(focus = false) {
   const id = location.hash.startsWith("#routes/") ? "routes" : location.hash.slice(1);
   const section = view.nav.find((item) => item.id === id)?.id ?? "overview";
-  if (section !== view.section) await push({ type: "select_section", id: section });
-  else if (section === "routes") renderRoutesSection();
+  if (section !== view.section) {
+    if (view.section === "access") {
+      accessCopyStatusText = "";
+      accessEditAddressOpen = false;
+      accessAddressError = "";
+    }
+    await push({ type: "select_section", id: section });
+  } else if (section === "routes") renderRoutesSection();
   if (focus) {
     $("section-title").focus({ preventScroll: true });
     window.scrollTo(0, 0);
@@ -2563,7 +2961,8 @@ function render() {
   renderProvidersSection();
   renderRoutesSection();
   renderUsageSection();
-  $("rows").hidden = ["overview", "providers", "routes", "usage"].some((id) => !$(id + "-content").hidden);
+  renderAccessSection();
+  $("rows").hidden = ["overview", "providers", "routes", "usage", "access"].some((id) => !$(id + "-content").hidden);
   if (dashboard && !$("rows").hidden) renderContent();
   renderProviders();
   renderGateway();
@@ -2597,6 +2996,80 @@ async function boot() {
   $("quota-title").prepend(icon("quota"));
   $("usage-budgets-title").prepend(icon("budget"));
   $("usage-windows-title").prepend(icon("quota"));
+  $("access-endpoint-title").prepend(icon("access"));
+  $("access-cli-title").prepend(icon("terminal"));
+  $("access-permissions-title").prepend(icon("lock"));
+  $("access-retry").prepend(icon("retry"));
+  $("access-retry").addEventListener("click", reconnectNow);
+  $("access-edit-address").addEventListener("click", () => {
+    accessEditAddressOpen = true;
+    accessAddressError = "";
+    renderAccessSection();
+    $("access-address-input").focus();
+  });
+  $("access-address-input").addEventListener("input", () => {
+    if (!accessAddressError) return;
+    accessAddressError = "";
+    setNotice("access-address-error", "");
+    $("access-address-input").removeAttribute("aria-invalid");
+  });
+  $("access-address-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const raw = $("access-address-input").value;
+    const normalized = normalizeInferenceAddress(raw);
+    if (!normalized.ok) {
+      accessAddressError = normalized.error;
+      renderAccessSection();
+      $("access-address-input").focus();
+      return;
+    }
+    accessManualAddress = normalized.rootUrl;
+    accessEditAddressOpen = false;
+    accessAddressError = "";
+    accessCopyStatusText = `Inference endpoint set to ${normalized.rootUrl}.`;
+    renderAccessSection();
+    $("access-copy-root").focus();
+  });
+  $("access-address-clear").addEventListener("click", () => {
+    accessManualAddress = "";
+    accessEditAddressOpen = false;
+    accessAddressError = "";
+    accessCopyStatusText = "";
+    renderAccessSection();
+    if (!$("access-address-box").hidden) $("access-address-input").focus();
+    else if (!$("access-edit-address").hidden) $("access-edit-address").focus();
+    else $("section-title").focus();
+  });
+  $("access-route-select").addEventListener("change", ({ target }) => {
+    accessSelectedRoute = target.value;
+    renderAccessSection();
+  });
+  $("access-route-manual").addEventListener("input", ({ target }) => {
+    accessManualRoute = target.value;
+    renderAccessSection();
+  });
+  $("access-tool-select").addEventListener("change", ({ target }) => {
+    accessSelectedTool = target.value;
+    renderAccessSection();
+  });
+  for (const [id, description, idleLabel] of [
+    ["access-copy-root", "inference endpoint", "Copy endpoint"],
+    ["access-copy-openai", "OpenAI-compatible base URL", "Copy /v1 URL"],
+    ["access-copy-route", "Route name", "Copy Route"],
+    ["access-copy-preview", "print-only preview command", "Copy preview"],
+    ["access-copy-apply", "connect command", "Copy apply"],
+    ["access-copy-restore", "restore command", "Copy restore"],
+    ["access-copy-list", "tool list command", "Copy list"],
+  ]) {
+    const button = $(id);
+    setCopyButtonState(button, false, idleLabel);
+    button.addEventListener("click", () => {
+      if (button.disabled) return;
+      const value = button.dataset.copyValue || "";
+      const detail = id === "access-copy-route" && value ? `Route name ${value}` : description;
+      copyAccessValue(value, detail, button, idleLabel);
+    });
+  }
   $("route-profile-title").prepend(icon("switch_profile"));
   $("route-chain-title").prepend(icon("routes"));
   $("routes-retry").prepend(icon("retry"));

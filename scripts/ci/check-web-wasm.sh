@@ -102,7 +102,7 @@ const assert = require("node:assert");
     event: { type: "connection", state: "connected", now_ms: 1000 },
   });
   assert.strictEqual(pushed.view.section, "overview");
-  assert.strictEqual(pushed.view.nav.length, 5);
+  assert.strictEqual(pushed.view.nav.length, 6);
   const profiles = call("push_gateway_event", {
     state: pushed.state, width: 390,
     event: { type: "profile", profile_response: {

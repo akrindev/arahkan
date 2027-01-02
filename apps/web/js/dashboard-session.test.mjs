@@ -2,8 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  CONNECT_TOOLS,
+  buildConnectCommands,
   describeRouteActivity,
   indexRouteChoices,
+  normalizeInferenceAddress,
+  resolveAccessEndpoint,
   SessionCustody,
   SseConnection,
   classifyAccountToggleResponse,
@@ -400,4 +404,105 @@ test("mergeReadFailures updates targeted retry outcomes without losing other fai
 
   const snapOnlyFail = mergeReadFailures(afterBudgetRetry, { snapshot: true });
   assert.deepEqual(snapOnlyFail, { snapshot: true, budgets: false, config: false, profile: false });
+});
+
+test("normalizeInferenceAddress normalizes root and /v1 URLs and flags cleartext remote addresses", () => {
+  assert.deepEqual(normalizeInferenceAddress("http://127.0.0.1:8787/"), {
+    ok: true,
+    rootUrl: "http://127.0.0.1:8787",
+    openaiUrl: "http://127.0.0.1:8787/v1",
+    cleartextRemote: false,
+  });
+  assert.deepEqual(normalizeInferenceAddress("https://gateway.example:8787/v1/"), {
+    ok: true,
+    rootUrl: "https://gateway.example:8787",
+    openaiUrl: "https://gateway.example:8787/v1",
+    cleartextRemote: false,
+  });
+  const plainRemote = normalizeInferenceAddress("http://192.168.1.50:8787");
+  assert.equal(plainRemote.ok, true);
+  assert.equal(plainRemote.cleartextRemote, true);
+  for (const bad of ["", "ftp://gw:8787", "https://user:pass@gw:8787", "https://gw:8787?x=1", "https://gw:8787#h", "not a url"]) {
+    assert.equal(normalizeInferenceAddress(bad).ok, false, `expected invalid: ${bad}`);
+  }
+});
+
+test("resolveAccessEndpoint treats remote Control Plane origins as unknown public address and supports manual override", () => {
+  const localKnown = {
+    endpoint_status: "known",
+    inference_root_url: "http://127.0.0.1:8787",
+    inference_openai_url: "http://127.0.0.1:8787/v1",
+  };
+  assert.deepEqual(resolveAccessEndpoint(localKnown, "http://127.0.0.1:41234", ""), {
+    status: "known",
+    baseStatus: "known",
+    rootUrl: "http://127.0.0.1:8787",
+    openaiUrl: "http://127.0.0.1:8787/v1",
+    cleartextRemote: false,
+    needsManual: false,
+  });
+
+  // Same-origin remote Control Plane must not pretend loopback bind is reachable remotely.
+  const remoteSameOrigin = resolveAccessEndpoint(localKnown, "https://control.example:8443", "");
+  assert.equal(remoteSameOrigin.status, "remote_unknown");
+  assert.equal(remoteSameOrigin.needsManual, true);
+  assert.equal(remoteSameOrigin.rootUrl, "");
+
+  // Operator-entered address satisfies redacted/wildcard/remote states.
+  const manual = resolveAccessEndpoint(
+    { endpoint_status: "redacted", inference_root_url: "", inference_openai_url: "" },
+    "http://127.0.0.1:41234",
+    "https://infer.example/v1",
+  );
+  assert.equal(manual.status, "manual");
+  assert.equal(manual.baseStatus, "redacted");
+  assert.equal(manual.rootUrl, "https://infer.example");
+  assert.equal(manual.openaiUrl, "https://infer.example/v1");
+  assert.equal(manual.needsManual, false);
+});
+
+test("buildConnectCommands matches arahkan connect CLI flags for all 7 tools and quotes unsafe Route names", () => {
+  assert.deepEqual(
+    CONNECT_TOOLS.map((t) => t.slug),
+    ["claude-code", "codex", "aider", "cursor", "cline", "opencode", "zed"],
+  );
+  const ready = buildConnectCommands({
+    toolSlug: "claude-code",
+    route: "workbench",
+    baseUrl: "http://127.0.0.1:8787",
+  });
+  assert.equal(ready.ready, true);
+  assert.equal(ready.tool.mode, "file");
+  assert.equal(ready.list, "arahkan connect --list");
+  assert.equal(ready.preview, "arahkan connect claude-code --route workbench --base-url http://127.0.0.1:8787 --print-only");
+  assert.equal(ready.apply, "arahkan connect claude-code --route workbench --base-url http://127.0.0.1:8787");
+  assert.equal(ready.restore, "arahkan connect claude-code --restore");
+  assert.ok(!ready.restore.includes("--route"));
+  assert.ok(!ready.restore.includes("--base-url"));
+  assert.ok(!ready.restore.includes("--print-only"));
+
+  const quoted = buildConnectCommands({
+    toolSlug: "cursor",
+    route: "team route's",
+    baseUrl: "https://infer.example:8787",
+  });
+  assert.equal(quoted.tool.mode, "ui-only");
+  assert.equal(quoted.preview, "arahkan connect cursor --route 'team route'\\''s' --base-url https://infer.example:8787 --print-only");
+
+  const missingAddr = buildConnectCommands({ toolSlug: "codex", route: "workbench", baseUrl: "" });
+  assert.equal(missingAddr.ready, false);
+  assert.equal(missingAddr.missing, "address");
+  assert.equal(missingAddr.restore, "arahkan connect codex --restore");
+
+  const missingRoute = buildConnectCommands({ toolSlug: "codex", route: "", baseUrl: "http://127.0.0.1:8787" });
+  assert.equal(missingRoute.ready, false);
+  assert.equal(missingRoute.missing, "route");
+});
+
+test("A pairing link restores the Access destination", () => {
+  const destinations = ["overview", "providers", "routes", "usage", "access", "settings"];
+  assert.deepEqual(
+    readPairingLink("#pair=one-time&section=access", destinations),
+    { code: "one-time", destination: "#access" },
+  );
 });

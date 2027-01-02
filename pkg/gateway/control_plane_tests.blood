@@ -819,3 +819,49 @@ authorize_url = "https://issuer.example/authorize"
         assert upgrade_auth.json<arahkan.domain.ControlErrorResponse>()?.message.contains("non-loopback http://")
     }
 }
+
+@tag("native")
+test "Control Plane config reports inference TLS status without exposing certificate paths" {
+    let tls_cfg = arahkan.domain.parse_config(r#"
+[gateway]
+host = "127.0.0.1"
+port = 9443
+tls_cert_path = "/etc/arahkan/server-cert.pem"
+tls_key_path = "/etc/arahkan/server-key.pem"
+"#)?
+    let rt_tls = RouterRuntime.from_config(tls_cfg)
+    provide {
+        std.sys.Clock.Test, std.sys.MemFs, SecretStore.Memory(), UpstreamTransport.Memory(),
+        OAuthRuntime.Off, OAuthLogin.Off, arahkan.ledger.QuotaStore.Memory(),
+        WidgetSnapshotSink.Memory(), http.SseHub.None,
+        QuotaRuntime.Live(tls_cfg, move rt_tls, arahkan.quota.compiled_in_limit_feed()),
+        ControlCrypto.Memory("test"),
+        ControlPlane.Live(tls_cfg, "admin", "http://127.0.0.1:9443", .None, true, .None),
+        ControlExchange,
+    } {
+        let reply = http.call_exchange(http.TestReq.get("/api/v1/config").bearer("admin"))
+        assert reply.status == 200
+        let raw = reply.body_text()?
+        assert !raw.contains("server-cert.pem")
+        assert !raw.contains("server-key.pem")
+        let parsed = reply.json<arahkan.domain.MaskedConfigResponse>()?
+        assert parsed.gateway.tls_enabled
+    }
+
+    let plain_cfg = arahkan.domain.GatewayConfig.default()
+    let rt_plain = RouterRuntime.from_config(plain_cfg)
+    provide {
+        std.sys.Clock.Test, std.sys.MemFs, SecretStore.Memory(), UpstreamTransport.Memory(),
+        OAuthRuntime.Off, OAuthLogin.Off, arahkan.ledger.QuotaStore.Memory(),
+        WidgetSnapshotSink.Memory(), http.SseHub.None,
+        QuotaRuntime.Live(plain_cfg, move rt_plain, arahkan.quota.compiled_in_limit_feed()),
+        ControlCrypto.Memory("test"),
+        ControlPlane.Live(plain_cfg, "admin", "http://127.0.0.1:8787", .None, true, .None),
+        ControlExchange,
+    } {
+        let reply = http.call_exchange(http.TestReq.get("/api/v1/config").bearer("admin"))
+        assert reply.status == 200
+        let parsed = reply.json<arahkan.domain.MaskedConfigResponse>()?
+        assert !parsed.gateway.tls_enabled
+    }
+}
