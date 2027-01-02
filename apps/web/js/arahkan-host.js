@@ -51,6 +51,7 @@ let overviewReadFailures = [];
 let pairingStatus = "idle";
 let retryCode = "";
 let focusAfterPairing = false;
+let privacyPending = false;
 
 const $ = (id) => document.getElementById(id);
 
@@ -193,6 +194,12 @@ async function executeCommand(command) {
   if (command.kind === "sign_out") return lock(true);
   if (!session.token || !synchronized) return;
   const ticket = session.ticket();
+  const privacy = command.kind === "enable_privacy_mode";
+  if (privacy) {
+    if (privacyPending) return;
+    privacyPending = true;
+    render();
+  }
   const messages = {
     switch_profile: ["switch the Route Profile", "Route Profile switched."],
     toggle_account: ["change the Upstream Account", "Upstream Account updated."],
@@ -204,18 +211,33 @@ async function executeCommand(command) {
     const response = await api(command.path, {
       method: command.method,
       body: command.body || undefined,
+      signal: privacy ? AbortSignal.timeout(10_000) : undefined,
     });
     if (!session.isCurrent(ticket)) return;
     if (!response.ok) {
       showBanner(`Could not ${action}. The Gateway returned HTTP ${response.status}.`);
       return;
     }
+    if (privacy) {
+      const config = await response.json();
+      if (!session.isCurrent(ticket)) return;
+      if (config?.gateway?.privacy_mode !== true || !Number.isSafeInteger(config.seq)) {
+        throw new Error("Privacy Mode confirmation missing");
+      }
+      await push({ type: "config", config, now_ms: Date.now() });
+      if (!session.isCurrent(ticket)) return;
+    }
     await refreshState();
     if (session.isCurrent(ticket)) showFeedback(success);
   } catch {
     if (session.isCurrent(ticket)) {
       reconnectNow();
-      showBanner("The Gateway connection dropped before confirming the change.");
+      showBanner("The Dashboard could not confirm the change with the Gateway.");
+    }
+  } finally {
+    if (privacy && session.isCurrent(ticket)) {
+      privacyPending = false;
+      render();
     }
   }
 }
@@ -311,7 +333,7 @@ async function runEvents(signal) {
       const retained = view.last_sync_ms > 0;
       session.lock();
       resetConnection();
-      pairingStatus = "reauth";
+      resetPairing("reauth");
       await push({ type: "connection", state: retained ? "disconnected_stale" : "locked" });
       return;
     }
@@ -440,8 +462,9 @@ async function exchangePairingCode(code, focus = false) {
   session.adopt(reply.token, ticket.origin, remember);
   focusAfterPairing = focus && ($("pair-form").contains(document.activeElement) ||
     document.activeElement === document.body);
+  const adoptedTicket = session.ticket();
   await push({ type: "start_session" });
-  connectEvents();
+  if (session.isCurrent(adoptedTicket)) connectEvents();
 }
 
 function resetConnection() {
@@ -455,6 +478,15 @@ function resetConnection() {
   eventsConnection.stop();
 }
 
+function resetPairing(status) {
+  pairingStatus = status;
+  retryCode = "";
+  focusAfterPairing = false;
+  privacyPending = false;
+  $("pair-code").value = "";
+  $("remember").checked = false;
+}
+
 async function lock(signOut) {
   const revokeToken = signOut ? session.token : null;
   const revokeOrigin = session.origin;
@@ -464,6 +496,7 @@ async function lock(signOut) {
     const timer = setTimeout(() => controller.abort(), 5_000);
     logout = fetch(`${revokeOrigin}/api/v1/auth/logout`, {
       method: "POST",
+      redirect: "error",
       headers: { Authorization: `Bearer ${revokeToken}` },
       signal: controller.signal,
     })
@@ -474,22 +507,24 @@ async function lock(signOut) {
   // memory, and invalidates every in-flight request from this session.
   session.lock();
   resetConnection();
-  pairingStatus = "idle";
-  retryCode = "";
-  focusAfterPairing = false;
+  resetPairing("locked");
   const lockedTicket = session.ticket();
   if (view?.connection !== "locked") {
     await push({ type: "lock" });
   } else {
     render();
   }
+  if (!session.isCurrent(lockedTicket)) return;
+  $("pair-code").focus();
   if (logout) {
+    showFeedback("Signed out in this tab. Waiting for the Gateway to confirm revocation.");
     const response = await logout;
     if (session.isCurrent(lockedTicket)) {
-      if (response && (response.status === 204 || response.ok)) {
+      if (response?.status === 204) {
         showFeedback("Signed out. Session revoked on the Gateway.");
       } else {
-        showBanner("Signed out locally, but the Gateway could not confirm session revocation.");
+        showFeedback("");
+        showBanner("Signed out in this tab. Session revocation on the Gateway remains unconfirmed.");
       }
     }
   }
@@ -587,16 +622,17 @@ const SECTION_DESCRIPTIONS = {
   providers: "Manage Upstream Accounts and inspect Provider configuration.",
   routes: "Switch the active Route Profile or inspect configured Routes.",
   usage: "Observed Quota Windows and budget warnings.",
-  settings: "Gateway defaults, privacy, and network access.",
+  settings: "",
 };
 const GROUPS = {
   providers: [["Providers", ["provider"]], ["Upstream Accounts", ["account", "credential_form", "note"]]],
   routes: [["Route Profiles", ["profile"]], ["Routes", ["route", "empty", "note"]]],
   usage: [["Budget", ["stat", "alert", "note"]], ["Quota Windows", ["meter", "empty"]]],
-  settings: [["Gateway configuration", ["stat", "empty", "note"]]],
+  settings: [["Privacy", ["privacy"]], ["Advanced Gateway settings", ["stat", "note"]]],
 };
 const PAIRING_STATUS = {
   idle: ["Pairing required", "lock"],
+  locked: ["Locked", "lock", "Pair again to open a new session in this tab."],
   reauth: ["Pair again", "lock", "The Gateway ended this session. Pair again to resume synchronization."],
   exchanging: ["Pairing browser", "waiting"],
   rejected: ["Code rejected", "offline", "The code was rejected or expired. Run arahkan pair for a new code."],
@@ -608,6 +644,7 @@ const CONNECTION_STATUS = {
   live: ["Live", "connected"],
   stale: ["Snapshot stale", "offline"],
   loading: ["Loading snapshot", "waiting"],
+  reconnecting: ["Reconnecting", "waiting"],
 };
 
 function icon(id) {
@@ -631,25 +668,32 @@ let lastStatus;
 let errorMessage = "";
 
 function applyTheme() {
-  const theme = document.documentElement.dataset.theme;
-  const dark = theme ? theme === "dark" : systemTheme.matches;
+  const theme = document.documentElement.dataset.theme ?? "system";
+  const dark = theme === "system" ? systemTheme.matches : theme === "dark";
   $("theme-toggle").setAttribute("aria-pressed", String(dark));
   $("theme-toggle").replaceChildren(icon(dark ? "moon" : "sun"), el("span", null, "Dark mode"));
+  for (const input of $("appearance").querySelectorAll("input[name=theme]")) {
+    input.checked = input.value === theme;
+  }
+}
+
+function selectTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  try { localStorage.setItem(THEME_KEY, theme); } catch { /* Use the theme for this page. */ }
+  applyTheme();
 }
 
 function initTheme() {
   try {
     const saved = localStorage.getItem(THEME_KEY);
     if (saved === "dark" || saved === "light") document.documentElement.dataset.theme = saved;
-  } catch { /* The toggle still works when storage is unavailable. */ }
+  } catch { /* Theme controls still work when storage is unavailable. */ }
   applyTheme();
   systemTheme.addEventListener("change", applyTheme);
   $("theme-toggle").addEventListener("click", () => {
-    const theme = $("theme-toggle").getAttribute("aria-pressed") === "true" ? "light" : "dark";
-    document.documentElement.dataset.theme = theme;
-    try { localStorage.setItem(THEME_KEY, theme); } catch { /* Use the theme for this page. */ }
-    applyTheme();
+    selectTheme($("theme-toggle").getAttribute("aria-pressed") === "true" ? "light" : "dark");
   });
+  $("appearance").addEventListener("change", (event) => selectTheme(event.target.value));
 }
 
 function setNotice(id, text) {
@@ -739,6 +783,7 @@ function renderEntry(node, row, index) {
   if (!node) {
     node = el("li", "entry");
     node.dataset.kind = kind;
+    if (kind === "privacy") node.tabIndex = -1;
     if (kind === "credential_form") {
       node.append(credentialForm(row));
     } else {
@@ -772,6 +817,7 @@ function renderEntry(node, row, index) {
     value.textContent = row.value;
   }
   value.hidden = !row.value;
+  if (kind === "privacy") node.toggleAttribute("data-active", row.value === "On");
   const detail = node.querySelector(".entry-detail");
   if (detail.textContent !== row.detail) detail.textContent = row.detail;
   detail.hidden = !row.detail;
@@ -780,6 +826,7 @@ function renderEntry(node, row, index) {
   const end = node.querySelector(".entry-end");
   let button = end.querySelector("button");
   if (!row.action) {
+    if (button && document.activeElement === button) node.focus({ preventScroll: true });
     button?.remove();
     button = null;
   } else {
@@ -792,12 +839,13 @@ function renderEntry(node, row, index) {
       end.append(button);
     }
     const label = kind === "profile" ? "Switch"
-      : row.action === "enable_privacy_mode" ? "Enable"
+      : row.action === "enable_privacy_mode" ? (privacyPending ? "Enabling…" : "Enable")
       : row.action.endsWith(":true") ? "Enable" : "Disable";
     if (button.lastChild.textContent !== label) button.lastChild.textContent = label;
     button.setAttribute("aria-label", label + " " + row.label);
     button.dataset.action = row.action;
     button.disabled = !row.enabled || !synchronized;
+    if (kind === "privacy") button.setAttribute("aria-disabled", String(button.disabled || privacyPending));
     button.hidden = kind === "profile" && row.value === "Active";
   }
   end.hidden = !row.value && (!button || button.hidden);
@@ -839,9 +887,10 @@ function renderGroup(node, group) {
 
 function renderContent() {
   const rows = $("rows");
-  const loading = !view.last_sync_ms && !gatewayUnavailable;
+  const waiting = view.section !== "settings" && !view.last_sync_ms;
+  const loading = waiting && !gatewayUnavailable;
   rows.setAttribute("aria-busy", String(loading));
-  if (loading || !view.last_sync_ms) {
+  if (waiting) {
     const mode = loading ? "loading" : "unreachable";
     if (rows.firstElementChild?.dataset.mode === mode) return;
     const status = loading
@@ -1038,14 +1087,16 @@ function renderOverview() {
 const syncTimeFormat = new Intl.DateTimeFormat(undefined, { timeStyle: "medium" });
 
 function renderGateway() {
-  const metadata = view.gateway_panel.filter((row) => row.kind === "stat" && row.label !== "Connection");
+  const metadata = view.gateway_panel.filter((row) => row.kind === "stat");
   reconcile($("gateway-panel"), metadata, (row) => row.label, (node, row) => {
     if (!node) {
       node = el("div");
       node.append(el("dt", null, row.label), el("dd", "datum"));
     }
     const sync = row.label === "Last sync" && view.last_sync_ms;
-    const value = sync ? syncTimeFormat.format(sync) : row.value;
+    const value = row.label === "Control Plane origin" ? session.origin || location.origin
+      : row.label === "Connection" ? CONNECTION_STATUS[lastStatus][0]
+      : sync ? syncTimeFormat.format(sync) : row.value;
     if (node.lastChild.textContent !== value) node.lastChild.textContent = value;
     if (sync) node.lastChild.title = new Date(sync).toLocaleString();
     else node.lastChild.removeAttribute("title");
@@ -1054,10 +1105,13 @@ function renderGateway() {
   const needsPairing = !session.token;
   $("pair-help").hidden = !needsPairing;
   $("pair-form").hidden = !needsPairing;
-  $("session-actions").hidden = !session.token && !view.last_sync_ms;
-  $("gateway-panel").hidden = !session.token && !view.last_sync_ms;
+  $("session-actions").hidden = needsPairing;
+  $("session-help").hidden = needsPairing || view.section !== "settings";
+  $("gateway-panel").hidden = false;
   $("origin-details").hidden = false;
+  $("connection-stale").hidden = synchronized || !view.last_sync_ms;
   $("reconnect").hidden = needsPairing;
+  $("lock").hidden = needsPairing;
   $("sign-out").hidden = needsPairing;
 
   const disabled = pairingStatus === "exchanging";
@@ -1075,12 +1129,11 @@ function renderGateway() {
 }
 
 async function runAction(action) {
-  showFeedback("");
   const parsed = parseRowAction(action);
-  if (!parsed) return;
+  if (!parsed || (parsed.type === "enable_privacy_mode" && privacyPending)) return;
+  showFeedback("");
   if (parsed.type === "lock" || parsed.type === "sign_out") {
     await push({ type: parsed.type });
-    $("pair-code").focus();
     return;
   }
   if (synchronized) await push(parsed);
@@ -1129,7 +1182,8 @@ function render() {
   const local = ["127.0.0.1", "localhost", "[::1]"].includes(new URL(origin).hostname);
   const gateway = local ? "Local Gateway" : new URL(origin).host;
   const status = synchronized ? "live"
-    : view.last_sync_ms ? "stale"
+    : session.token && view.connection === "reconnecting" ? "reconnecting"
+    : view.last_sync_ms && session.token ? "stale"
     : session.token ? (gatewayUnavailable ? "unreachable" : "loading")
     : pairingStatus;
   if (status !== lastStatus) {
@@ -1161,7 +1215,18 @@ function render() {
   if ($("section-title").textContent !== title) $("section-title").textContent = title;
   const description = dashboard ? SECTION_DESCRIPTIONS[view.section] : "";
   if ($("section-description").textContent !== description) $("section-description").textContent = description;
-  if (view.section !== lastSection) {
+  const settings = dashboard && view.section === "settings";
+  const workspace = $("workspace");
+  const panel = $("panel-title").parentElement;
+  if (settings && workspace.firstElementChild !== panel) workspace.prepend(panel);
+  if (!settings && workspace.lastElementChild !== panel) workspace.append(panel);
+  $("appearance").hidden = !settings;
+  if (!dashboard) {
+    $("overview-profile").replaceChildren();
+    $("overview-routes").textContent = "";
+    $("overview-privacy").textContent = "";
+  }
+  if (view.section !== lastSection || !dashboard) {
     lastSection = view.section;
     $("rows").replaceChildren();
     renderNavigation();
@@ -1185,10 +1250,13 @@ function takePairingLink() {
   resetConnection();
   session.origin = "";
   sessionStorage.removeItem(ORIGIN_KEY);
-  pairingStatus = "idle";
-  retryCode = "";
-  focusAfterPairing = false;
+  resetPairing("idle");
   return link;
+}
+
+function clearOriginError() {
+  $("gateway-origin").removeAttribute("aria-invalid");
+  setNotice("origin-error", "");
 }
 
 async function boot() {
@@ -1208,11 +1276,13 @@ async function boot() {
     event.preventDefault();
     $("section-title").focus();
   });
-  const reconnect = actionButton("Reconnect", "retry", () => { showFeedback(""); reconnectNow(); });
+  const reconnect = actionButton("Retry connection", "retry", () => { showFeedback(""); reconnectNow(); });
   reconnect.id = "reconnect";
   const signOut = actionButton("Sign out", "sign_out", () => runAction("sign_out"));
   signOut.id = "sign-out";
-  $("session-actions").append(reconnect, actionButton("Lock", "lock", () => runAction("lock")), signOut);
+  const lockButton = actionButton("Lock", "lock", () => runAction("lock"));
+  lockButton.id = "lock";
+  $("session-actions").append(reconnect, lockButton, signOut);
   const submit = actionButton("Pair browser", "lock");
   submit.id = "pair-submit";
   submit.type = "submit";
@@ -1235,27 +1305,37 @@ async function boot() {
     $("pair-code").value = "";
     await exchangePairingCode(code, true);
   });
+  $("gateway-origin").addEventListener("input", clearOriginError);
   $("origin-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     showFeedback("");
-    const origin = $("gateway-origin").value.trim().replace(/\/$/, "");
-    if (!isAllowedGatewayOrigin(origin)) {
-      showBanner("Gateway origin must use HTTPS or a loopback HTTP address (127.0.0.1, localhost, or [::1]).");
+    clearOriginError();
+    const input = $("gateway-origin");
+    const entered = input.value.trim().replace(/\/$/, "");
+    if (!isAllowedGatewayOrigin(entered)) {
+      input.setAttribute("aria-invalid", "true");
+      setNotice("origin-error", "Use an HTTPS origin or a loopback HTTP origin (localhost, 127.0.0.1, or [::1]).");
+      input.focus();
       return;
     }
+    const normalized = entered ? new URL(entered).origin : "";
+    const origin = normalized === location.origin ? "" : normalized;
     if (session.switchOrigin(origin)) {
       resetConnection();
-      pairingStatus = "idle";
-      retryCode = "";
-      focusAfterPairing = false;
-      if (view.connection !== "locked") await push({ type: "lock" });
+      resetPairing("idle");
+      if (origin) sessionStorage.setItem(ORIGIN_KEY, origin);
+      else sessionStorage.removeItem(ORIGIN_KEY);
+      const ticket = session.ticket();
+      await push({ type: "set_origin", origin });
+      if (!session.isCurrent(ticket)) return;
+      showFeedback("Control Plane origin changed. Pair with this Gateway to continue.");
+      $("origin-details").open = false;
+      $("pair-code").focus();
+    } else {
+      $("origin-details").open = false;
+      $("origin-details").querySelector("summary").focus();
     }
-    if (session.origin) sessionStorage.setItem(ORIGIN_KEY, session.origin);
-    else sessionStorage.removeItem(ORIGIN_KEY);
-    await push({ type: "set_origin", origin: session.origin });
-    $("origin-details").open = false;
-    $("origin-details").querySelector("summary").focus();
-    showFeedback("Gateway origin updated.");
+    input.value = origin;
   });
   $("app").addEventListener("click", followSectionLink);
   $("nav-links").addEventListener("click", followSectionLink);
@@ -1264,11 +1344,10 @@ async function boot() {
     if (nextLink) {
       showFeedback("");
       $("gateway-origin").value = "";
-      $("remember").checked = false;
+      clearOriginError();
       const ticket = session.ticket();
-      await push({ type: "start_session" });
-      if (!session.isCurrent(ticket)) return;
       await push({ type: "set_origin", origin: session.origin });
+      if (!session.isCurrent(ticket)) return;
       await selectSection();
       if (session.isCurrent(ticket)) await exchangePairingCode(nextLink.code, true);
       return;

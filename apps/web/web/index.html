@@ -38,7 +38,7 @@
     </div>
     <p id="banner" class="banner" role="alert" hidden></p>
     <p id="feedback" class="banner" role="status" hidden></p>
-    <div class="workspace">
+    <div class="workspace" id="workspace">
       <div id="dashboard-content" class="section-stack" hidden>
         <div id="overview-status" class="overview-status" hidden>
           <span id="overview-profile" class="overview-profile"></span>
@@ -71,10 +71,19 @@
             </div>
           </section>
         </div>
+        <section id="appearance" class="panel appearance" aria-labelledby="appearance-title" hidden>
+          <h2 id="appearance-title">Appearance</h2>
+          <fieldset class="theme-options">
+            <legend>Theme</legend>
+            <label><input type="radio" name="theme" value="system" checked> System</label>
+            <label><input type="radio" name="theme" value="light"> Light</label>
+            <label><input type="radio" name="theme" value="dark"> Dark</label>
+          </fieldset>
+        </section>
         <div id="rows" class="section-content"></div>
       </div>
       <section class="gateway panel" aria-labelledby="panel-title">
-        <h2 id="panel-title">Gateway connection</h2>
+        <h2 id="panel-title">Control Plane connection</h2>
         <p id="pair-help">Run <code>arahkan ui</code> on the Gateway to open a pairing link, or run <code>arahkan pair</code> and enter the code here.</p>
         <p id="pair-notice" class="pair-notice" hidden></p>
         <form id="pair-form" class="pair-form" method="post" hidden>
@@ -84,13 +93,16 @@
           <button type="submit" class="primary">Pair browser</button>
         </form>
         <dl id="gateway-panel" class="gateway-data" hidden></dl>
+        <p id="connection-stale" class="muted" hidden>Showing the last snapshot. Gateway changes resume when synchronization returns.</p>
         <div id="session-actions" class="session-actions" hidden></div>
+        <p id="session-help" class="muted" hidden>Lock clears this tab’s session. Sign out also asks the Gateway to revoke the pairing session.</p>
         <details id="origin-details" hidden>
-          <summary>Change Gateway origin</summary>
+          <summary>Change Control Plane origin</summary>
           <form id="origin-form">
-            <label for="gateway-origin">Gateway origin</label>
-            <input id="gateway-origin" name="gateway-origin" type="url" placeholder="http://127.0.0.1:8787" aria-describedby="origin-hint" autocomplete="url" enterkeyhint="go">
-            <small id="origin-hint">Leave blank to use this page’s origin.</small>
+            <label for="gateway-origin">Control Plane origin</label>
+            <input id="gateway-origin" name="gateway-origin" type="url" placeholder="http://127.0.0.1:8787" aria-describedby="origin-hint origin-error" autocomplete="url" enterkeyhint="go">
+            <small id="origin-hint">Leave blank to use this page’s origin. Changing the origin ends this tab’s session.</small>
+            <p id="origin-error" class="origin-error" role="alert" hidden></p>
             <button type="submit">Use origin</button>
           </form>
         </details>

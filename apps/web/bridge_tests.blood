@@ -145,3 +145,44 @@ test "Web Overview retains observed zero while redacting budgets and monetary Qu
     assert quotas[2].status == "No observations" && quotas[2].remaining_bps.is_none()
     for entry in quotas { assert entry.provider_id.is_empty() && entry.key.is_empty() }
 }
+
+test "Web Settings clears the old Gateway view when the Control Plane origin changes" {
+    let origin = handle_push(r#"{"event":{"type":"set_origin","origin":"https://first.example"}}"#)
+    let selected = handle_push("{\"state\":${extract_state(origin)},\"event\":{\"type\":\"select_section\",\"id\":\"settings\"}}")
+    let connected = handle_push("{\"state\":${extract_state(selected)},\"event\":{\"type\":\"connection\",\"state\":\"connected\",\"now_ms\":1000}}")
+    let snapshot = r#"{"seq":17,"active_profile":"first-profile","accounts":[]}"#
+    let synced = handle_push("{\"state\":${extract_state(connected)},\"event\":{\"type\":\"snapshot\",\"snapshot\":$snapshot,\"now_ms\":1100}}")
+    let switched = handle_push("{\"state\":${extract_state(synced)},\"event\":{\"type\":\"set_origin\",\"origin\":\"https://second.example\"}}")
+    let view = std.json.Cursor.new(std.bytes.of_str(switched)).field("view")?.decode<arahkan.ui_shared.DashboardView>()?
+    assert view.section == "settings"
+    assert view.connection == "locked"
+    assert view.last_sync_ms == 0
+    assert view.seq == 0
+    assert view.gateway_panel.any { entry => entry.value == "https://second.example" }
+    assert !switched.contains("first-profile")
+    assert handle_drain("{\"state\":${extract_state(switched)}}").contains("\"commands\":[]")
+}
+
+test "Web Settings shows Privacy Mode on only after Gateway confirmation" {
+    let selected = handle_push(r#"{"event":{"type":"select_section","id":"settings"}}"#)
+    let connected = handle_push("{\"state\":${extract_state(selected)},\"event\":{\"type\":\"connection\",\"state\":\"connected\",\"now_ms\":1000}}")
+    let config = r#"{"seq":7,"gateway":{"host":"127.0.0.1","port":8787,"default_profile":"balanced","privacy_mode":false,"raw_retention_days":30},"budgets":{}}"#
+    let configured = handle_push("{\"state\":${extract_state(connected)},\"event\":{\"type\":\"config\",\"config\":$config,\"now_ms\":1000}}")
+    let snapshot = r#"{"seq":7,"active_profile":"balanced","accounts":[{"account_id":"private-account","provider_id":"demo","remaining_bps":5000,"confidence":"Exact"}]}"#
+    let synced = handle_push("{\"state\":${extract_state(configured)},\"event\":{\"type\":\"snapshot\",\"snapshot\":$snapshot,\"now_ms\":1000}}")
+    assert synced.contains("private-account")
+    let requested = handle_push("{\"state\":${extract_state(synced)},\"event\":{\"type\":\"enable_privacy_mode\"}}")
+    let before = std.json.Cursor.new(std.bytes.of_str(requested)).field("view")?.decode<arahkan.ui_shared.DashboardView>()?
+    assert before.rows.any { entry => entry.kind == "privacy" && entry.value == "Off" && entry.enabled }
+    let drained = handle_drain("{\"state\":${extract_state(requested)}}")
+    assert drained.contains("\"kind\":\"enable_privacy_mode\"")
+    assert drained.contains("/api/v1/config")
+    let masked = config.replace("\"seq\":7", "\"seq\":8").replace("\"privacy_mode\":false", "\"privacy_mode\":true")
+    let confirmed = handle_push("{\"state\":${extract_state(drained)},\"event\":{\"type\":\"config\",\"config\":$masked,\"now_ms\":1100}}")
+    let after = std.json.Cursor.new(std.bytes.of_str(confirmed)).field("view")?.decode<arahkan.ui_shared.DashboardView>()?
+    assert after.rows.any { entry => entry.kind == "privacy" && entry.value == "On" && entry.action.is_empty() }
+    assert !confirmed.contains("private-account")
+    let late = handle_push("{\"state\":${extract_state(confirmed)},\"event\":{\"type\":\"snapshot\",\"snapshot\":$snapshot,\"now_ms\":1000}}")
+    assert !late.contains("\"error\"")
+    assert !late.contains("private-account")
+}
