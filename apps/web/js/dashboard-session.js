@@ -690,11 +690,9 @@ export function resolveProviderPresentation(rawId, viewIdentities, { redacted = 
   if (redacted || !trimmed || key === "redacted") {
     return { kind: "redacted", displayName: "Redacted Provider", markId: "", paths: null, monogram: "" };
   }
-  const shared = !viewIdentities ? null
-    : Array.isArray(viewIdentities)
-      ? viewIdentities.find((item) => item && (item.id === rawId || item.id === trimmed))
-      : (Object.hasOwn(viewIdentities, rawId) ? viewIdentities[rawId]
-        : Object.hasOwn(viewIdentities, trimmed) ? viewIdentities[trimmed] : null);
+  const shared = Array.isArray(viewIdentities)
+    ? viewIdentities.find((item) => item && (item.id === rawId || item.id === trimmed))
+    : null;
   if (shared) {
     if (shared.mark_kind === "Redacted") {
       return { kind: "redacted", displayName: shared.display_name || "Redacted Provider", markId: "", paths: null, monogram: "" };

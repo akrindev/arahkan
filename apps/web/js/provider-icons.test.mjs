@@ -87,14 +87,13 @@ test("resolveProviderPresentation distinguishes subscription and API-key marks p
 });
 
 test("resolveProviderPresentation honors WASM view provider_identities, custom monograms, and neutral redacted state", () => {
-  const fromWasm = resolveProviderPresentation("custom-vllm", {
-    "custom-vllm": {
-      display_name: "custom-vllm",
-      mark_kind: "Monogram",
-      monogram: "CV",
-      is_known: false,
-    },
-  });
+  const fromWasm = resolveProviderPresentation("custom-vllm", [{
+    id: "custom-vllm",
+    display_name: "custom-vllm",
+    mark_kind: "Monogram",
+    monogram: "CV",
+    is_known: false,
+  }]);
   assert.equal(fromWasm.kind, "monogram");
   assert.equal(fromWasm.displayName, "custom-vllm");
   assert.equal(fromWasm.monogram, "CV");
@@ -109,7 +108,7 @@ test("resolveProviderPresentation honors WASM view provider_identities, custom m
     resolveProviderPresentation("redacted"),
     resolveProviderPresentation(""),
     resolveProviderPresentation("anthropic", undefined, { redacted: true }),
-    resolveProviderPresentation("codex", { codex: { display_name: "Redacted Provider", mark_kind: "Redacted" } }),
+    resolveProviderPresentation("codex", [{ id: "codex", display_name: "Redacted Provider", mark_kind: "Redacted" }]),
   ]) {
     assert.equal(redacted.kind, "redacted");
     assert.equal(redacted.markId, "");

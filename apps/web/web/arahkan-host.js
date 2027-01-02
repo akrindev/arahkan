@@ -2181,7 +2181,7 @@ function renderBudgetRow(node, row) {
   }
   const isGlobal = row.kind === "budget_global";
   const redacted = !isGlobal && (row.status === "Redacted" || !row.provider_id);
-  const active = !isGlobal && !redacted && (row.status === "Configured" || row.status === "Soft warning" || row.status === "Hard cap");
+  const active = !isGlobal && !redacted && (row.status === "Soft warning" || row.status === "Hard cap");
   updateMark(node.querySelector(".row-mark"), isGlobal ? "" : row.provider_id, isGlobal ? "budget" : "providers", { redacted, active });
   const providerLabel = row.provider_id ? providerName(row.provider_id, row.provider_id) : "";
   const titleText = providerLabel && !row.label.toLowerCase().includes(providerLabel.toLowerCase())

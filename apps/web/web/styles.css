@@ -185,7 +185,7 @@ code { color: var(--text); background: var(--elevated); padding: 2px 4px; border
 }
 .sidebar-summary h2 { color: var(--muted); }
 .sidebar-summary ul { padding: 8px 0 0; list-style: none; }
-.sidebar-summary li { display: flex; align-items: center; gap: 8px; padding: 6px 0; font: .75rem var(--mono); overflow-wrap: anywhere; }
+.sidebar-summary li { display: flex; align-items: center; gap: 8px; padding: 8px 0; font: .75rem var(--mono); overflow-wrap: anywhere; }
 .provider-slot,
 .provider-mark,
 .row-mark,
@@ -382,7 +382,7 @@ code { color: var(--text); background: var(--elevated); padding: 2px 4px; border
   background: var(--elevated);
   overflow-wrap: anywhere;
 }
-.route-node strong, .route-node span { display: block; }
+.route-node strong, .route-node span:not(.provider-slot):not(.provider-monogram) { display: block; }
 .route-node > div:not(.route-node-status) { flex: 1 1 0; min-inline-size: 0; }
 .route-node strong { font: 700 .8125rem/1.5 var(--mono); }
 .route-node small { display: block; font-size: .75rem; }

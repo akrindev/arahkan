@@ -120,11 +120,13 @@ const assert = require("node:assert");
   assert.strictEqual(drained.commands[0].path, "/api/v1/profile");
 
   // Verify shared Provider identity mapping parity through surface.wasm.
-  const { PROVIDER_MARK_PATHS } = await import("./apps/web/js/dashboard-session.js");
+  const { PROVIDER_MARK_PATHS, resolveProviderPresentation } = await import("./apps/web/js/dashboard-session.js");
   const allProviderIds = [
-    "codex", "chatgpt", "openai", "claude-code", "anthropic", "gemini-cli", "gemini",
-    "antigravity", "grok-build", "xai", "deepseek", "opencode-go", "opencode-zen",
-    "openrouter", "groq", "mistral", "together", "fireworks", "ollama", "lmstudio", "github",
+    "codex", "chatgpt", "openai", "claude-code", "claude", "anthropic",
+    "gemini-cli", "geminicli", "gemini", "antigravity", "agy",
+    "grok-build", "grok-cli", "grok", "xai", "xai-oauth", "deepseek",
+    "opencode-go", "opencode-zen", "opencode",
+    "openrouter", "groq", "mistral", "together", "fireworks", "ollama", "lmstudio", "lm-studio", "github",
     "internal-vllm",
   ];
   const withProviders = call("push_gateway_event", {
@@ -143,12 +145,18 @@ const assert = require("node:assert");
   for (const id of allProviderIds) {
     const entry = identities.get(id);
     assert.ok(entry, `missing WASM identity for ${id}`);
+    const jsFallback = resolveProviderPresentation(id);
+    assert.strictEqual(jsFallback.displayName, entry.display_name, `displayName drift for ${id}`);
     if (id === "internal-vllm") {
       assert.strictEqual(entry.mark_kind, "Monogram");
       assert.strictEqual(entry.monogram, "IV");
+      assert.strictEqual(jsFallback.kind, "monogram");
+      assert.strictEqual(jsFallback.monogram, entry.monogram);
     } else {
       assert.strictEqual(entry.mark_kind, "Brand");
       assert.ok(Object.hasOwn(PROVIDER_MARK_PATHS, entry.mark_id), `WASM mark_id '${entry.mark_id}' missing in Web registry`);
+      assert.strictEqual(jsFallback.kind, "brand");
+      assert.strictEqual(jsFallback.markId, entry.mark_id, `mark_id drift for ${id}`);
     }
   }
   assert.notStrictEqual(identities.get("codex").mark_id, identities.get("openai").mark_id);

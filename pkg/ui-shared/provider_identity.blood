@@ -150,11 +150,3 @@ pub fn resolve_provider_identity(raw_id: str, redacted: bool) -> ProviderIdentit
         monogram: provider_monogram(trimmed),
     }
 }
-
-pub fn provider_display_name(raw_id: str, redacted: bool) -> str {
-    resolve_provider_identity(raw_id, redacted).display_name
-}
-
-pub fn provider_mark_id(raw_id: str, redacted: bool) -> str {
-    resolve_provider_identity(raw_id, redacted).mark_id
-}

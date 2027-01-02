@@ -302,8 +302,12 @@ test "Desktop Dashboard formats Provider rows using shared identity display name
     let redacted = arahkan.ui_shared.ViewRow {
         kind: "provider", provider_id: "", label: "Redacted Provider #1", value: "Grouping hidden in Privacy Mode",
     }
+    let meter = arahkan.ui_shared.ViewRow {
+        kind: "meter", provider_id: "claude-code", label: "Claude Max", value: "74% remaining",
+    }
     assert desktop_row_summary(codex, false) == "Codex: 1 Upstream Account"
     assert desktop_row_summary(custom, false) == "[IV] internal-vllm: 1 Upstream Account"
+    assert desktop_row_summary(meter, false) == "Claude Code · Claude Max: 74% remaining"
     assert desktop_row_summary(codex, true) == "Redacted Provider: 1 Upstream Account"
     assert desktop_row_summary(redacted, true) == "Redacted Provider #1: Grouping hidden in Privacy Mode"
 }

@@ -729,7 +729,7 @@ pub fn render(state: DashboardState, width_px: u32) -> DashboardView {
     let redacted = snapshot_redacted || config_redacted || usage_privacy_active(state)
     if state.config is .Some(config) {
         for provider in config.providers {
-            provider_ids.push(if redacted { "redacted" } else { provider.id.clone() })
+            provider_ids.push(if redacted { arahkan.domain.PRIVACY_REDACTED_ID.clone() } else { provider.id.clone() })
         }
     }
     let provider_identities = collect_provider_identities(provider_ids, rows, routes, access, redacted)

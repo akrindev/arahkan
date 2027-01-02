@@ -52,12 +52,19 @@ pub fn desktop_shell_pass(state: DesktopAppState, mut sh: ui.app.Shell<DesktopWi
 }
 
 pub fn desktop_row_summary(row: arahkan.ui_shared.ViewRow, privacy: bool) -> str {
-    let label = if row.kind == "provider" && !row.provider_id.is_empty() {
+    let label = if !row.provider_id.is_empty() {
         let identity = arahkan.ui_shared.resolve_provider_identity(row.provider_id, privacy)
-        if identity.mark_kind is .Monogram && !identity.monogram.is_empty() {
+        let provider_text = if identity.mark_kind is .Monogram && !identity.monogram.is_empty() {
             "[${identity.monogram}] ${identity.display_name}"
         } else {
             identity.display_name
+        }
+        if row.kind == "provider" || row.label.is_empty() || row.label == row.provider_id {
+            provider_text
+        } else if privacy {
+            row.label.clone()
+        } else {
+            "$provider_text · ${row.label}"
         }
     } else {
         row.label.clone()
