@@ -95,6 +95,7 @@ pub struct DashboardState {
     pub available_profiles: Vec<str> = []
     pub snapshot: Option<arahkan.quota.SnapshotV1> = .None
     pub config: Option<arahkan.domain.MaskedConfigResponse> = .None
+    pub budgets: Option<arahkan.domain.BudgetsResponse> = .None
     pub pending: Vec<GatewayCommand> = []
 }
 
@@ -111,6 +112,7 @@ pub enum DashboardMsg {
     ConnectionChanged(ConnectionState, u64)
     SnapshotReceived(arahkan.quota.SnapshotV1, u64)
     ConfigReceived(arahkan.domain.MaskedConfigResponse, u64)
+    BudgetsReceived(arahkan.domain.BudgetsResponse, u64)
     ProfileReceived(arahkan.domain.ProfileResponse)
     GatewayEvent(u64, str, u64)
     Tick(u64)
@@ -143,6 +145,9 @@ pub fn update(mut state: DashboardState, move msg: DashboardMsg) {
             if state.config is .Some(config) {
                 if config.gateway.privacy_mode && !snapshot.privacy_redacted && snapshot.seq <= config.seq { return }
             }
+            if state.budgets is .Some(budgets) {
+                if budgets.privacy_redacted && !snapshot.privacy_redacted && snapshot.seq <= budgets.seq { return }
+            }
             state.seq = std.num.max(state.seq, snapshot.seq)
             if snapshot.seq >= state.profile_seq {
                 state.active_profile = snapshot.active_profile.clone()
@@ -164,6 +169,19 @@ pub fn update(mut state: DashboardState, move msg: DashboardMsg) {
                 }
             }
             state.config = .Some(move config)
+            state.last_sync_ms = now_ms
+        }
+        .BudgetsReceived(budgets, now_ms) => {
+            if state.budgets is .Some(current) {
+                if budgets.seq < current.seq { return }
+            }
+            state.seq = std.num.max(state.seq, budgets.seq)
+            if budgets.privacy_redacted {
+                if state.snapshot is .Some(snapshot) {
+                    if !snapshot.privacy_redacted && snapshot.seq <= budgets.seq { state.snapshot = .None }
+                }
+            }
+            state.budgets = .Some(move budgets)
             state.last_sync_ms = now_ms
         }
         .ProfileReceived(profile) => {
@@ -280,6 +298,7 @@ priv fn clear_session(mut state: DashboardState) {
     state.available_profiles = []
     state.snapshot = .None
     state.config = .None
+    state.budgets = .None
 }
 
 pub fn submit_credential(state: DashboardState, account_id: str, move secret: str) -> Option<GatewayCommand> {
@@ -432,12 +451,20 @@ pub struct ViewRow {
     @std.Json(omit_empty)
     pub period: str = ""
     @std.Json(omit_empty)
+    pub period_sec: Option<u64> = .None
+    @std.Json(omit_empty)
     pub reset_ms: Option<u64> = .None
     @std.Json(omit_empty)
     pub metric: str = ""
     pub bottleneck: bool = false
     @std.Json(omit_empty)
     pub remaining_bps: Option<u32> = .None
+    @std.Json(omit_empty)
+    pub source: str = ""
+    @std.Json(omit_empty)
+    pub confidence: str = ""
+    @std.Json(omit_empty)
+    pub capacity: str = ""
     @std.Json(omit_empty)
     pub account_id: str = ""
     @std.Json(omit_empty)
@@ -516,44 +543,6 @@ priv fn route_rows(state: DashboardState) -> Vec<ViewRow> {
         rows.push(row("empty", "No routes to display", "Routes configured on this Gateway appear here."))
     }
     rows.push(admin_note("Route editing requires an admin bearer token; this pairing session can switch the Route Profile only."))
-    rows
-}
-
-priv fn usage_rows(state: DashboardState) -> Vec<ViewRow> {
-    let rows: Vec<ViewRow> = []
-    if state.config is .Some(config) {
-        rows.push(ViewRow {
-            kind: "stat", label: "Global monthly budget",
-            value: config.budgets.global_monthly_usd.clone() ?? "Not set",
-            detail: "Soft warning at ${config.budgets.soft_warning_pct}%",
-            tabular: true,
-        })
-        rows.push(admin_note("Budget editing requires an admin bearer token; this pairing session is read-only for budgets."))
-    }
-    if state.snapshot is .Some(snapshot) {
-        for window in snapshot.windows {
-            rows.push(ViewRow {
-                kind: "meter",
-                label: "${window.account_id} · ${window.target_model}",
-                value: "${window.remaining_units} of ${window.limit_units} remaining",
-                detail: pct_text(window.remaining_bps),
-                tabular: true, percent: (window.remaining_bps + 50) / 100,
-            })
-        }
-        for warning in snapshot.budget_warnings {
-            rows.push(ViewRow {
-                kind: "alert", label: "Budget warning",
-                value: "${warning.used_pct}% used",
-                detail: warning.account_id.clone(), tabular: true,
-            })
-        }
-        if snapshot.windows.is_empty() {
-            rows.push(row("empty", "No Quota Windows yet", "Usage appears after the first routed request or poll."))
-        }
-    }
-    if rows.is_empty() {
-        rows.push(row("empty", "Usage not loaded", "Connect to a Gateway to load usage."))
-    }
     rows
 }
 

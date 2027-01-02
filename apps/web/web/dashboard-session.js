@@ -177,6 +177,79 @@ export function preserveRowOrder(mountedKeys, incomingKeys, keepInPlace) {
   );
 }
 
+const utcResetFormatter = new Intl.DateTimeFormat("en-US", {
+  timeZone: "UTC",
+  month: "short",
+  day: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+});
+
+// Format an absolute UTC reset timestamp and calm countdown (minute
+// precision, avoiding per-second animation churn). Returns known=false
+// for missing or zero timestamps so unknown resets stay explicit.
+export function formatResetInfo(resetMs, nowMs) {
+  if (typeof resetMs !== "number" || !Number.isFinite(resetMs) || resetMs <= 0) {
+    return { known: false, absolute: "Reset unknown", countdown: "", iso: "" };
+  }
+  const date = new Date(resetMs);
+  if (Number.isNaN(date.getTime())) {
+    return { known: false, absolute: "Reset unknown", countdown: "", iso: "" };
+  }
+  const absolute = `Resets ${utcResetFormatter.format(date)} UTC`;
+  const iso = date.toISOString();
+  const remainingMs = resetMs - nowMs;
+  let countdown = "Reset due";
+  if (remainingMs > 0) {
+    const totalMinutes = Math.floor(remainingMs / 60_000);
+    if (totalMinutes < 1) {
+      countdown = "in <1m";
+    } else if (totalMinutes < 60) {
+      countdown = `in ${totalMinutes}m`;
+    } else if (totalMinutes < 1440) {
+      const hours = Math.floor(totalMinutes / 60);
+      const mins = String(totalMinutes % 60).padStart(2, "0");
+      countdown = `in ${hours}h ${mins}m`;
+    } else {
+      const days = Math.floor(totalMinutes / 1440);
+      const hours = Math.floor((totalMinutes % 1440) / 60);
+      countdown = `in ${days}d ${hours}h`;
+    }
+  }
+  return { known: true, absolute, countdown, iso };
+}
+
+// Return the elapsed window percentage (0.1..99.9) only when both period
+// start and end are determinable (Fixed/Rolling window with period_sec > 0
+// and resetMs > 0, with nowMs strictly inside the active period).
+export function computeElapsedWindowPct(resetMs, periodSec, nowMs) {
+  if (
+    typeof resetMs !== "number" || !Number.isFinite(resetMs) || resetMs <= 0 ||
+    typeof periodSec !== "number" || !Number.isFinite(periodSec) || periodSec <= 0
+  ) {
+    return null;
+  }
+  const periodMs = periodSec * 1000;
+  const startMs = resetMs - periodMs;
+  if (nowMs <= startMs || nowMs >= resetMs) return null;
+  const pct = ((nowMs - startMs) / periodMs) * 100;
+  return Math.round(pct * 10) / 10;
+}
+
+export function mergeReadFailures(previous, updates) {
+  const next = {
+    snapshot: Boolean(previous?.snapshot),
+    budgets: Boolean(previous?.budgets),
+    config: Boolean(previous?.config),
+    profile: Boolean(previous?.profile),
+  };
+  for (const key of ["snapshot", "budgets", "config", "profile"]) {
+    if (Object.hasOwn(updates, key)) next[key] = Boolean(updates[key]);
+  }
+  return next;
+}
+
 // A remembered token is stored bound to the Gateway origin that issued
 // it. Restoring it for any other origin discards it, so a token can
 // never be replayed against a different Gateway after an origin switch

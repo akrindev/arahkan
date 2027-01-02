@@ -1,0 +1,433 @@
+namespace arahkan.ui_shared
+
+priv fn usd_amount_text(raw: str) -> str {
+    let out = "$"
+    out.push(raw)
+    out
+}
+
+priv fn format_grouped_u64(n: u64) -> str {
+    let raw = "$n"
+    let len = raw.len()
+    if len <= 3 { return raw }
+    let out = std.bytes.Bytes.with_capacity(len + len / 3)
+    for i in 0..len {
+        if i > 0 && (len - i) % 3 == 0 {
+            out.push_byte(',')
+        }
+        out.push_byte(raw.byte(i))
+    }
+    out.to_str() ?? raw
+}
+
+priv fn metric_unit_label(metric: arahkan.quota.Metric, count: u64) -> str {
+    let singular = count == 1
+    match metric {
+        .Requests => if singular { "request" } else { "requests" }
+        .Tokens => if singular { "token" } else { "tokens" }
+        .InputTokens => if singular { "input token" } else { "input tokens" }
+        .OutputTokens => if singular { "output token" } else { "output tokens" }
+        .CostUsd => "USD units"
+        .Credits => if singular { "credit" } else { "credits" }
+    }
+}
+
+priv fn window_source_label(source: arahkan.quota.SignalSource) -> str {
+    match source {
+        .UsageApi => "Usage API"
+        .LiveHeaders => "Live headers"
+        .LocalOptimistic => "Local estimate"
+        .LimitFeedDefault => "Limit Feed default"
+    }
+}
+
+priv fn window_confidence_label(confidence: arahkan.quota.Confidence) -> str {
+    match confidence {
+        .Exact => "Measured"
+        .Estimated => "Estimated"
+        .Stale => "Stale"
+        .Unknown => "No observations"
+    }
+}
+
+priv fn usage_privacy_active(state: DashboardState) -> bool {
+    let config_privacy = if state.config is .Some(config) { config.gateway.privacy_mode } else { false }
+    let budgets_privacy = if state.budgets is .Some(budgets) { budgets.privacy_redacted } else { false }
+    let snapshot_privacy = if state.snapshot is .Some(snapshot) { snapshot.privacy_redacted } else { false }
+    config_privacy || budgets_privacy || snapshot_privacy
+}
+
+priv fn effective_budgets_view(state: DashboardState) -> Option<arahkan.domain.BudgetsView> {
+    match (state.budgets, state.config) {
+        (.Some(b), .Some(c)) => if b.seq >= c.seq { .Some(b.budgets.clone()) } else { .Some(c.budgets.clone()) }
+        (.Some(b), .None) => .Some(b.budgets.clone())
+        (.None, .Some(c)) => .Some(c.budgets.clone())
+        (.None, .None) => .None
+    }
+}
+
+priv fn find_budget_warning(
+    snapshot: Option<arahkan.quota.SnapshotV1>,
+    scope: str,
+    account_id: str,
+) -> Option<arahkan.quota.BudgetWarning> {
+    let .Some(snap) = snapshot else { return .None }
+    for warning in snap.budget_warnings {
+        if warning.scope == scope && (scope == "global" || warning.account_id == account_id) {
+            return .Some(warning.clone())
+        }
+    }
+    .None
+}
+
+priv fn usage_account_identities(state: DashboardState) -> Map<str, OverviewAccount> {
+    let accounts: Map<str, OverviewAccount> = Map.new()
+    if state.config is .Some(config) {
+        for account in config.accounts {
+            accounts.insert(account.id.clone(), OverviewAccount {
+                label: account.label.clone(), provider_id: account.provider_id.clone(),
+            })
+        }
+    }
+    if state.snapshot is .Some(snapshot) {
+        for account in snapshot.accounts {
+            if account.label.is_empty() && accounts.contains(account.account_id) { continue }
+            accounts.insert(account.account_id.clone(), OverviewAccount {
+                label: account.label.clone(), provider_id: account.provider_id.clone(),
+            })
+        }
+    }
+    accounts
+}
+
+priv fn usage_window_capacity(window: arahkan.quota.Window, redacted: bool, observed: bool, clamped_bps: u32) -> str {
+    if redacted {
+        return "Monetary capacity and limit redacted"
+    }
+    if !observed {
+        if window.limit_units > 0 {
+            let lim = format_grouped_u64(window.limit_units)
+            let unit = metric_unit_label(window.metric, window.limit_units)
+            return "Configured limit $lim $unit · no observations yet"
+        }
+        return "No observations recorded yet"
+    }
+    if window.limit_units > 0 {
+        let rem = format_grouped_u64(window.remaining_units)
+        let lim = format_grouped_u64(window.limit_units)
+        let unit = metric_unit_label(window.metric, window.limit_units)
+        return "$rem of $lim $unit remaining"
+    }
+    remaining_text(clamped_bps)
+}
+
+priv fn usage_window_row(
+    window: arahkan.quota.Window,
+    account: OverviewAccount,
+    privacy: bool,
+    index: u64,
+) -> ViewRow {
+    let redacted = window_redacted(window, privacy)
+    let observed = window.confidence != .Unknown
+    let clamped_bps = std.num.min(window.remaining_bps, arahkan.quota.BPS_SCALE)
+    let metric = window_metric(window.metric)
+    let period = window_period(window)
+    let source = window_source_label(window.source)
+    let confidence = window_confidence_label(window.confidence)
+    let valid_zero = observed && !redacted
+        && (window.remaining_units == 0 || clamped_bps == 0)
+        && (window.limit_units > 0 || window.source == .UsageApi)
+    let status = if redacted {
+        "Redacted"
+    } else if !observed {
+        "No observations"
+    } else if valid_zero && window.confidence == .Stale {
+        "Exhausted · Stale"
+    } else if valid_zero {
+        "Exhausted"
+    } else {
+        confidence.clone()
+    }
+    let scope = if window.scope == .Account {
+        "Upstream Account"
+    } else if privacy {
+        "Target redacted"
+    } else if window.target_model.is_empty() {
+        "Target"
+    } else {
+        "Target · ${window.target_model}"
+    }
+    let determinable_period: Option<u64> = if (window.kind is .Fixed || window.kind is .Rolling) && window.period_sec > 0 {
+        .Some(window.period_sec)
+    } else {
+        .None
+    }
+    let key = if privacy {
+        "usage-redacted:$index"
+    } else {
+        let key_parts: Vec<str> = [
+            window.account_id.clone(), "${window.scope}", window.target_model.clone(),
+            metric.clone(), period.clone(), "${window.period_sec}",
+        ]
+        std.json.encode(key_parts)
+    }
+    ViewRow {
+        kind: "meter",
+        key,
+        account_id: if privacy { "" } else { window.account_id.clone() },
+        provider_id: if privacy { "" } else { window.provider_id.clone() },
+        label: if privacy { "Redacted Upstream Account" } else { account.label.clone() },
+        detail: scope,
+        metric,
+        period,
+        period_sec: determinable_period,
+        source,
+        confidence,
+        status,
+        value: if redacted { "Redacted" } else if !observed { "Unobserved" } else { remaining_text(clamped_bps) },
+        capacity: usage_window_capacity(window, redacted, observed, clamped_bps),
+        remaining_bps: if redacted || !observed { .None } else { .Some(clamped_bps) },
+        percent: if redacted || !observed { 0 } else { (clamped_bps + 50) / 100 },
+        tabular: true,
+        reset_ms: if window.resets_at_ms == 0 { .None } else { .Some(window.resets_at_ms) },
+        bottleneck: window.is_bottleneck && observed,
+    }
+}
+
+priv fn append_budget_alerts(
+    mut rows: Vec<ViewRow>,
+    snapshot: arahkan.quota.SnapshotV1,
+    accounts: Map<str, OverviewAccount>,
+    privacy: bool,
+) {
+    let alert_index: u64 = 0
+    for cap in [true, false] {
+        for warning in snapshot.budget_warnings {
+            if warning.hard_capped != cap { continue }
+            let is_global = warning.scope == "global"
+            let id = if privacy || is_global { "" } else { warning.account_id.clone() }
+            let account = overview_identity(accounts, id)
+            let scope_label = if is_global {
+                "Gateway monthly budget"
+            } else if privacy {
+                "Redacted Upstream Account"
+            } else {
+                account.label.clone()
+            }
+            let key = if privacy {
+                "budget-alert-redacted:$alert_index"
+            } else if is_global {
+                "budget-alert:global"
+            } else {
+                "budget-alert:account:$id"
+            }
+            let spent_limit = if privacy {
+                "Spent and limit redacted"
+            } else if !warning.spent_usd.is_empty() && !warning.limit_usd.is_empty() {
+                "${usd_amount_text(warning.spent_usd)} of ${usd_amount_text(warning.limit_usd)} USD"
+            } else if !warning.limit_usd.is_empty() {
+                "Limit ${usd_amount_text(warning.limit_usd)} USD"
+            } else {
+                ""
+            }
+            rows.push(ViewRow {
+                kind: "budget_alert",
+                key,
+                account_id: id,
+                provider_id: if privacy || is_global { "" } else { account.provider_id.clone() },
+                label: if cap { "Hard cap reached" } else { "Soft budget warning" },
+                status: if cap { "Hard cap" } else { "Soft warning" },
+                detail: scope_label,
+                value: if privacy { "Budget values redacted" } else { "${warning.used_pct}% used" },
+                budget: spent_limit,
+                tabular: true,
+            })
+            alert_index += 1
+        }
+    }
+}
+
+priv fn append_budget_rows(
+    mut rows: Vec<ViewRow>,
+    state: DashboardState,
+    privacy: bool,
+) {
+    let budgets_opt = effective_budgets_view(state)
+    let .Some(budgets) = budgets_opt else {
+        if state.last_sync_ms > 0 {
+            rows.push(ViewRow {
+                kind: "budget_read_error",
+                key: "usage-budget-error",
+                label: "Budget configuration unavailable",
+                value: "Budget limits and warning thresholds could not be loaded. Quota Windows remain visible.",
+            })
+        }
+        return
+    }
+
+    if privacy {
+        rows.push(ViewRow {
+            kind: "budget_global",
+            key: "budget-global",
+            label: "Global monthly budget",
+            status: "Redacted",
+            value: "Redacted",
+            detail: "Monthly cap and soft warning threshold are hidden while Privacy Mode is active.",
+            tabular: true,
+        })
+    } else if budgets.global_monthly_usd is .Some(limit) {
+        let warning = find_budget_warning(state.snapshot, "global", "")
+        let status = match warning {
+            .Some(w) => if w.hard_capped { "Hard cap" } else { "Soft warning" }
+            .None => "Configured"
+        }
+        let detail = match warning {
+            .Some(w) => "Soft warning at ${budgets.soft_warning_pct}% · Hard cap enforced · ${usd_amount_text(w.spent_usd)} spent (${w.used_pct}%)"
+            .None => "Soft warning at ${budgets.soft_warning_pct}% · Hard cap enforced at 100%"
+        }
+        rows.push(ViewRow {
+            kind: "budget_global",
+            key: "budget-global",
+            label: "Global monthly budget",
+            status,
+            value: "${usd_amount_text(limit)} USD / month",
+            detail,
+            tabular: true,
+        })
+    } else {
+        rows.push(ViewRow {
+            kind: "budget_global",
+            key: "budget-global",
+            label: "Global monthly budget",
+            status: "Not configured",
+            value: "Not configured",
+            detail: "No global monthly USD budget is set. Soft warning threshold: ${budgets.soft_warning_pct}%.",
+            tabular: true,
+        })
+    }
+
+    if state.config is .Some(config) {
+        for i in 0..config.accounts.len() {
+            let account = config.accounts[i]
+            if privacy {
+                let policy = if account.budget_hard_cap {
+                    "Hard cap policy enabled"
+                } else {
+                    "Soft warning policy only"
+                }
+                rows.push(ViewRow {
+                    kind: "budget_account",
+                    key: "budget-account-redacted:$i",
+                    label: "Redacted Upstream Account #${i + 1}",
+                    status: "Redacted",
+                    value: "Redacted",
+                    detail: "Monthly budget and warning threshold redacted · $policy",
+                    tabular: true,
+                })
+                continue
+            }
+            let display_label = if account.label.is_empty() { account.id.clone() } else { account.label.clone() }
+            if account.monthly_budget_usd is .Some(limit) {
+                let warning = find_budget_warning(state.snapshot, "account", account.id)
+                let status = match warning {
+                    .Some(w) => if w.hard_capped { "Hard cap" } else { "Soft warning" }
+                    .None => if account.enabled { "Configured" } else { "Disabled" }
+                }
+                let cap_text = if account.budget_hard_cap { "Hard cap on" } else { "Soft warning only" }
+                let parts: Vec<str> = [
+                    "Warning at ${account.budget_soft_warning_pct}%",
+                    cap_text,
+                ]
+                if warning is .Some(w) {
+                    parts.push("${usd_amount_text(w.spent_usd)} spent (${w.used_pct}%)")
+                }
+                if !account.enabled {
+                    parts.push("Account disabled")
+                }
+                rows.push(ViewRow {
+                    kind: "budget_account",
+                    key: "budget-account:${account.id}",
+                    account_id: account.id.clone(),
+                    provider_id: account.provider_id.clone(),
+                    label: display_label,
+                    status,
+                    value: "${usd_amount_text(limit)} USD / month",
+                    detail: std.text.join(parts, " · "),
+                    tabular: true,
+                })
+            } else {
+                rows.push(ViewRow {
+                    kind: "budget_account",
+                    key: "budget-account:${account.id}",
+                    account_id: account.id.clone(),
+                    provider_id: account.provider_id.clone(),
+                    label: display_label,
+                    status: "Not configured",
+                    value: "Not configured",
+                    detail: if account.enabled {
+                        "No monthly USD budget configured for this Upstream Account."
+                    } else {
+                        "No monthly USD budget configured · Account disabled."
+                    },
+                    tabular: true,
+                })
+            }
+        }
+    }
+
+    rows.push(admin_note(
+        "Budget editing requires an admin bearer token; this pairing session is read-only for budgets.",
+    ))
+}
+
+priv fn usage_rows(state: DashboardState) -> Vec<ViewRow> {
+    let rows: Vec<ViewRow> = []
+    if state.snapshot.is_none() && state.config.is_none() && state.budgets.is_none() {
+        rows.push(row("empty", "Usage not loaded", "Connect to a Gateway to load Quota Windows and budgets."))
+        return rows
+    }
+    let privacy = usage_privacy_active(state)
+    if privacy {
+        rows.push(ViewRow {
+            kind: "privacy",
+            key: "usage-privacy",
+            label: "Privacy Mode active",
+            value: "Identities and monetary budget or cost figures are redacted. Nonmonetary Quota Windows remain visible.",
+        })
+    }
+    let accounts = if privacy { Map.new<str, OverviewAccount>() } else { usage_account_identities(state) }
+
+    if state.snapshot is .Some(snapshot) {
+        append_budget_alerts(mut rows, snapshot, accounts, privacy)
+    }
+    append_budget_rows(mut rows, state, privacy)
+
+    let .Some(snapshot) = state.snapshot else {
+        if state.last_sync_ms > 0 {
+            rows.push(ViewRow {
+                kind: "snapshot_read_error",
+                key: "usage-snapshot-error",
+                label: "Quota snapshot unavailable",
+                value: "Quota Windows and live budget warnings could not be loaded. Configured budgets remain visible.",
+            })
+        }
+        return rows
+    }
+
+    if snapshot.windows.is_empty() {
+        rows.push(ViewRow {
+            kind: "quota_empty",
+            key: "usage-quota-empty",
+            label: "No Quota Windows observed yet",
+            value: "Quota Windows appear after the first routed request, rate-limit header, or usage poll.",
+        })
+        return rows
+    }
+
+    for i in 0..snapshot.windows.len() {
+        let window = snapshot.windows[i]
+        let id = if privacy { "" } else { window.account_id.clone() }
+        rows.push(usage_window_row(window, overview_identity(accounts, id), privacy, i))
+    }
+    rows
+}
