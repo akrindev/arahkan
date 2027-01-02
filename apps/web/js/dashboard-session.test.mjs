@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  describeRouteActivity,
   SessionCustody,
   SseConnection,
   classifyAccountToggleResponse,
@@ -14,6 +15,32 @@ import {
   requestPairingSession,
   parseRowAction,
 } from "./dashboard-session.js";
+
+test("Route graph uses observed Target states and fails closed when activity is absent or stale", () => {
+  const targets = [
+    { activity: "serving" }, { activity: "cooldown" }, { activity: "reauth" },
+    { activity: "unobserved" }, { activity: "stale" }, {}, { activity: "unknown" },
+  ];
+  const route = { targets, allow_paid_spillover: true };
+  assert.deepEqual(describeRouteActivity(route), {
+    targets: ["serving", "cooldown", "reauth", "unobserved", "stale", "configured", "configured"],
+    spillover: "unavailable",
+  });
+  assert.deepEqual(describeRouteActivity({ ...route, spillover_activity: "active" }, { stale: true }), {
+    targets: Array(7).fill("stale"), spillover: "stale",
+  });
+  assert.deepEqual(describeRouteActivity({ ...route, spillover_activity: "active" }, { redacted: true }), {
+    targets: Array(7).fill("configured"), spillover: "unavailable",
+  });
+});
+
+test("Route graph allows paid flow only while the configured branch is observed active", () => {
+  const route = { targets: [], allow_paid_spillover: true };
+  for (const activity of ["active", "inactive", "stale"]) {
+    assert.equal(describeRouteActivity({ ...route, spillover_activity: activity }).spillover, activity);
+  }
+  assert.equal(describeRouteActivity({ ...route, allow_paid_spillover: false, spillover_activity: "active" }).spillover, "blocked");
+});
 
 test("A pairing link restores only a known Dashboard destination", () => {
   const destinations = ["overview", "routes"];

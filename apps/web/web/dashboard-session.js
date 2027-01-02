@@ -59,6 +59,26 @@ export function isAllowedGatewayOrigin(origin) {
 
 // Parse serialized row action strings while preserving colons inside
 // account IDs (for example "toggle_account:team:prod:true").
+// Serving observations are optional. Configuration, stale data, and redaction
+// cannot establish an active path.
+export function describeRouteActivity(route, { stale = false, redacted = false } = {}) {
+  const observed = ["serving", "unobserved", "cooldown", "reauth", "stale"];
+  const targets = route.targets.map(({ activity }) => {
+    if (redacted) return "configured";
+    if (stale) return "stale";
+    return observed.includes(activity) ? activity : "configured";
+  });
+  let spillover = "blocked";
+  if (route.allow_paid_spillover) {
+    spillover = "unavailable";
+    if (!redacted) {
+      const activity = stale ? "stale" : route.spillover_activity;
+      if (["active", "inactive", "stale"].includes(activity)) spillover = activity;
+    }
+  }
+  return { targets, spillover };
+}
+
 export function parseRowAction(action) {
   if (typeof action !== "string") return null;
   if (action === "lock" || action === "sign_out" || action === "enable_privacy_mode") {

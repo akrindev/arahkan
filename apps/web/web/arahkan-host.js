@@ -9,6 +9,7 @@ import {
   SseConnection,
   classifyAccountToggleResponse,
   computeElapsedWindowPct,
+  describeRouteActivity,
   formatResetInfo,
   isAllowedGatewayOrigin,
   mergeReadFailures,
@@ -60,6 +61,9 @@ let pairingStatus = "idle";
 let retryCode = "";
 let focusAfterPairing = false;
 let privacyPending = false;
+let pendingProfile = false;
+let profileDraft = "";
+let updateRouteGraph;
 const pendingAccountToggles = new Map();
 const accountErrors = new Map();
 const expandedAccounts = new Set();
@@ -286,6 +290,38 @@ async function executeCommand(command) {
   if (command.kind === "toggle_account") {
     return executeAccountToggle(command, ticket);
   }
+  if (command.kind === "switch_profile") {
+    try {
+      const response = await api(command.path, {
+        method: command.method, body: command.body, signal: AbortSignal.timeout(10_000),
+      });
+      if (!session.isCurrent(ticket)) return;
+      if (response.status === 401) {
+        await handleSessionExpired("This pairing session expired or was revoked. Pair again to switch the Route Profile.");
+        return;
+      }
+      if (!response.ok) {
+        showBanner(`Could not switch the Route Profile. The Gateway returned HTTP ${response.status}.`);
+        return;
+      }
+      const profile = await response.json();
+      if (!session.isCurrent(ticket)) return;
+      const requestedProfile = JSON.parse(command.body).profile;
+      if (!isProfilePayload(profile) || profile.active_profile !== requestedProfile) {
+        throw new Error("Route Profile confirmation missing");
+      }
+      if (profileDraft === requestedProfile) profileDraft = "";
+      readFailures = mergeReadFailures(readFailures, { profile: false });
+      syncOverviewReadFailures();
+      await push({ type: "profile", profile_response: profile });
+    } catch {
+      if (session.isCurrent(ticket)) {
+        reconnectNow();
+        showBanner("The Dashboard could not confirm the Route Profile with the Gateway. Check the active profile after reconnecting.");
+      }
+    }
+    return;
+  }
   const privacy = command.kind === "enable_privacy_mode";
   if (privacy) {
     if (privacyPending) return;
@@ -293,7 +329,6 @@ async function executeCommand(command) {
     render();
   }
   const messages = {
-    switch_profile: ["switch the Route Profile", "Route Profile switched."],
     submit_credential: ["save the credential", "Credential saved."],
     enable_privacy_mode: ["enable Privacy Mode", "Privacy Mode enabled."],
   };
@@ -365,6 +400,12 @@ function isConfigPayload(parsed) {
   );
 }
 
+function isProfilePayload(parsed) {
+  return Number.isSafeInteger(parsed?.seq) && typeof parsed.active_profile === "string"
+    && Array.isArray(parsed.available_profiles)
+    && parsed.available_profiles.every((profile) => typeof profile === "string");
+}
+
 function syncOverviewReadFailures() {
   overviewReadFailures = [
     readFailures.snapshot && "Quota snapshot",
@@ -406,7 +447,7 @@ async function refreshState(signal = eventsConnection.controller?.signal, target
   const snapshotOk = want("snapshot") && isSnapshotPayload(snapshot);
   const budgetsOk = want("budgets") && isBudgetsPayload(budgets);
   const configOk = want("config") && isConfigPayload(config);
-  const profileOk = want("profile") && Boolean(profile);
+  const profileOk = want("profile") && isProfilePayload(profile);
   const record = (key, ok, res) => {
     updates[key] = !ok;
     if (ok) delete readFailureStatuses[key];
@@ -693,6 +734,8 @@ function resetPairing(status) {
   retryCode = "";
   focusAfterPairing = false;
   privacyPending = false;
+  pendingProfile = false;
+  profileDraft = "";
   pendingAccountToggles.clear();
   accountErrors.clear();
   expandedAccounts.clear();
@@ -762,6 +805,7 @@ const ICONS = {
   moon: "M19.8 14.2A8 8 0 0 1 9.8 4.2 8 8 0 1 0 19.8 14.2Z",
   toggle_account: "M4 9h16v6H4z M8 12h.01",
   switch_profile: "M4 8h15m-4-4 4 4-4 4 M20 16H5m4-4-4 4 4 4",
+  client: "M4 5h16v11H4z M9 20h6 M12 16v4",
   save: "M5 4h12l2 2v14H5z M8 4v5h8V4 M8 20v-6h8v6",
   arrow: "M6 12h12m-5-5 5 5-5 5",
   chevron_down: "M6 9l6 6 6-6",
@@ -841,7 +885,6 @@ const SECTION_DESCRIPTIONS = {
 };
 const GROUPS = {
   providers: [["Providers", ["provider"]], ["Upstream Accounts", ["account", "credential_form", "note"]]],
-  routes: [["Route Profiles", ["profile"]], ["Routes", ["route", "empty", "note"]]],
   usage: [["Budget", ["stat", "alert", "note"]], ["Quota Windows", ["meter", "empty"]]],
   settings: [["Privacy", ["privacy"]], ["Advanced Gateway settings", ["stat", "note"]]],
 };
@@ -1649,6 +1692,263 @@ function renderProvidersSection() {
   if (noteRow) updateText($("providers-admin-note"), noteRow.detail);
 }
 
+// Route chains render the Gateway configuration until serving metadata is available.
+const ROUTE_STRATEGIES = {
+  "priority-fallback": ["Priority fallback", "Tries eligible Targets in the order shown and falls back when the policy permits."],
+  weighted: ["Weighted", "Higher configured weights give eligible Targets a larger share of first attempts."],
+  "round-robin": ["Round robin", "Rotates the first attempt across eligible Targets."],
+  "lowest-latency": ["Lowest latency", "Prefers eligible Targets with the lowest measured latency."],
+  "cost-aware": ["Cost aware", "Prefers free-tier Targets, then lower configured costs among eligible Targets."],
+  "quota-aware": ["Quota aware", "Prefers eligible Targets with more quota remaining."],
+};
+
+const ROUTE_TARGET_STATUS = {
+  configured: "Configured",
+  serving: "Serving",
+  unobserved: "Unobserved",
+  cooldown: "Cooldown",
+  reauth: "Reauthentication required",
+  stale: "Activity stale",
+};
+const SPILLOVER_STATUS = { active: "Active", inactive: "Inactive", stale: "Activity stale", unavailable: "Activity unavailable" };
+
+function routeSvg(tag, className) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  node.setAttribute("class", className);
+  return node;
+}
+
+function routeNode(tag, className, mark, title, detail) {
+  const node = el(tag, `route-node ${className}`);
+  const copy = el("div");
+  copy.append(el("strong", null, title), el("small", null, detail));
+  node.append(mark, copy);
+  return node;
+}
+
+function routePath(node, path) {
+  if (!node) {
+    node = routeSvg("g", "route-path");
+    const pulse = routeSvg("path", "route-pulse");
+    pulse.setAttribute("pathLength", "100");
+    node.append(routeSvg("path", "route-line"), routeSvg("path", "route-arrow"), pulse);
+  }
+  const { start, end, turn, vertical, serving, paid, width } = path;
+  const line = turn === undefined
+    ? `M ${start.x} ${start.y} L ${end.x} ${end.y}`
+    : `M ${start.x} ${start.y} H ${turn} V ${end.y} H ${end.x}`;
+  const arrow = vertical
+    ? `M ${end.x - 4} ${end.y - 6} L ${end.x} ${end.y} L ${end.x + 4} ${end.y - 6}`
+    : `M ${end.x - 6} ${end.y - 4} L ${end.x} ${end.y} L ${end.x - 6} ${end.y + 4}`;
+  node.children[0].setAttribute("d", line);
+  node.children[1].setAttribute("d", arrow);
+  node.children[2].setAttribute("d", line);
+  node.toggleAttribute("data-flow", Boolean(serving));
+  node.toggleAttribute("data-paid", Boolean(paid));
+  node.style.setProperty("--route-width", `${width ?? 1.5}px`);
+  return node;
+}
+
+// View seam for the Route graph. Activity describes an observed path and is absent
+// in production until the Gateway exposes serving metadata.
+export function createRouteGraph(container) {
+  const lines = routeSvg("svg", "route-lines");
+  lines.setAttribute("aria-hidden", "true");
+  const client = routeNode("div", "", icon("client"), "Client", "Inference request");
+  const brand = el("img");
+  brand.src = "./favicon.png";
+  brand.alt = "";
+  brand.width = brand.height = 20;
+  const gateway = routeNode("div", "route-gateway-node", brand, "Arahkan", "");
+  const targets = el("ol", "route-targets");
+  targets.setAttribute("aria-label", "Targets, Tier Pools, and paid spillover");
+  container.classList.add("route-graph");
+  container.replaceChildren(lines, client, gateway, targets);
+  let branches = [];
+  let previous;
+  const compact = matchMedia("(max-width: 790px)");
+
+  function draw() {
+    if (!container.clientWidth || !branches.length) return;
+    const origin = container.getBoundingClientRect();
+    const point = (node, horizontal, vertical) => {
+      const rect = node.getBoundingClientRect();
+      return { x: rect.left - origin.left + rect.width * horizontal, y: rect.top - origin.top + rect.height * vertical };
+    };
+    const mobile = compact.matches;
+    const input = {
+      key: "input",
+      start: mobile ? point(client, .5, 1) : point(client, 1, .5),
+      end: mobile ? point(gateway, .5, 0) : point(gateway, 0, .5),
+      vertical: mobile,
+      serving: branches.some((branch) => branch.serving),
+    };
+    const paths = branches.map((branch, index) => {
+      const end = point(targets.children[index], 0, .5);
+      if (!mobile) {
+        const start = point(gateway, 1, .5);
+        return { ...branch, start, end, turn: (start.x + end.x) / 2 };
+      }
+      const rail = point(gateway, 0, 1);
+      rail.x += (end.x - rail.x) / 2;
+      return { ...branch, start: rail, end, turn: rail.x };
+    });
+    // Put observed paths above the shared static rail.
+    paths.sort((a, b) => Number(a.serving) - Number(b.serving));
+    reconcile(lines, [input, ...paths], (path) => path.key, routePath);
+  }
+
+  const resize = new ResizeObserver(draw);
+  resize.observe(container);
+
+  return (route, { stale = false, redacted = false } = {}) => {
+    const next = JSON.stringify([route, stale, redacted]);
+    if (previous === next) return;
+    previous = next;
+    if (!route) {
+      branches = [];
+      targets.replaceChildren();
+      lines.replaceChildren();
+      updateText(gateway.querySelector("small"), "");
+      return;
+    }
+    updateText(gateway.querySelector("small"), route.name);
+    const activity = describeRouteActivity(route, { stale, redacted });
+    const weighted = route.strategy === "weighted";
+    const priority = route.strategy === "priority-fallback";
+    const largest = route.targets.reduce((max, target) => Math.max(max, target.weight), 1);
+    const cards = route.targets.map((target, index) => {
+      const statusId = activity.targets[index];
+      const serving = statusId === "serving";
+      const mark = providerMark(target.provider);
+      const title = target.provider
+        ? providerIdentity(target.provider)?.[0] ?? target.provider
+        : "Target";
+      const account = target.account === "Redacted Upstream Account"
+        ? target.account : `Upstream Account · ${target.account}`;
+      const node = routeNode("li", "", mark, title, account);
+      const copy = node.lastElementChild;
+      copy.append(el("span", "route-model", target.model));
+      const status = el("div", "route-node-status");
+      if (priority) status.append(el("span", null, `Order ${index + 1}`));
+      if (weighted) status.append(el("span", null, `Weight ${target.weight}`));
+      const label = el("span", null, ROUTE_TARGET_STATUS[statusId]);
+      label.dataset.tone = serving ? "serving" : ["cooldown", "reauth", "stale"].includes(statusId) ? "stopped" : "";
+      status.append(label);
+      node.append(status);
+      return { node, key: `target-${index}`, serving, width: weighted ? 1.5 + 3 * (target.weight / largest) : 1.5 };
+    });
+    if (route.tier_pools.length || !route.targets.length) {
+      const pools = redacted ? "Hidden in Privacy Mode" : route.tier_pools.join(", ") || "None configured";
+      const node = routeNode("li", "", icon("providers"), "Configured Tier Pools", pools);
+      node.append(el("span", "route-node-status", "Membership resolved by the Gateway"));
+      cards.push({ node, key: "pools", serving: false });
+    }
+    const allowed = activity.spillover !== "blocked";
+    const serving = activity.spillover === "active";
+    const paid = routeNode("li", "route-paid-node", icon("routes"), "Paid spillover",
+      allowed ? "Allowed by configuration" : "Blocked by configuration");
+    if (allowed) {
+      const paidStatus = el("span", "route-node-status", SPILLOVER_STATUS[activity.spillover]);
+      paidStatus.dataset.tone = serving ? "serving" : "";
+      paid.append(paidStatus);
+    }
+    cards.push({ node: paid, key: "paid", serving, paid: true });
+    targets.replaceChildren(...cards.map((card) => card.node));
+    branches = cards;
+    draw();
+  };
+}
+
+function renderRouteProfile(routes) {
+  const active = routes.active_profile;
+  const select = $("route-profile-select");
+  const button = $("route-profile-submit");
+  const profiles = view.rows.filter((row) => row.kind === "profile");
+  updateText($("route-active-profile"), active || "Awaiting Gateway");
+  updateText($("route-profile-lifetime"), routes.default_profile
+    ? `Applies at runtime. The Gateway returns to ${routes.default_profile} after restart.`
+    : "Applies at runtime. The Gateway returns to its default after restart.");
+  if (profileDraft && !profiles.some((profile) => profile.label === profileDraft)) profileDraft = "";
+  reconcile(select, profiles, (profile) => profile.label, (node, profile) => {
+    if (node) return node;
+    const option = el("option", null, profile.label);
+    option.value = profile.label;
+    return option;
+  });
+  select.value = profileDraft || active;
+  if (select.selectedIndex === -1 && profiles.length) select.selectedIndex = 0;
+  $("route-profile-form").hidden = !profiles.length;
+  button.setAttribute("aria-disabled", String(pendingProfile || !synchronized || readFailures.profile
+    || !profiles.some((profile) => profile.label === select.value && profile.enabled)));
+  button.setAttribute("aria-busy", String(pendingProfile));
+  updateText(button.lastElementChild, pendingProfile ? "Applying…" : "Apply");
+}
+
+function renderRoutesSection() {
+  const routes = view.routes;
+  const content = $("routes-content");
+  const select = $("route-select");
+  if (!routes) {
+    if (!content.hidden) {
+      select.replaceChildren();
+      updateRouteGraph();
+    }
+    content.hidden = true;
+    return;
+  }
+  content.hidden = false;
+  renderRouteProfile(routes);
+  const unavailable = [readFailures.config && "Route configuration", readFailures.profile && "Route Profiles"].filter(Boolean);
+  $("routes-notice").hidden = !unavailable.length;
+  updateText($("routes-notice-text"), unavailable.length ? `Could not refresh ${unavailable.join(" or ")} from the Gateway.` : "");
+
+  let fragment = location.hash;
+  const maskedFragment = /^#routes\/@([1-9]\d*)$/.exec(fragment);
+  if (routes.redacted && fragment.startsWith("#routes/") && !maskedFragment) {
+    const previous = Array.from(select.options).findIndex((option) => option.value === fragment);
+    fragment = previous < 0 ? "#routes" : `#routes/@${previous + 1}`;
+    history.replaceState(null, "", fragment);
+  }
+  const options = routes.chains.map((route, index) => ({
+    route, key: `#routes/${routes.redacted ? `@${index + 1}` : encodeURIComponent(route.name)}`,
+  }));
+  reconcile(select, options, (option) => option.key, (node, { route, key }) => {
+    if (!node) node = el("option");
+    updateText(node, route.name);
+    node.value = key;
+    return node;
+  });
+  const selected = !routes.redacted && maskedFragment
+    ? options[Number(maskedFragment[1]) - 1]
+    : fragment.startsWith("#routes/") ? options.find((option) => option.key === fragment) : options[0];
+  const route = selected?.route;
+  if (selected && (fragment === "#routes" || (!routes.redacted && maskedFragment))) {
+    history.replaceState(null, "", selected.key);
+  }
+  select.value = selected?.key ?? "";
+  $("route-picker").hidden = !options.length;
+  $("route-detail").hidden = !route;
+  $("route-empty").hidden = Boolean(route);
+  const stale = view.read_only || !synchronized || readFailures.config;
+  updateRouteGraph(route, { stale, redacted: routes.redacted });
+  if (!route) {
+    updateText($("route-strategy-name"), "");
+    updateText($("route-strategy-description"), "");
+    updateText($("route-empty"), !routes.loaded
+      ? (readFailures.config ? "Retry reads to load the Route configuration." : "Waiting for Route configuration.")
+      : options.length ? "This Route is unavailable. Choose another Route."
+      : "No Routes configured. Add a [[routes]] entry in arahkan.toml and restart the Gateway.");
+    return;
+  }
+  const [name, description] = Object.hasOwn(ROUTE_STRATEGIES, route.strategy)
+    ? ROUTE_STRATEGIES[route.strategy] : [route.strategy, "Strategy details are unavailable."];
+  updateText($("route-strategy-name"), name);
+  updateText($("route-strategy-description"), description);
+  updateText($("route-observation"), stale ? "Last known configuration. Live Route activity is unavailable."
+    : "Live Target activity and effective Route Profile overrides are unavailable.");
+}
+
 function usageStatusTone(status, bottleneck) {
   if (status === "Hard cap" || status === "Exhausted" || status === "Exhausted · Stale") return "accent";
   if (bottleneck || status === "Soft warning" || status === "Stale") return "warning";
@@ -2108,9 +2408,10 @@ function renderNavigation() {
 }
 
 async function selectSection(focus = false) {
-  const id = location.hash.slice(1);
+  const id = location.hash.startsWith("#routes/") ? "routes" : location.hash.slice(1);
   const section = view.nav.find((item) => item.id === id)?.id ?? "overview";
   if (section !== view.section) await push({ type: "select_section", id: section });
+  else if (section === "routes") renderRoutesSection();
   if (focus) {
     $("section-title").focus({ preventScroll: true });
     window.scrollTo(0, 0);
@@ -2189,8 +2490,9 @@ function render() {
   setNotice("banner", errorMessage);
   renderOverview();
   renderProvidersSection();
+  renderRoutesSection();
   renderUsageSection();
-  $("rows").hidden = !$("overview-content").hidden || !$("providers-content").hidden || !$("usage-content").hidden;
+  $("rows").hidden = ["overview", "providers", "routes", "usage"].some((id) => !$(id + "-content").hidden);
   if (dashboard && !$("rows").hidden) renderContent();
   renderProviders();
   renderGateway();
@@ -2224,6 +2526,38 @@ async function boot() {
   $("quota-title").prepend(icon("quota"));
   $("usage-budgets-title").prepend(icon("budget"));
   $("usage-windows-title").prepend(icon("quota"));
+  $("route-profile-title").prepend(icon("switch_profile"));
+  $("route-chain-title").prepend(icon("routes"));
+  $("routes-retry").prepend(icon("retry"));
+  $("routes-retry").addEventListener("click", reconnectNow);
+  updateRouteGraph = createRouteGraph($("route-graph"));
+  $("route-select").addEventListener("change", ({ target }) => {
+    if (!target.value || target.value === location.hash) return;
+    history.pushState(null, "", target.value);
+    renderRoutesSection();
+  });
+  $("route-profile-select").addEventListener("change", ({ target }) => {
+    profileDraft = target.value;
+    renderRouteProfile(view.routes);
+  });
+  const applyProfile = $("route-profile-submit");
+  applyProfile.replaceChildren(icon("switch_profile"), el("span", null, "Apply"));
+  $("route-profile-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (applyProfile.getAttribute("aria-disabled") === "true") return;
+    const ticket = session.ticket();
+    pendingProfile = true;
+    showFeedback("");
+    renderRouteProfile(view.routes);
+    try {
+      await push({ type: "switch_profile", profile: $("route-profile-select").value });
+    } finally {
+      if (session.isCurrent(ticket)) {
+        pendingProfile = false;
+        render();
+      }
+    }
+  });
   $("overview-retry").prepend(icon("retry"));
   $("overview-retry").addEventListener("click", reconnectNow);
   $("providers-retry").prepend(icon("retry"));

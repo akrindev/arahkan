@@ -89,6 +89,50 @@
           <div id="provider-groups" class="section-stack"></div>
           <p id="providers-admin-note" class="providers-note panel muted" hidden></p>
         </div>
+        <div id="routes-content" class="section-stack" hidden>
+          <section aria-labelledby="route-profile-title">
+            <h2 id="route-profile-title" class="overview-heading">Route Profile</h2>
+            <div class="panel route-profile">
+              <div>
+                <span class="route-label">Active on this Gateway</span>
+                <p id="route-active-profile" class="route-active-profile" role="status"></p>
+                <p id="route-profile-lifetime" class="muted"></p>
+              </div>
+              <form id="route-profile-form" class="route-profile-form" hidden>
+                <label for="route-profile-select">Choose Route Profile</label>
+                <div class="route-controls">
+                  <select id="route-profile-select" aria-describedby="route-profile-lifetime"></select>
+                  <button class="primary" type="submit" id="route-profile-submit">Apply</button>
+                </div>
+              </form>
+            </div>
+          </section>
+          <div id="routes-notice" class="overview-notice panel" hidden>
+            <p id="routes-notice-text" class="notice-inline" role="status"></p>
+            <button type="button" id="routes-retry">Retry reads</button>
+          </div>
+          <section aria-labelledby="route-chain-title">
+            <div class="route-heading">
+              <h2 id="route-chain-title" class="overview-heading">Route chain</h2>
+              <div class="route-controls" id="route-picker" hidden>
+                <label for="route-select">Route</label>
+                <select id="route-select"></select>
+              </div>
+            </div>
+            <div id="route-empty" class="panel overview-message" hidden></div>
+            <div id="route-detail" class="panel" hidden>
+              <div class="route-strategy">
+                <div>
+                  <p class="route-label">Configured strategy</p>
+                  <h3 id="route-strategy-name"></h3>
+                  <p id="route-strategy-description" class="muted"></p>
+                </div>
+                <p id="route-observation" class="route-observation muted"></p>
+              </div>
+              <div id="route-graph"></div>
+            </div>
+          </section>
+        </div>
         <div id="usage-content" class="section-stack" hidden>
           <div id="usage-notice" class="overview-notice panel" hidden>
             <p id="usage-notice-text" class="notice-inline" role="status"></p>

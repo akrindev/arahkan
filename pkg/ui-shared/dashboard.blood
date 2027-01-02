@@ -219,7 +219,7 @@ pub fn update(mut state: DashboardState, move msg: DashboardMsg) {
             }
         }
         .SwitchProfile(profile) => {
-            if state.read_only() || profile.is_empty() { return }
+            if state.read_only() || profile == state.active_profile || !state.available_profiles.contains(profile) { return }
             state.pending.push(GatewayCommand {
                 kind: "switch_profile", method: "PUT", path: "/api/v1/profile",
                 body: std.json.encode(arahkan.domain.ProfileSwitchRequest { profile }),
@@ -500,6 +500,8 @@ pub struct DashboardView {
     pub rows: Vec<ViewRow> = []
     pub gateway_panel: Vec<ViewRow> = []
     pub provider_ids: Vec<str> = []
+    @std.Json(omit_empty)
+    pub routes: Option<RoutesView> = .None
 }
 
 priv fn row(kind: str, label: str, value: str) -> ViewRow {
@@ -520,12 +522,7 @@ priv fn admin_note(detail: str) -> ViewRow {
 
 priv fn route_rows(state: DashboardState) -> Vec<ViewRow> {
     let rows: Vec<ViewRow> = []
-    let profiles = if state.available_profiles.is_empty() {
-        arahkan.domain.all_profile_names()
-    } else {
-        state.available_profiles.clone()
-    }
-    for profile in profiles {
+    for profile in state.available_profiles {
         rows.push(ViewRow {
             kind: "profile", label: profile.clone(),
             value: if profile == state.active_profile { "Active" } else { "" },
@@ -534,20 +531,23 @@ priv fn route_rows(state: DashboardState) -> Vec<ViewRow> {
         })
     }
     if state.config is .Some(config) {
+        let redacted = config.gateway.privacy_mode || usage_privacy_active(state)
         for route in config.routes {
             let targets = ""
-            for target in route.targets {
-                if !targets.is_empty() { targets.push(", ") }
-                targets.push("${target.account_id}/${target.model_id}")
+            if !redacted {
+                for target in route.targets {
+                    if !targets.is_empty() { targets.push(", ") }
+                    targets.push("${target.account_id}/${target.model_id}")
+                }
             }
             rows.push(ViewRow {
-                kind: "route", label: route.name.clone(),
+                kind: "route", label: if redacted { "Redacted Route" } else { route.name.clone() },
                 value: route.strategy.clone(), detail: targets,
             })
         }
     }
-    if rows.len() == profiles.len() {
-        rows.push(row("empty", "No routes to display", "Routes configured on this Gateway appear here."))
+    if rows.len() == state.available_profiles.len() {
+        rows.push(row("empty", "No Routes to display", "Add a [[routes]] entry in arahkan.toml and restart the Gateway."))
     }
     rows.push(admin_note("Route editing requires an admin bearer token; this pairing session can switch the Route Profile only."))
     rows
@@ -638,9 +638,10 @@ pub fn render(state: DashboardState, width_px: u32) -> DashboardView {
     }
     let provider_ids: Vec<str> = []
     let snapshot_redacted = if state.snapshot is .Some(snapshot) { snapshot.privacy_redacted } else { false }
+    let redacted = snapshot_redacted || usage_privacy_active(state)
     if state.config is .Some(config) {
         for provider in config.providers {
-            provider_ids.push(if snapshot_redacted || config.gateway.privacy_mode { "redacted" } else { provider.id.clone() })
+            provider_ids.push(if redacted || config.gateway.privacy_mode { "redacted" } else { provider.id.clone() })
         }
     }
     DashboardView {
@@ -656,5 +657,6 @@ pub fn render(state: DashboardState, width_px: u32) -> DashboardView {
         rows,
         gateway_panel: gateway_panel_rows(state),
         provider_ids: move provider_ids,
+        routes: if state.section == .Routes { .Some(routes_view(state)) } else { .None },
     }
 }

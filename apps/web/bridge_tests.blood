@@ -9,7 +9,8 @@ test "Web bridge push renders a view and drain returns queued commands once" {
     assert pushed.contains("\"view\"")
     assert pushed.contains("\"section\":\"overview\"")
     assert pushed.contains("\"breakpoint\":\"wide\"")
-    let state_json = extract_state(pushed)
+    let profiles = handle_push("{\"state\":${extract_state(pushed)},\"event\":{\"type\":\"profile\",\"profile_response\":{\"seq\":4,\"active_profile\":\"balanced\",\"available_profiles\":[\"balanced\",\"free-first\"]}}}")
+    let state_json = extract_state(profiles)
     let switched = handle_push(
         "{\"state\":$state_json,\"width\":390,\"event\":{\"type\":\"switch_profile\",\"profile\":\"free-first\"}}",
     )
@@ -21,11 +22,76 @@ test "Web bridge push renders a view and drain returns queued commands once" {
     assert drained_again.contains("\"commands\":[]")
 }
 
+test "Web Routes offer Gateway profiles and wait for confirmation before changing the active profile" {
+    let connected = handle_push(r#"{"event":{"type":"connection","state":"connected","now_ms":1000}}"#)
+    let selected = handle_push("{\"state\":${extract_state(connected)},\"event\":{\"type\":\"select_section\",\"id\":\"routes\"}}")
+    let before = std.json.Cursor.new(std.bytes.of_str(selected)).field("view")?.decode<arahkan.ui_shared.DashboardView>()?
+    assert !before.rows.any { entry => entry.kind == "profile" }
+    let unknown = handle_push("{\"state\":${extract_state(selected)},\"event\":{\"type\":\"switch_profile\",\"profile\":\"fastest\"}}")
+    assert handle_drain("{\"state\":${extract_state(unknown)}}").contains("\"commands\":[]")
+    let options = handle_push("{\"state\":${extract_state(selected)},\"event\":{\"type\":\"profile\",\"profile_response\":{\"seq\":8,\"active_profile\":\"balanced\",\"available_profiles\":[\"balanced\",\"fastest\"]}}}")
+    let requested = handle_push("{\"state\":${extract_state(options)},\"event\":{\"type\":\"switch_profile\",\"profile\":\"fastest\"}}")
+    let pending = std.json.Cursor.new(std.bytes.of_str(requested)).field("view")?.decode<arahkan.ui_shared.DashboardView>()?
+    assert pending.rows.any { entry => entry.kind == "profile" && entry.label == "balanced" && entry.value == "Active" }
+    let drained = handle_drain("{\"state\":${extract_state(requested)}}")
+    assert drained.contains("/api/v1/profile")
+    let confirmed = handle_push("{\"state\":${extract_state(drained)},\"event\":{\"type\":\"profile\",\"profile_response\":{\"seq\":9,\"active_profile\":\"fastest\",\"available_profiles\":[\"balanced\",\"fastest\"]}}}")
+    let after = std.json.Cursor.new(std.bytes.of_str(confirmed)).field("view")?.decode<arahkan.ui_shared.DashboardView>()?
+    assert after.rows.any { entry => entry.kind == "profile" && entry.label == "fastest" && entry.value == "Active" }
+    assert !after.rows.any { entry => entry.kind == "profile" && entry.label == "free-first" }
+}
+
 test "Web bridge rejects malformed input without trapping" {
     assert handle_push("not json").contains("\"error\"")
     assert handle_push(r#"{"state":null,"event":{"type":"nope"}}"#).contains("\"error\"")
     assert handle_drain("{}").contains("\"error\"")
     assert handle_push("").contains("\"error\"")
+}
+
+test "Web Route chain shows configured order, weights, Tier Pools and a redacted detail" {
+    let config = r#"{
+        "seq":10,
+        "gateway":{"host":"127.0.0.1","port":8787,"default_profile":"balanced","privacy_mode":false,"raw_retention_days":30},
+        "budgets":{},
+        "accounts":[{"id":"private-account","provider_id":"private-provider","label":"Private Account","enabled":true,"poll_usage":true,"tier":"free"}],
+        "routes":[
+            {"name":"private-priority","strategy":"priority-fallback","targets":[
+                {"account_id":"private-account","model_id":"fallback-model","priority":20},
+                {"account_id":"private-account","model_id":"primary-model","priority":10},
+                {"account_id":"private-account","model_id":"alternate-model","priority":10}]},
+            {"name":"private-weighted","strategy":"weighted",
+                "targets":[{"account_id":"private-account","model_id":"weighted-model","weight":70}]},
+            {"name":"private-pooled","strategy":"quota-aware","tier_pools":["private-pool"],"allow_paid_spillover":true}
+        ]
+    }"#
+    let selected = handle_push(r#"{"event":{"type":"select_section","id":"routes"}}"#)
+    let configured = handle_push("{\"state\":${extract_state(selected)},\"event\":{\"type\":\"config\",\"config\":$config,\"now_ms\":1000}}")
+    let view = std.json.Cursor.new(std.bytes.of_str(configured)).field("view")?.decode<arahkan.ui_shared.DashboardView>()?
+    let routes = view.routes ?? arahkan.ui_shared.RoutesView {}
+    assert routes.loaded
+    assert routes.default_profile == "balanced"
+    assert routes.chains[0].targets.map { target => target.model.clone() } == ["primary-model", "alternate-model", "fallback-model"]
+    assert routes.chains[1].targets[0].account == "Private Account"
+    assert routes.chains[1].targets[0].provider == "private-provider"
+    assert routes.chains[1].targets[0].weight == 70
+    assert routes.chains[2].tier_pools == ["private-pool"]
+    assert routes.chains[2].allow_paid_spillover
+
+    let snapshot = r#"{"seq":11,"active_profile":"balanced","privacy_redacted":true}"#
+    let redacted = handle_push("{\"state\":${extract_state(configured)},\"event\":{\"type\":\"snapshot\",\"snapshot\":$snapshot,\"now_ms\":1100}}")
+    let redacted_view = std.json.Cursor.new(std.bytes.of_str(redacted)).field("view")?.decode<arahkan.ui_shared.DashboardView>()?
+    let hidden = redacted_view.routes ?? arahkan.ui_shared.RoutesView {}
+    assert hidden.redacted
+    assert hidden.chains[0].name == "Redacted Route 1"
+    assert hidden.chains[1].name == "Redacted Route 2"
+    assert hidden.chains[1].targets[0].account == "Redacted Upstream Account"
+    assert hidden.chains[1].targets[0].provider.is_empty()
+    assert hidden.chains[1].targets[0].model == "Redacted model"
+    assert hidden.chains[2].tier_pools.is_empty()
+    assert hidden.chains[2].allow_paid_spillover
+    let rendered = std.json.encode(redacted_view)
+    assert !rendered.contains("private-")
+    assert !rendered.contains("weighted-model")
 }
 
 test "Web bridge retains the stale snapshot status until a new pairing starts" {
