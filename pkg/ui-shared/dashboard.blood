@@ -408,6 +408,23 @@ pub struct ViewRow {
     pub enabled: bool = true
     pub tabular: bool = false
     pub percent: u32 = 0
+    @std.Json(omit_empty)
+    pub key: str = ""
+    @std.Json(omit_empty)
+    pub destination: str = ""
+    @std.Json(omit_empty)
+    pub provider_id: str = ""
+    @std.Json(omit_empty)
+    pub status: str = ""
+    @std.Json(omit_empty)
+    pub period: str = ""
+    @std.Json(omit_empty)
+    pub reset_ms: Option<u64> = .None
+    @std.Json(omit_empty)
+    pub metric: str = ""
+    pub bottleneck: bool = false
+    @std.Json(omit_empty)
+    pub remaining_bps: Option<u32> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -432,43 +449,6 @@ priv fn row(kind: str, label: str, value: str) -> ViewRow {
 
 priv fn pct_text(bps: u32) -> str {
     "${(bps + 50) / 100}%"
-}
-
-priv fn overview_rows(state: DashboardState) -> Vec<ViewRow> {
-    let rows: Vec<ViewRow> = []
-    rows.push(ViewRow {
-        kind: "stat", label: "Active Route Profile",
-        value: if state.active_profile.is_empty() { "Unavailable" } else { state.active_profile.clone() },
-    })
-    if state.config is .Some(config) {
-        rows.push(row("inventory", "Providers", "${config.providers.len()}"))
-        rows.push(row("inventory", "Upstream Accounts", "${config.accounts.len()}"))
-        rows.push(row("inventory", "Routes", "${config.routes.len()}"))
-    }
-    if state.snapshot is .Some(snapshot) {
-        for account in snapshot.accounts {
-            let label = if account.label.is_empty() { account.account_id.clone() } else { account.label.clone() }
-            rows.push(ViewRow {
-                kind: "meter", label,
-                value: "${pct_text(account.remaining_bps)} remaining",
-                detail: account.provider_id.clone(),
-                enabled: !state.read_only(), tabular: true,
-                percent: (account.remaining_bps + 50) / 100,
-            })
-        }
-        for notice in snapshot.needs_reauth {
-            rows.push(ViewRow {
-                kind: "alert", label: "Needs re-authentication",
-                value: notice.label.clone(), detail: notice.account_id.clone(),
-            })
-        }
-        if snapshot.accounts.is_empty() {
-            rows.push(row("empty", "No quota observations yet", "Quota appears after a routed request or a provider poll reports a limit."))
-        }
-    } else {
-        rows.push(row("empty", "Quota unavailable", "Reconnect to the Gateway to load its quota snapshot."))
-    }
-    rows
 }
 
 // Structural edits are admin-only on the Control Plane; a pairing session
@@ -669,9 +649,10 @@ pub fn render(state: DashboardState, width_px: u32) -> DashboardView {
         .Connected => ""
     }
     let provider_ids: Vec<str> = []
+    let snapshot_redacted = if state.snapshot is .Some(snapshot) { snapshot.privacy_redacted } else { false }
     if state.config is .Some(config) {
         for provider in config.providers {
-            provider_ids.push(if config.gateway.privacy_mode { "redacted" } else { provider.id.clone() })
+            provider_ids.push(if snapshot_redacted || config.gateway.privacy_mode { "redacted" } else { provider.id.clone() })
         }
     }
     DashboardView {
