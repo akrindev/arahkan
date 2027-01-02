@@ -1,0 +1,76 @@
+namespace arahkan.ui_shared
+
+@derive(Eq, Show, std.Json)
+pub struct RouteChainTarget {
+    pub account: str
+    @std.Json(omit_empty)
+    pub account_id: str = ""
+    pub model: str
+    pub provider: str = ""
+    pub weight: u32 = 1
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RouteChain {
+    pub name: str
+    pub strategy: str
+    pub targets: Vec<RouteChainTarget>
+    pub tier_pools: Vec<str>
+    pub allow_paid_spillover: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RoutesView {
+    pub loaded: bool = false
+    pub redacted: bool = false
+    pub active_profile: str = ""
+    pub available_profiles: Vec<str> = []
+    pub default_profile: str = ""
+    pub chains: Vec<RouteChain> = []
+}
+
+priv fn routes_view(state: DashboardState) -> RoutesView {
+    let result = RoutesView {
+        active_profile: state.active_profile.clone(),
+        available_profiles: state.available_profiles.clone(),
+        redacted: usage_privacy_active(state),
+    }
+    let .Some(config) = state.config else { return result }
+    result.loaded = true
+    result.redacted = result.redacted || config.gateway.privacy_mode
+    result.default_profile = config.gateway.default_profile.clone()
+    for i in 0..config.routes.len() {
+        let route = config.routes[i]
+        let targets: Vec<RouteChainTarget> = []
+        let ordered = route.targets.clone()
+        if route.strategy == "priority-fallback" {
+            ordered.sort_by { a, b => a.priority.cmp(b.priority) }
+        }
+        for target in ordered {
+            let entry = RouteChainTarget {
+                account: if result.redacted { "Redacted Upstream Account" } else { target.account_id.clone() },
+                model: if result.redacted { "Redacted model" } else { target.model_id.clone() },
+                weight: target.weight,
+            }
+            if !result.redacted {
+                entry.account_id = target.account_id.clone()
+                for account in config.accounts {
+                    if account.id == target.account_id {
+                        entry.account = if account.label.is_empty() { account.id.clone() } else { account.label.clone() }
+                        entry.provider = account.provider_id.clone()
+                        break
+                    }
+                }
+            }
+            targets.push(move entry)
+        }
+        result.chains.push(RouteChain {
+            name: if result.redacted { "Redacted Route ${i + 1}" } else { route.name.clone() },
+            strategy: route.strategy.clone(),
+            targets: move targets,
+            tier_pools: if result.redacted { [] } else { route.tier_pools.clone() },
+            allow_paid_spillover: route.allow_paid_spillover,
+        })
+    }
+    result
+}

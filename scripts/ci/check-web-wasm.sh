@@ -103,8 +103,14 @@ const assert = require("node:assert");
   });
   assert.strictEqual(pushed.view.section, "overview");
   assert.strictEqual(pushed.view.nav.length, 5);
-  const switched = call("push_gateway_event", {
+  const profiles = call("push_gateway_event", {
     state: pushed.state, width: 390,
+    event: { type: "profile", profile_response: {
+      seq: 4, active_profile: "balanced", available_profiles: ["balanced", "free-first"],
+    } },
+  });
+  const switched = call("push_gateway_event", {
+    state: profiles.state, width: 390,
     event: { type: "switch_profile", profile: "free-first" },
   });
   assert.strictEqual(switched.view.breakpoint, "compact");

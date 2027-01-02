@@ -59,6 +59,50 @@ export function isAllowedGatewayOrigin(origin) {
 
 // Parse serialized row action strings while preserving colons inside
 // account IDs (for example "toggle_account:team:prod:true").
+// Serving observations are optional. Configuration, stale data, and redaction
+// cannot establish an active path.
+export function describeRouteActivity(route, { stale = false, redacted = false } = {}) {
+  const observed = ["serving", "unobserved", "cooldown", "reauth", "stale"];
+  const targets = route.targets.map(({ activity }) => {
+    if (redacted) return "configured";
+    if (stale) return "stale";
+    return observed.includes(activity) ? activity : "configured";
+  });
+  let spillover = "blocked";
+  if (route.allow_paid_spillover) {
+    spillover = "unavailable";
+    if (!redacted) {
+      const activity = stale ? "stale" : route.spillover_activity;
+      if (["active", "inactive", "stale"].includes(activity)) spillover = activity;
+    }
+  }
+  return { targets, spillover };
+}
+
+// Detail fragments contain opaque numbers. Across masked refreshes a changed
+// chain list invalidates old choices because the Gateway supplies no masked IDs.
+export function indexRouteChoices(current, { loaded, redacted, chains }) {
+  if (!loaded) {
+    return current && redacted && !current.redacted
+      ? { ...current, choices: current.choices.map(({ key }) => ({ key, name: "" })) }
+      : current;
+  }
+  const previous = current?.choices ?? [];
+  const shape = JSON.stringify(chains.map(({ strategy, targets, allow_paid_spillover }) =>
+    [strategy, targets.map(({ weight }) => weight), allow_paid_spillover]));
+  const privacyChanged = current && current.redacted !== redacted;
+  const samePositions = (privacyChanged || redacted) && current?.shape === shape;
+  const names = !redacted && !privacyChanged
+    ? new Map(previous.map(({ name, key }) => [name, key]))
+    : new Map();
+  let next = current?.next ?? 1;
+  const choices = chains.map(({ name }, index) => ({
+    name: redacted ? "" : name,
+    key: (samePositions ? previous[index]?.key : names.get(name)) ?? `#routes/@${next++}`,
+  }));
+  return { choices, redacted, shape, next };
+}
+
 export function parseRowAction(action) {
   if (typeof action !== "string") return null;
   if (action === "lock" || action === "sign_out" || action === "enable_privacy_mode") {

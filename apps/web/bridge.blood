@@ -116,7 +116,9 @@ pub fn handle_push(input: str) -> str {
         return error_reply("invalid_event")
     }
     let message = move msg
-    if message is .Some(inner) {
+    let web_profile_allowed = event.type != "switch_profile"
+        || (event.profile != state.active_profile && state.available_profiles.contains(event.profile))
+    if message is .Some(inner) && web_profile_allowed {
         arahkan.ui_shared.update(mut state, move inner)
     }
     let command: Option<arahkan.ui_shared.GatewayCommand> = if event.type == "submit_credential" {
@@ -124,9 +126,11 @@ pub fn handle_push(input: str) -> str {
     } else {
         .None
     }
+    let view = arahkan.ui_shared.render(state, envelope.width)
+    if view.routes.is_some() { view.rows.clear() }
     std.json.encode(PushReply {
         state: state.clone(),
-        view: arahkan.ui_shared.render(state, envelope.width),
+        view: move view,
         command,
     })
 }
