@@ -17,6 +17,31 @@ import {
   parseRowAction,
 } from "./dashboard-session.js";
 
+test("Route activity expires by its Gateway deadline and stops for cooldown", () => {
+  const route = {
+    targets: [{ activity: "serving", serving_until_ms: 8000 }, { activity: "cooldown", cooldown_until_ms: 9000 }],
+    allow_paid_spillover: true,
+    pool_target: { activity: "cooldown", cooldown_until_ms: 8500 },
+    paid_target: { activity: "serving", serving_until_ms: 9000 },
+  };
+  assert.deepEqual(describeRouteActivity(route, { nowMs: 8000 }), {
+    targets: ["unobserved", "cooldown"], spillover: "active", pool: "cooldown",
+  });
+  assert.deepEqual(describeRouteActivity(route, { nowMs: 9000 }), {
+    targets: ["unobserved", "unobserved"], spillover: "inactive", pool: "unobserved",
+  });
+  assert.deepEqual(describeRouteActivity({
+    targets: [],
+    allow_paid_spillover: false,
+    paid_target: { activity: "reauth" },
+  }, { nowMs: 8000 }), {
+    targets: [], spillover: "reauth",
+  });
+  assert.deepEqual(describeRouteActivity(route, { stale: true, nowMs: 8000 }), {
+    targets: ["stale", "stale"], spillover: "stale", pool: "stale",
+  });
+});
+
 test("Route graph uses observed Target states and fails closed when activity is absent or stale", () => {
   const targets = [
     { activity: "serving" }, { activity: "cooldown" }, { activity: "reauth" },

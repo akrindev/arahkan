@@ -66,6 +66,7 @@ let pendingProfile = false;
 let profileDraft = "";
 let routeChoices;
 let updateRouteGraph;
+let routeActivityClock;
 const pendingAccountToggles = new Map();
 const accountErrors = new Map();
 const expandedAccounts = new Set();
@@ -423,6 +424,7 @@ async function refreshState(signal = eventsConnection.controller?.signal, target
   const timeout = AbortSignal.timeout(10_000);
   const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
   const want = (key) => !targets || targets.includes(key);
+  const readsStartedAt = performance.now();
   const read = (key, path) => (want(key)
     ? api(path, { signal: requestSignal }).then(async (response) => ({
       status: response.status,
@@ -469,7 +471,15 @@ async function refreshState(signal = eventsConnection.controller?.signal, target
   }
   const now = Date.now();
   // The snapshot precedes the other envelopes that advance the shared sequence.
-  if (snapshotOk) await push({ type: "snapshot", snapshot, now_ms: now }, signal);
+  if (snapshotOk) {
+    if (Number.isSafeInteger(snapshot.generated_at_ms) && snapshot.generated_at_ms > 0
+      && (!routeActivityClock || readsStartedAt > routeActivityClock.startedAt)) {
+      // Bound expiry conservatively by the start of the HTTP read. SSE replay
+      // consumes this clock without advancing it.
+      routeActivityClock = { startedAt: readsStartedAt, gatewayMs: snapshot.generated_at_ms };
+    }
+    await push({ type: "snapshot", snapshot, now_ms: now }, signal);
+  }
   if (!current()) return false;
   if (budgetsOk) await push({ type: "budgets", budgets_response: budgets, now_ms: now }, signal);
   if (!current()) return false;
@@ -726,6 +736,7 @@ function resetConnection() {
   usageRetryPending.snapshot = false;
   lastEventId = null;
   lastFrameAt = 0;
+  routeActivityClock = undefined;
   lastStaleRestartAt = 0;
   backoffMs = BACKOFF_MIN_MS;
   eventsConnection.stop();
@@ -1695,7 +1706,6 @@ function renderProvidersSection() {
   if (noteRow) updateText($("providers-admin-note"), noteRow.detail);
 }
 
-// Route chains render the Gateway configuration until serving metadata is available.
 const ROUTE_STRATEGIES = {
   "priority-fallback": ["Priority fallback", "Tries eligible Targets in the order shown and falls back when the policy permits."],
   weighted: ["Weighted", "Higher configured weights give eligible Targets a larger share of first attempts."],
@@ -1713,7 +1723,12 @@ const ROUTE_TARGET_STATUS = {
   reauth: "Reauthentication required",
   stale: "Activity stale",
 };
-const SPILLOVER_STATUS = { active: "Active", inactive: "Inactive", stale: "Activity stale", unavailable: "Activity unavailable" };
+const SPILLOVER_STATUS = { ...ROUTE_TARGET_STATUS, active: "Active", inactive: "Inactive", unavailable: "Activity unavailable" };
+
+function routeStatusTone(status) {
+  if (status === "serving" || status === "active") return "serving";
+  return ["cooldown", "reauth", "stale"].includes(status) ? "stopped" : "";
+}
 
 function routeSvg(tag, className) {
   const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
@@ -1752,9 +1767,9 @@ function routePath(node, path) {
   return node;
 }
 
-// View seam for the Route graph. Activity describes an observed path and is absent
-// in production until the Gateway exposes serving metadata.
-export function createRouteGraph(container) {
+// The Route graph projects the shared view. Deadlines use Gateway wall-clock
+// timestamps so replaying a snapshot never renews the animation.
+export function createRouteGraph(container, gatewayNow = Date.now) {
   const lines = routeSvg("svg", "route-lines");
   lines.setAttribute("aria-hidden", "true");
   const client = routeNode("div", "", icon("client"), "Client", "Inference request");
@@ -1771,6 +1786,7 @@ export function createRouteGraph(container) {
   container.replaceChildren(lines, client, gateway, targets, announcement);
   let branches = [];
   let previous;
+  let deadlineTimer;
   const compact = matchMedia("(max-width: 790px)");
 
   function draw() {
@@ -1807,8 +1823,21 @@ export function createRouteGraph(container) {
   const resize = new ResizeObserver(draw);
   resize.observe(container);
 
-  return (route, { stale = false, redacted = false } = {}) => {
-    const next = JSON.stringify([route, stale, redacted]);
+  function update(route, { stale = false, redacted = false } = {}) {
+    clearTimeout(deadlineTimer);
+    const nowMs = gatewayNow();
+    const activity = route && describeRouteActivity(route, { stale, redacted, nowMs });
+    if (route && !stale && !redacted) {
+      const deadlines = [...route.targets, route.pool_target, route.paid_target].flatMap((target) => (
+        [target?.serving_until_ms, target?.cooldown_until_ms].filter((time) => Number.isSafeInteger(time) && time > nowMs)
+      ));
+      if (deadlines.length) {
+        const delay = Math.min(...deadlines) - nowMs;
+        deadlineTimer = setTimeout(() => update(route, { stale, redacted }), Math.min(delay, 2_147_483_647));
+      }
+    }
+    const next = JSON.stringify([route, activity, redacted], (key, value) =>
+      key === "serving_until_ms" || key === "cooldown_until_ms" ? undefined : value);
     if (previous === next) return;
     previous = next;
     if (!route) {
@@ -1820,7 +1849,6 @@ export function createRouteGraph(container) {
       return;
     }
     updateText(gateway.querySelector("small"), route.name);
-    const activity = describeRouteActivity(route, { stale, redacted });
     const weighted = route.strategy === "weighted";
     const priority = route.strategy === "priority-fallback";
     const largest = route.targets.reduce((max, target) => Math.max(max, target.weight), 1);
@@ -1843,8 +1871,8 @@ export function createRouteGraph(container) {
       if (priority) status.append(el("span", null, `Order ${index + 1}`));
       if (weighted) status.append(el("span", null, `Weight ${target.weight}`));
       const label = el("span", null, ROUTE_TARGET_STATUS[statusId]);
-      label.dataset.tone = serving ? "serving" : ["cooldown", "reauth", "stale"].includes(statusId) ? "stopped" : "";
-      if (["serving", "cooldown", "reauth", "stale"].includes(statusId)) {
+      label.dataset.tone = routeStatusTone(statusId);
+      if (["cooldown", "reauth"].includes(statusId)) {
         reports.push(`${ROUTE_TARGET_STATUS[statusId]} for ${target.model} on ${target.account}`);
       }
       status.append(label);
@@ -1853,30 +1881,55 @@ export function createRouteGraph(container) {
       return { node, key, serving, width: weighted ? 1.5 + 3 * (target.weight / largest) : 1.5 };
     });
     const configuredPools = route.tier_pools.length > 0 || !route.targets.length;
-    if (configuredPools) {
-      const pools = redacted ? "Hidden in Privacy Mode" : route.tier_pools.join(", ") || "None configured";
-      const node = routeNode("li", "", icon("providers"), "Configured Tier Pools", pools);
-      node.append(el("span", "route-node-status", "Membership resolved by the Gateway"));
-      cards.push({ node, key: "pools", serving: false });
+    if (configuredPools || activity.pool) {
+      const target = activity.pool && route.pool_target;
+      const pools = redacted ? "Hidden in Privacy Mode"
+        : route.tier_pools.join(", ") || (target ? "Selected by the Gateway" : "None configured");
+      const node = routeNode("li", "", target ? providerMark(target.provider) : icon("providers"),
+        target ? "Tier Pool Target" : "Configured Tier Pools", pools);
+      if (target) node.lastElementChild.append(el("span", "route-model", routeObservedTarget(target)));
+      const status = el("span", "route-node-status", target ? ROUTE_TARGET_STATUS[activity.pool] : "Membership resolved by the Gateway");
+      if (target) {
+        status.dataset.tone = routeStatusTone(activity.pool);
+        if (["cooldown", "reauth"].includes(activity.pool)) {
+          reports.push(`${ROUTE_TARGET_STATUS[activity.pool]} for ${target.model} on ${target.account}`);
+        }
+      }
+      node.append(status);
+      cards.push({ node, key: "pools", serving: activity.pool === "serving" });
     }
     const allowed = activity.spillover !== "blocked";
     const serving = activity.spillover === "active";
-    const policy = configuredPools ? (allowed ? "Allowed by configuration" : "Blocked by configuration")
-      : "No Tier Pools configured for this Route";
-    const paid = routeNode("li", "route-paid-node", icon("routes"), "Paid spillover", policy);
-    if (allowed && (configuredPools || activity.spillover !== "unavailable")) {
+    const target = redacted ? null : route.paid_target;
+    const policy = target && !route.allow_paid_spillover ? "Allowed by active Route Profile"
+      : configuredPools ? (allowed ? "Allowed by configuration" : "Blocked by configuration")
+        : "No Tier Pools configured for this Route";
+    const paid = routeNode("li", "route-paid-node", target ? providerMark(target.provider) : icon("routes"), "Paid spillover", policy);
+    if (target) paid.lastElementChild.append(el("span", "route-model", routeObservedTarget(target)));
+    if (allowed && (configuredPools || target || activity.spillover !== "unavailable")) {
       const paidStatus = el("span", "route-node-status", SPILLOVER_STATUS[activity.spillover]);
-      paidStatus.dataset.tone = serving ? "serving" : "";
+      paidStatus.dataset.tone = routeStatusTone(activity.spillover);
       paid.append(paidStatus);
-      if (activity.spillover !== "unavailable") reports.push(`Paid spillover · ${SPILLOVER_STATUS[activity.spillover]}`);
+      if (activity.spillover !== "unavailable") {
+        const targetLabel = target && (serving || ["cooldown", "reauth"].includes(activity.spillover))
+          ? ` for ${target.model} on ${target.account}` : "";
+        reports.push(`Paid spillover · ${SPILLOVER_STATUS[activity.spillover]}${targetLabel}`);
+      }
     }
     cards.push({ node: paid, key: `paid:${route.name}`, serving, paid: true });
     targets.replaceChildren(...cards.map((card) => card.node));
     branches = cards;
-    updateText(announcement, reports.length ? reports.join(". ")
-      : announcement.textContent ? "No current Route activity is reported." : "");
+    if (stale && !redacted) reports.unshift("Route activity is stale");
+    else if (cards.some((card) => card.serving && !card.paid)) reports.unshift("Route serving traffic");
+    updateText(announcement, reports.join(". "));
     draw();
-  };
+  }
+  return update;
+}
+
+function routeObservedTarget(target) {
+  const provider = providerIdentity(target.provider)?.[0] ?? target.provider;
+  return `${provider} · ${target.account} · ${target.model}`;
 }
 
 function renderRouteProfile(routes) {
@@ -1947,7 +2000,7 @@ function renderRoutesSection() {
   $("route-picker").hidden = !options.length;
   $("route-detail").hidden = !route;
   $("route-empty").hidden = Boolean(route);
-  const stale = view.read_only || !synchronized || readFailures.config;
+  const stale = routes.activity_stale || view.read_only || !synchronized || readFailures.config || readFailures.snapshot;
   updateRouteGraph(route, { stale, redacted: routes.redacted });
   if (!route) {
     updateText($("route-strategy-name"), "");
@@ -1962,8 +2015,9 @@ function renderRoutesSection() {
     ? ROUTE_STRATEGIES[route.strategy] : [route.strategy, "Strategy details are unavailable."];
   updateText($("route-strategy-name"), name);
   updateText($("route-strategy-description"), description);
-  updateText($("route-observation"), stale ? "Last known configuration. Live Route activity is unavailable."
-    : "Live Target activity and effective Route Profile overrides are unavailable.");
+  updateText($("route-observation"), routes.redacted ? "Route activity is hidden in Privacy Mode."
+    : stale ? "Last known configuration. Live Route activity is unavailable."
+      : "Strategy shown is configured for this Route. Flow shows recently observed Gateway activity.");
 }
 
 function usageStatusTone(status, bottleneck) {
@@ -2547,7 +2601,9 @@ async function boot() {
   $("route-chain-title").prepend(icon("routes"));
   $("routes-retry").prepend(icon("retry"));
   $("routes-retry").addEventListener("click", reconnectNow);
-  updateRouteGraph = createRouteGraph($("route-graph"));
+  updateRouteGraph = createRouteGraph($("route-graph"), () => routeActivityClock
+    ? routeActivityClock.gatewayMs + performance.now() - routeActivityClock.startedAt
+    : Date.now());
   $("route-select").addEventListener("change", ({ target }) => {
     if (!target.value || target.value === location.hash) return;
     history.pushState(null, "", target.value);

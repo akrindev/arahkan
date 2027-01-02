@@ -187,6 +187,10 @@ pub fn RouterRuntime.circuit_snapshot(
     })
 }
 
+priv fn route_circuits(rt: RouterRuntime) -> arahkan.router.CircuitBreakerState {
+    std.sync.Shared.with_mutex<RouterRuntimeState, arahkan.router.CircuitBreakerState>(rt.inner, { st => st.circuits.clone() })
+}
+
 pub fn parse_retry_after_ms(headers: [arahkan.domain.HeaderPair], wall_ms: Option<u64> = .None) -> Option<u64> {
     for h in headers {
         if h.name.eq_ignore_ascii_case("retry-after") {

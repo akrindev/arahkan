@@ -8,6 +8,12 @@ pub struct RouteChainTarget {
     pub model: str
     pub provider: str = ""
     pub weight: u32 = 1
+    @std.Json(omit_empty)
+    pub activity: str = ""
+    @std.Json(omit_empty)
+    pub serving_until_ms: Option<u64> = .None
+    @std.Json(omit_empty)
+    pub cooldown_until_ms: Option<u64> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -17,12 +23,97 @@ pub struct RouteChain {
     pub targets: Vec<RouteChainTarget>
     pub tier_pools: Vec<str>
     pub allow_paid_spillover: bool
+    @std.Json(omit_empty)
+    pub pool_target: Option<RouteChainTarget> = .None
+    @std.Json(omit_empty)
+    pub paid_target: Option<RouteChainTarget> = .None
+    @std.Json(omit_empty)
+    pub spillover_activity: str = ""
+}
+
+priv fn route_target_view(
+    config: arahkan.domain.MaskedConfigResponse, account_id: str, model: str, weight: u32, redacted: bool,
+) -> RouteChainTarget {
+    if redacted {
+        return RouteChainTarget { account: "Redacted Upstream Account", model: "Redacted model", weight }
+    }
+    let entry = RouteChainTarget { account: account_id.clone(), account_id: account_id.clone(), model: model.clone(), weight }
+    for account in config.accounts {
+        if account.id == account_id {
+            if !account.label.is_empty() { entry.account = account.label.clone() }
+            entry.provider = account.provider_id.clone()
+            break
+        }
+    }
+    entry
+}
+
+priv fn route_target_activity(
+    mut entry: RouteChainTarget, snapshot: arahkan.quota.SnapshotV1, activity: arahkan.quota.RouteActivity,
+    stale: bool, serving: Option<arahkan.quota.ServingTarget>, pool_cooldown: u64 = 0,
+) {
+    if entry.account_id.is_empty() || entry.account_id == arahkan.domain.PRIVACY_REDACTED_ID || entry.provider.is_empty() { return }
+    if stale {
+        entry.activity = "stale"
+        return
+    }
+    for notice in snapshot.needs_reauth {
+        if notice.account_id == entry.account_id {
+            entry.activity = "reauth"
+            return
+        }
+    }
+    let until_ms = pool_cooldown
+    for cooldown in activity.cooldowns {
+        if cooldown.account_id == entry.account_id && cooldown.model_id == entry.model {
+            until_ms = std.num.max(until_ms, cooldown.until_ms)
+            break
+        }
+    }
+    if until_ms > snapshot.generated_at_ms {
+        entry.activity = "cooldown"
+        entry.cooldown_until_ms = .Some(until_ms)
+        return
+    }
+    if serving is .Some(target) && target.account_id == entry.account_id && target.model_id == entry.model
+        && target.expires_at_ms > snapshot.generated_at_ms {
+        entry.activity = "serving"
+        entry.serving_until_ms = .Some(target.expires_at_ms)
+        return
+    }
+    entry.activity = "unobserved"
+}
+
+priv fn attach_pool_target(
+    mut chain: RouteChain,
+    config: arahkan.domain.MaskedConfigResponse,
+    snapshot: arahkan.quota.SnapshotV1,
+    reports: arahkan.quota.RouteActivity,
+    stale: bool,
+    account_id: str,
+    model_id: str,
+    paid_spillover: bool,
+    serving: Option<arahkan.quota.ServingTarget>,
+    pool_cooldown: u64,
+) {
+    if (paid_spillover && chain.paid_target.is_some()) || (!paid_spillover && chain.pool_target.is_some()) {
+        return
+    }
+    let entry = route_target_view(config, account_id, model_id, 1, false)
+    if entry.provider.is_empty() { return }
+    route_target_activity(mut entry, snapshot, reports, stale, serving, pool_cooldown)
+    if paid_spillover {
+        chain.paid_target = .Some(move entry)
+    } else {
+        chain.pool_target = .Some(move entry)
+    }
 }
 
 @derive(Eq, Show, std.Json)
 pub struct RoutesView {
     pub loaded: bool = false
     pub redacted: bool = false
+    pub activity_stale: bool = false
     pub active_profile: str = ""
     pub available_profiles: Vec<str> = []
     pub default_profile: str = ""
@@ -39,6 +130,14 @@ priv fn routes_view(state: DashboardState) -> RoutesView {
     result.loaded = true
     result.redacted = result.redacted || config.gateway.privacy_mode
     result.default_profile = config.gateway.default_profile.clone()
+    let snapshot = state.snapshot ?? arahkan.quota.SnapshotV1 { active_profile: "" }
+    let activity: Option<arahkan.quota.RouteActivity> = if result.redacted || snapshot.privacy_redacted {
+        .None
+    } else {
+        snapshot.route_activity.clone()
+    }
+    result.activity_stale = activity.is_some() && (state.read_only() || snapshot.seq < config.seq
+        || snapshot.seq < state.profile_seq || snapshot.seq < state.route_activity_seq)
     for i in 0..config.routes.len() {
         let route = config.routes[i]
         let targets: Vec<RouteChainTarget> = []
@@ -46,31 +145,59 @@ priv fn routes_view(state: DashboardState) -> RoutesView {
         if route.strategy == "priority-fallback" {
             ordered.sort_by { a, b => a.priority.cmp(b.priority) }
         }
-        for target in ordered {
-            let entry = RouteChainTarget {
-                account: if result.redacted { "Redacted Upstream Account" } else { target.account_id.clone() },
-                model: if result.redacted { "Redacted model" } else { target.model_id.clone() },
-                weight: target.weight,
-            }
-            if !result.redacted {
-                entry.account_id = target.account_id.clone()
-                for account in config.accounts {
-                    if account.id == target.account_id {
-                        entry.account = if account.label.is_empty() { account.id.clone() } else { account.label.clone() }
-                        entry.provider = account.provider_id.clone()
-                        break
-                    }
+        let serving: Option<arahkan.quota.ServingTarget> = .None
+        if activity is .Some(reports) {
+            for report in reports.serving {
+                if report.route_name == route.name {
+                    serving = .Some(report.clone())
+                    break
                 }
+            }
+        }
+        let matches_configured = false
+        for target in ordered {
+            let entry = route_target_view(config, target.account_id, target.model_id, target.weight, result.redacted)
+            if activity is .Some(reports) {
+                let on_branch = serving is .Some(report) && !report.from_pool && !report.paid_spillover
+                    && report.account_id == target.account_id && report.model_id == target.model_id
+                route_target_activity(mut entry, snapshot, reports, result.activity_stale,
+                    if on_branch && !matches_configured { serving.clone() } else { .None })
+                matches_configured = matches_configured || on_branch
             }
             targets.push(move entry)
         }
-        result.chains.push(RouteChain {
+        let chain = RouteChain {
             name: if result.redacted { "Redacted Route ${i + 1}" } else { route.name.clone() },
             strategy: route.strategy.clone(),
             targets: move targets,
             tier_pools: if result.redacted { [] } else { route.tier_pools.clone() },
             allow_paid_spillover: route.allow_paid_spillover,
-        })
+        }
+        if activity is .Some(reports) {
+            if serving is .Some(report) && (report.from_pool || report.paid_spillover) {
+                attach_pool_target(
+                    mut chain, config, snapshot, reports, result.activity_stale,
+                    report.account_id, report.model_id, report.paid_spillover, serving, report.pool_cooldown_until_ms,
+                )
+            }
+            for blocked in reports.blocked_pool_targets {
+                if blocked.route_name != route.name { continue }
+                attach_pool_target(
+                    mut chain, config, snapshot, reports, result.activity_stale,
+                    blocked.account_id, blocked.model_id, blocked.paid_spillover, .None, blocked.cooldown_until_ms,
+                )
+            }
+            if chain.paid_target is .Some(paid) {
+                chain.spillover_activity = match paid.activity {
+                    "serving" => "active"
+                    "unobserved" => "inactive"
+                    other => other.clone()
+                }
+            } else if route.allow_paid_spillover {
+                chain.spillover_activity = if result.activity_stale { "stale" } else { "inactive" }
+            }
+        }
+        result.chains.push(move chain)
     }
     result
 }

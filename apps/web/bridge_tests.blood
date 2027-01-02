@@ -80,6 +80,48 @@ test "Web Route chain shows configured order, weights, Tier Pools and a redacted
     assert routes.chains[2].tier_pools == ["private-pool"]
     assert routes.chains[2].allow_paid_spillover
 
+    let live = r#"{"seq":11,"generated_at_ms":1050,"active_profile":"balanced","route_activity":{"serving":[{"route_name":"private-weighted","account_id":"private-account","model_id":"weighted-model","expires_at_ms":9050}]}}"#
+    let connected = handle_push("{\"state\":${extract_state(configured)},\"event\":{\"type\":\"connection\",\"state\":\"connected\",\"now_ms\":1050}}")
+    let observed = handle_push("{\"state\":${extract_state(connected)},\"event\":{\"type\":\"snapshot\",\"snapshot\":$live,\"now_ms\":1100}}")
+    assert observed.contains("\"activity\":\"serving\"")
+    assert observed.contains("\"serving_until_ms\":9050")
+    let older = r#"{"seq":10,"generated_at_ms":1100,"active_profile":"balanced","route_activity":{}}"#
+    let unchanged = handle_push("{\"state\":${extract_state(observed)},\"event\":{\"type\":\"snapshot\",\"snapshot\":$older,\"now_ms\":1100}}")
+    assert unchanged.contains("\"activity\":\"serving\"")
+    let stale = handle_push("{\"state\":${extract_state(observed)},\"event\":{\"type\":\"connection\",\"state\":\"reconnecting\",\"now_ms\":1100}}")
+    assert !stale.contains("\"activity\":\"serving\"")
+    let stale_view = std.json.Cursor.new(std.bytes.of_str(stale)).field("view")?.decode<arahkan.ui_shared.DashboardView>()?
+    assert (stale_view.routes ?? arahkan.ui_shared.RoutesView {}).chains[2].spillover_activity == "stale"
+    let invalidated = handle_push("{\"state\":${extract_state(observed)},\"event\":{\"type\":\"gateway_event\",\"seq\":12,\"kind\":\"account.changed\",\"now_ms\":1120}}")
+    let invalidated_view = std.json.Cursor.new(std.bytes.of_str(invalidated)).field("view")?.decode<arahkan.ui_shared.DashboardView>()?
+    assert (invalidated_view.routes ?? arahkan.ui_shared.RoutesView {}).activity_stale
+    assert !invalidated.contains("\"activity\":\"serving\"")
+    let spillover_live = r#"{
+        "seq":12,"generated_at_ms":1125,"active_profile":"balanced",
+        "route_activity":{
+            "serving":[{"route_name":"private-pooled","account_id":"private-account","model_id":"paid-model","expires_at_ms":9125,"from_pool":true,"paid_spillover":true}],
+            "cooldowns":[{"account_id":"private-account","model_id":"weighted-model","until_ms":9500}]
+        }
+    }"#
+    let spillover = handle_push("{\"state\":${extract_state(observed)},\"event\":{\"type\":\"snapshot\",\"snapshot\":$spillover_live,\"now_ms\":1125}}")
+    let spillover_view = std.json.Cursor.new(std.bytes.of_str(spillover)).field("view")?.decode<arahkan.ui_shared.DashboardView>()?
+    let spillover_routes = spillover_view.routes ?? arahkan.ui_shared.RoutesView {}
+    assert spillover_routes.chains[1].targets[0].activity == "cooldown"
+    assert spillover_routes.chains[1].targets[0].cooldown_until_ms == .Some(9500)
+    assert spillover_routes.chains[2].spillover_activity == "active"
+    assert spillover_routes.chains[2].paid_target.is_some()
+    let stopped = r#"{
+        "seq":13,"generated_at_ms":1150,"active_profile":"balanced",
+        "needs_reauth":[{"account_id":"private-account","label":"Private Account"}],
+        "route_activity":{"blocked_pool_targets":[{"route_name":"private-pooled","account_id":"private-account","model_id":"paid-model","paid_spillover":true}]}
+    }"#
+    let reauth = handle_push("{\"state\":${extract_state(spillover)},\"event\":{\"type\":\"snapshot\",\"snapshot\":$stopped,\"now_ms\":1150}}")
+    let reauth_view = std.json.Cursor.new(std.bytes.of_str(reauth)).field("view")?.decode<arahkan.ui_shared.DashboardView>()?
+    assert (reauth_view.routes ?? arahkan.ui_shared.RoutesView {}).chains[2].spillover_activity == "reauth"
+    assert reauth.contains("\"paid_target\":{")
+    assert reauth.contains("\"activity\":\"reauth\"")
+    assert !reauth.contains("\"activity\":\"serving\"")
+
     let snapshot = r#"{"seq":11,"active_profile":"balanced","privacy_redacted":true}"#
     let redacted = handle_push("{\"state\":${extract_state(configured)},\"event\":{\"type\":\"snapshot\",\"snapshot\":$snapshot,\"now_ms\":1100}}")
     let redacted_view = std.json.Cursor.new(std.bytes.of_str(redacted)).field("view")?.decode<arahkan.ui_shared.DashboardView>()?

@@ -1411,6 +1411,7 @@ priv fn handle_inference_with_runtime(
         prepare_tier_pool_dispatch(config, meta.model, ctx, requested_tokens, QuotaRuntime.tier_pool_catalog(config))
     }
     let from_pools = pool_dispatch.is_some()
+    let pool_primary: Option<arahkan.domain.BillingTier> = if pool_dispatch is .Some(plan) { plan.primary } else { .None }
     let free_only = false
     let targets = match move pool_dispatch {
         .Some(plan) => {
@@ -1436,6 +1437,13 @@ priv fn handle_inference_with_runtime(
     let overflow = ContextOverflowState {}
     for target in move targets {
         let attempt_ms = QuotaRuntime.current_wall_ms(now_ms)
+        let path: RouteAttemptPath = if !from_pools {
+            .Configured
+        } else if pool_primary != .Some(target.tier) && (target.tier is .PayAsYouGo || target.tier is .Subscription) {
+            .PaidSpillover
+        } else {
+            .PrimaryPool
+        }
         if from_pools && prior_tier.is_some() && prior_tier != .Some(target.tier) {
             if any_pool_target_still_healthy(rt, prior_pool_targets, attempt_ms, overflow) { break }
             prior_pool_targets.clear()
@@ -1443,7 +1451,11 @@ priv fn handle_inference_with_runtime(
         prior_tier = .Some(target.tier)
         if from_pools { prior_pool_targets.push(target.clone()) }
         if overflow.should_skip(target) { continue }
-        if target.oauth && OAuthRuntime.needs_reauth(target.account_id) { continue }
+        if target.oauth && OAuthRuntime.needs_reauth(target.account_id) {
+            QuotaRuntime.sync_account_auth(target.account_id)
+            QuotaRuntime.record_route_attempt(config, profile, target, path, false, attempt_ms)
+            continue
+        }
         match QuotaRuntime.check_budget_before_dispatch(target.account_id, now_ms) {
             .GlobalHardCapped => {
                 QuotaRuntime.record_limit_event(
@@ -1465,9 +1477,11 @@ priv fn handle_inference_with_runtime(
         }
         if from_pools && pool_retry_at(rt, target, attempt_ms) is .Some(deadline) {
             retry_at = earlier_retry(retry_at, .Some(deadline))
+            QuotaRuntime.record_route_attempt(config, profile, target, path, false, attempt_ms)
             continue
         }
         if !rt.begin_probe(target.provider_id, target.account_id, target.model_id, attempt_ms) {
+            if from_pools { QuotaRuntime.record_route_attempt(config, profile, target, path, false, attempt_ms) }
             continue
         }
         let res = attempt_target(
@@ -1492,6 +1506,8 @@ priv fn handle_inference_with_runtime(
                     .Some(fkind) => rt.record_failure(target.provider_id, target.account_id, target.model_id, fkind, end_ms)
                     .None => rt.record_success(target.provider_id, target.account_id, target.model_id, latency_ms, end_ms)
                 }
+                let served = failure.is_none() && result.response.status >= 200 && result.response.status < 300
+                QuotaRuntime.record_route_attempt(config, profile, target, path, served, end_ms)
                 if result.observation is .Some(obs) {
                     QuotaRuntime.record_observation(obs, latency_ms, end_ms)
                 }
@@ -1500,6 +1516,8 @@ priv fn handle_inference_with_runtime(
             .Streaming(active) => {
                 active.start_ms = attempt_ms
                 rt.record_success(target.provider_id, target.account_id, target.model_id, latency_ms, end_ms)
+                let served = active.status >= 200 && active.status < 300
+                QuotaRuntime.record_route_attempt(config, profile, target, path, served, end_ms)
                 return .Streaming(move active)
             }
             .ContextOverflow { response } => {
@@ -1521,6 +1539,7 @@ priv fn handle_inference_with_runtime(
                         }
                     }
                     rt.record_failure(target.provider_id, target.account_id, target.model_id, .RateLimited { retry_after_ms: delay }, end_ms)
+                    QuotaRuntime.record_route_attempt(config, profile, target, path, false, end_ms)
                     if from_pools {
                         retry_at = earlier_retry(retry_at, pool_retry_at(rt, target, end_ms))
                     }
@@ -1538,6 +1557,7 @@ priv fn handle_inference_with_runtime(
                         .Some(fkind) => rt.record_failure(target.provider_id, target.account_id, target.model_id, fkind, end_ms)
                         .None => rt.release_probe(target.provider_id, target.account_id, target.model_id)
                     }
+                    QuotaRuntime.record_route_attempt(config, profile, target, path, false, end_ms)
                 }
                 last_failure = .Some(move response)
             }

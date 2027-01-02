@@ -6,6 +6,7 @@ priv struct TierPoolDispatch {
     priv pools: Vec<Vec<arahkan.router.ResolvedTarget>> = []
     priv free_only: bool = false
     priv strategy: arahkan.domain.RouteStrategy = .QuotaAware
+    priv primary: Option<arahkan.domain.BillingTier> = .None
 }
 
 priv fn default_tier_pool_catalog(config: arahkan.domain.GatewayConfig) -> Map<str, Vec<arahkan.domain.RoutingModel>> {
@@ -97,7 +98,7 @@ priv fn prepare_tier_pool_dispatch(
         .CostSaver => .CostAware
         _ => if route.tier_policy.pools.is_empty() { .QuotaAware } else { route.strategy }
     }
-    .Some(TierPoolDispatch { pools, free_only, strategy })
+    .Some(TierPoolDispatch { pools, free_only, strategy, primary: selection.primary })
 }
 
 priv fn append_pool_targets(
