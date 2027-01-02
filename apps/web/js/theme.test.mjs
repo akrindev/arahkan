@@ -3,27 +3,21 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 
 const stylesheet = readFileSync(new URL("../web/styles.css", import.meta.url), "utf8");
+const surfaces = ["canvas", "sidebar", "surface", "elevated", "selected"];
 const pairs = [
-  ["text", "paper", 4.5],
-  ["text", "panel", 4.5],
-  ["text", "hover", 4.5],
-  ["muted", "paper", 4.5],
-  ["muted", "panel", 4.5],
-  ["muted", "hover", 4.5],
-  ["accent", "paper", 4.5],
-  ["accent", "panel", 4.5],
-  ["accent", "hover", 4.5],
-  ["accent", "tint", 4.5],
-  ["on-accent", "accent", 4.5],
-  ["on-accent", "accent-hover", 4.5],
-  ["live", "paper", 4.5],
-  ["text", "tint", 4.5],
-  ["muted", "tint", 4.5],
-  ["control", "paper", 3],
-  ["control", "panel", 3],
-  ["control", "hover", 3],
-  ["control", "tint", 3],
-  ["accent", "track", 3],
+  ...surfaces.flatMap((background) => [
+    ["text", background, 4.5],
+    ["muted", background, 4.5],
+    ["accent", background, 4.5],
+  ]),
+  ...["canvas", "surface", "elevated"].map((background) => ["control", background, 3]),
+  ["on-crimson", "crimson", 4.5],
+  ["ready", "surface", 4.5],
+  ["warning", "surface", 4.5],
+  ["info", "surface", 4.5],
+  ["logo-accent", "sidebar", 3],
+  ["logo-accent", "surface", 3],
+  ["crimson", "quota-hatch", 3],
 ];
 
 function luminance(hex) {

@@ -9,6 +9,8 @@ import {
   SseConnection,
   isAllowedGatewayOrigin,
   parseRowAction,
+  readPairingLink,
+  requestPairingSession,
 } from "./dashboard-session.js";
 
 export const ABI_VERSION = 1;
@@ -43,7 +45,11 @@ let lastFrameAt = 0;
 let lastStaleRestartAt = 0;
 let backoffMs = BACKOFF_MIN_MS;
 let trapTimes = [];
-let loadingGateway = false;
+let synchronized = false;
+let gatewayUnavailable = false;
+let pairingStatus = "idle";
+let retryCode = "";
+let focusAfterPairing = false;
 
 const $ = (id) => document.getElementById(id);
 
@@ -142,14 +148,15 @@ async function recoverFromTrap(error) {
   return true;
 }
 
-async function push(event) {
+async function push(event, signal) {
+  if (signal?.aborted) return;
   const ticket = session.ticket();
   let reply;
   try {
     reply = callBridge("push_gateway_event", { state, width: window.innerWidth, event });
   } catch (error) {
     if (!(await recoverFromTrap(error))) return;
-    if (!session.isCurrent(ticket)) return;
+    if (signal?.aborted || !session.isCurrent(ticket)) return;
     reply = callBridge("push_gateway_event", { state, width: window.innerWidth, event });
   }
   if (!session.isCurrent(ticket)) return;
@@ -183,7 +190,7 @@ async function drainCommands() {
 async function executeCommand(command) {
   if (command.kind === "lock") return lock(false);
   if (command.kind === "sign_out") return lock(true);
-  if (!session.token) return;
+  if (!session.token || !synchronized) return;
   const ticket = session.ticket();
   const messages = {
     switch_profile: ["switch the Route Profile", "Route Profile switched."],
@@ -205,7 +212,10 @@ async function executeCommand(command) {
     await refreshState();
     if (session.isCurrent(ticket)) showFeedback(success);
   } catch {
-    if (session.isCurrent(ticket)) showBanner("The Gateway connection dropped before confirming the change.");
+    if (session.isCurrent(ticket)) {
+      reconnectNow();
+      showBanner("The Gateway connection dropped before confirming the change.");
+    }
   }
 }
 
@@ -221,22 +231,24 @@ function api(path, options = {}) {
   return fetch(`${session.origin}${path}`, { ...options, headers });
 }
 
-async function refreshState() {
-  if (!session.token) return;
+async function refreshState(signal = eventsConnection.controller?.signal) {
+  if (!session.token || signal?.aborted) return false;
   const ticket = session.ticket();
-  const now = Date.now();
+  const current = () => !signal?.aborted && session.isCurrent(ticket);
+  const read = (path) => api(path, { signal }).then((response) =>
+    response.ok ? response.json() : null).catch(() => null);
   const [snapshot, config, profile] = await Promise.all([
-    api("/api/v1/snapshot").then((r) => (r.ok ? r.json() : null)).catch(() => null),
-    api("/api/v1/config").then((r) => (r.ok ? r.json() : null)).catch(() => null),
-    api("/api/v1/profile").then((r) => (r.ok ? r.json() : null)).catch(() => null),
+    read("/api/v1/snapshot"), read("/api/v1/config"), read("/api/v1/profile"),
   ]);
-  if (!session.isCurrent(ticket)) return;
-  // Apply the snapshot before the other envelopes advance the shared sequence.
-  if (snapshot) await push({ type: "snapshot", snapshot, now_ms: now });
-  if (!session.isCurrent(ticket)) return;
-  if (config) await push({ type: "config", config, now_ms: now });
-  if (!session.isCurrent(ticket)) return;
-  if (profile) await push({ type: "profile", profile_response: profile });
+  if (!current() || !isSnapshotPayload(snapshot)) return false;
+  const now = Date.now();
+  // The snapshot precedes the other envelopes that advance the shared sequence.
+  await push({ type: "snapshot", snapshot, now_ms: now }, signal);
+  if (!current()) return false;
+  if (config) await push({ type: "config", config, now_ms: now }, signal);
+  if (!current()) return false;
+  if (profile) await push({ type: "profile", profile_response: profile }, signal);
+  return current();
 }
 
 // ---------- SSE over fetch() ----------
@@ -273,33 +285,45 @@ async function runEvents(signal) {
     showBanner("Gateway origin must use HTTPS or a loopback HTTP address (127.0.0.1, localhost, or [::1]).");
     return;
   }
-  loadingGateway = !view?.last_sync_ms;
-  const connection = loadingGateway ? "connecting" : "reconnecting";
-  await push({ type: "connection", state: connection, now_ms: Date.now() });
+  synchronized = false;
+  const connection = view?.last_sync_ms ? "reconnecting" : "connecting";
+  await push({ type: "connection", state: connection, now_ms: Date.now() }, signal);
   if (signal.aborted || !session.isCurrent(ticket)) return;
+  let reader;
   try {
     const headers = { Authorization: `Bearer ${ticket.token}` };
     if (lastEventId) headers["Last-Event-ID"] = lastEventId;
+    const deadline = new AbortController();
+    const timer = setTimeout(() => deadline.abort(), 10_000);
     const response = await fetch(`${ticket.origin}/api/v1/events`, {
-      headers,
-      signal,
-    });
+      headers, signal: AbortSignal.any([signal, deadline.signal]),
+    }).finally(() => clearTimeout(timer));
     if (signal.aborted || !session.isCurrent(ticket)) return;
     if (response.status === 401) {
-      await lock(true);
-      showBanner("Session expired. Pair this browser again.");
+      const retained = view.last_sync_ms > 0;
+      session.lock();
+      resetConnection();
+      pairingStatus = "reauth";
+      await push({ type: "connection", state: retained ? "disconnected_stale" : "locked" });
       return;
     }
-    if (!response.ok || !response.body) throw new Error(`events: HTTP ${response.status}`);
+    if (!response.ok || !response.body) throw new Error("Event stream unavailable");
+    reader = response.body.getReader();
+    const timeout = AbortSignal.timeout(10_000);
+    if (!(await refreshState(AbortSignal.any([signal, timeout])))) {
+      throw new Error("Snapshot unavailable");
+    }
+    if (signal.aborted || !session.isCurrent(ticket)) return;
     backoffMs = BACKOFF_MIN_MS;
     lastFrameAt = Date.now();
     lastStaleRestartAt = 0;
-    await push({ type: "connection", state: "connected", now_ms: Date.now() });
-    await refreshState();
-    if (signal.aborted || !session.isCurrent(ticket)) return;
-    loadingGateway = false;
-    render();
-    const reader = response.body.getReader();
+    gatewayUnavailable = false;
+    synchronized = true;
+    await push({ type: "connection", state: "connected", now_ms: Date.now() }, signal);
+    if (focusAfterPairing && !signal.aborted && session.isCurrent(ticket)) {
+      focusAfterPairing = false;
+      if (document.activeElement === document.body) $("section-title").focus({ preventScroll: true });
+    }
     const streamDecoder = new TextDecoder();
     let buffer = "";
     for (;;) {
@@ -313,15 +337,18 @@ async function runEvents(signal) {
       while (!signal.aborted && (split = buffer.indexOf("\n\n")) >= 0) {
         const frame = buffer.slice(0, split);
         buffer = buffer.slice(split + 2);
-        await handleFrame(frame, ticket);
+        await handleFrame(frame, ticket, signal);
       }
     }
     throw new Error("event stream closed");
-  } catch (error) {
+  } catch {
     if (signal.aborted || !session.isCurrent(ticket)) return;
-    loadingGateway = false;
-    await push({ type: "connection", state: "reconnecting", now_ms: Date.now() });
-    if (session.isCurrent(ticket)) scheduleReconnect();
+    synchronized = false;
+    gatewayUnavailable = true;
+    await push({ type: "connection", state: "disconnected_stale" }, signal);
+    if (!signal.aborted && session.isCurrent(ticket)) scheduleReconnect();
+  } finally {
+    reader?.cancel().catch(() => {});
   }
 }
 
@@ -334,8 +361,8 @@ function isSnapshotPayload(parsed) {
   );
 }
 
-async function handleFrame(frame, ticket) {
-  if (!session.isCurrent(ticket)) return;
+async function handleFrame(frame, ticket, signal) {
+  if (signal.aborted || !session.isCurrent(ticket)) return;
   let id = null;
   let event = "message";
   const data = [];
@@ -352,7 +379,7 @@ async function handleFrame(frame, ticket) {
     try {
       const parsed = JSON.parse(data.join("\n"));
       if (isSnapshotPayload(parsed)) {
-        await push({ type: "snapshot", snapshot: parsed, now_ms: now });
+        await push({ type: "snapshot", snapshot: parsed, now_ms: now }, signal);
         return;
       }
     } catch { /* fall through to the generic event */ }
@@ -363,44 +390,61 @@ async function handleFrame(frame, ticket) {
       try {
         const parsed = JSON.parse(data.join("\n"));
         if (isSnapshotPayload(parsed)) {
-          await push({ type: "snapshot", snapshot: parsed, now_ms: now });
+          await push({ type: "snapshot", snapshot: parsed, now_ms: now }, signal);
           appliedSnapshot = true;
         }
       } catch { /* fall through to refreshState */ }
     }
     if (!appliedSnapshot && seq > 0 && session.isCurrent(ticket)) {
-      await push({ type: "gateway_event", seq, kind: event, now_ms: now });
+      await push({ type: "gateway_event", seq, kind: event, now_ms: now }, signal);
     }
-    if (session.isCurrent(ticket)) await refreshState();
+    if (session.isCurrent(ticket)) await refreshState(signal);
     return;
   }
-  if (seq > 0) await push({ type: "gateway_event", seq, kind: event, now_ms: now });
+  if (seq > 0) await push({ type: "gateway_event", seq, kind: event, now_ms: now }, signal);
   if (event === "account.changed" && session.isCurrent(ticket)) {
-    await refreshState();
+    await refreshState(signal);
   }
 }
 
 // ---------- Pairing, lock, sign out ----------
 
-async function exchangePairingCode(code) {
-  const origin = session.origin;
-  if (!isAllowedGatewayOrigin(origin)) {
-    throw new Error("Disallowed Gateway origin");
+async function exchangePairingCode(code, focus = false) {
+  if (pairingStatus === "exchanging" || session.token) return;
+  if (!code) {
+    pairingStatus = "rejected";
+    render();
+    return;
   }
-  const generation = session.generation;
-  const response = await fetch(`${origin}/api/v1/auth/exchange`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ code }),
-  });
-  if (!response.ok) throw new Error(`pairing exchange: HTTP ${response.status}`);
-  const sessionReply = await response.json();
-  // A lock or origin switch during the exchange invalidates it; the
-  // new token must not resurrect a session the user just closed.
-  if (generation !== session.generation || origin !== session.origin) return;
-  session.adopt(sessionReply.access_token, origin, $("remember").checked);
-  await push({ type: "set_origin", origin: session.origin });
+  const ticket = session.ticket();
+  const remember = $("remember").checked;
+  pairingStatus = "exchanging";
+  retryCode = "";
+  render();
+  const reply = await requestPairingSession(ticket.origin, code);
+  if (!session.isCurrent(ticket)) return;
+  pairingStatus = reply.status;
+  if (reply.status !== "accepted") {
+    if (reply.status === "unreachable") retryCode = code;
+    render();
+    if (focus && document.activeElement === document.body) $("pair-code").focus();
+    return;
+  }
+  session.adopt(reply.token, ticket.origin, remember);
+  focusAfterPairing = focus && ($("pair-form").contains(document.activeElement) ||
+    document.activeElement === document.body);
+  await push({ type: "start_session" });
   connectEvents();
+}
+
+function resetConnection() {
+  synchronized = false;
+  gatewayUnavailable = false;
+  lastEventId = null;
+  lastFrameAt = 0;
+  lastStaleRestartAt = 0;
+  backoffMs = BACKOFF_MIN_MS;
+  eventsConnection.stop();
 }
 
 async function lock(signOut) {
@@ -421,14 +465,15 @@ async function lock(signOut) {
   // Always clears the remembered token, even when none is held in
   // memory, and invalidates every in-flight request from this session.
   session.lock();
-  loadingGateway = false;
-  lastEventId = null;
-  lastFrameAt = 0;
-  lastStaleRestartAt = 0;
-  eventsConnection.stop();
+  resetConnection();
+  pairingStatus = "idle";
+  retryCode = "";
+  focusAfterPairing = false;
   const lockedTicket = session.ticket();
   if (view?.connection !== "locked") {
     await push({ type: "lock" });
+  } else {
+    render();
   }
   if (logout) {
     const response = await logout;
@@ -451,7 +496,7 @@ const ICONS = {
   routes: "M5 5h4v4H5z M15 5h4v4h-4z M10 16h4v4h-4z M7 9v3h10V9 M12 12v4",
   usage: "M4 18h16 M6 15v-4 M12 15V5 M18 15V8",
   settings: "M4 8h6m4 0h6M4 16h10m4 0h2M10 5v6M14 13v6",
-  connected: "M12 8v8 M8 12h8 M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18Z",
+  connected: "M5 12l4 4L19 6",
   waiting: "M12 7v5l3 2 M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18Z",
   offline: "M12 7v6 M12 17h.01 M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18Z",
   lock: "M6 10h12v10H6z M8 10V7a4 4 0 0 1 8 0v3",
@@ -463,9 +508,72 @@ const ICONS = {
   switch_profile: "M4 8h15m-4-4 4 4-4 4 M20 16H5m4-4-4 4 4 4",
   save: "M5 4h12l2 2v14H5z M8 4v5h8V4 M8 20v-6h8v6",
 };
+// Provider marks from Lobe Icons static SVG 1.107.0
+// https://github.com/lobehub/lobe-icons
+// MIT License
+//
+// Copyright (c) 2023 LobeHub
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+const PROVIDER_MARKS = {
+  openai: ["OpenAI", "M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z"],
+  anthropic: ["Anthropic", "M13.827 3.52h3.603L24 20h-3.603l-6.57-16.48zm-7.258 0h3.767L16.906 20h-3.674l-1.343-3.461H5.017l-1.344 3.46H0L6.57 3.522zm4.132 9.959L8.453 7.687 6.205 13.48H10.7z"],
+  gemini: ["Gemini", "M20.616 10.835a14.147 14.147 0 01-4.45-3.001 14.111 14.111 0 01-3.678-6.452.503.503 0 00-.975 0 14.134 14.134 0 01-3.679 6.452 14.155 14.155 0 01-4.45 3.001c-.65.28-1.318.505-2.002.678a.502.502 0 000 .975c.684.172 1.35.397 2.002.677a14.147 14.147 0 014.45 3.001 14.112 14.112 0 013.679 6.453.502.502 0 00.975 0c.172-.685.397-1.351.677-2.003a14.145 14.145 0 013.001-4.45 14.113 14.113 0 016.453-3.678.503.503 0 000-.975 13.245 13.245 0 01-2.003-.678z"],
+  openrouter: ["OpenRouter", "M18.654 3.87a5.087 5.087 0 110 10.174L23.7 19.09c.64.641.187 1.737-.72 1.737H8.48a8.479 8.479 0 010-16.958h10.175zM8.479 7.26a5.087 5.087 0 100 10.176 5.087 5.087 0 000-10.175z"],
+  groq: ["Groq", "M12.036 2c-3.853-.035-7 3-7.036 6.781-.035 3.782 3.055 6.872 6.908 6.907h2.42v-2.566h-2.292c-2.407.028-4.38-1.866-4.408-4.23-.029-2.362 1.901-4.298 4.308-4.326h.1c2.407 0 4.358 1.915 4.365 4.278v6.305c0 2.342-1.944 4.25-4.323 4.279a4.375 4.375 0 01-3.033-1.252l-1.851 1.818A7 7 0 0012.029 22h.092c3.803-.056 6.858-3.083 6.879-6.816v-6.5C18.907 4.963 15.817 2 12.036 2z"],
+  deepseek: ["DeepSeek", "M23.748 4.482c-.254-.124-.364.113-.512.234-.051.039-.094.09-.137.136-.372.397-.806.657-1.373.626-.829-.046-1.537.214-2.163.848-.133-.782-.575-1.248-1.247-1.548-.352-.156-.708-.311-.955-.65-.172-.241-.219-.51-.305-.774-.055-.16-.11-.323-.293-.35-.2-.031-.278.136-.356.276-.313.572-.434 1.202-.422 1.84.027 1.436.633 2.58 1.838 3.393.137.093.172.187.129.323-.082.28-.18.552-.266.833-.055.179-.137.217-.329.14a5.526 5.526 0 01-1.736-1.18c-.857-.828-1.631-1.742-2.597-2.458a11.365 11.365 0 00-.689-.471c-.985-.957.13-1.743.388-1.836.27-.098.093-.432-.779-.428-.872.004-1.67.295-2.687.684a3.055 3.055 0 01-.465.137 9.597 9.597 0 00-2.883-.102c-1.885.21-3.39 1.102-4.497 2.623C.082 8.606-.231 10.684.152 12.85c.403 2.284 1.569 4.175 3.36 5.653 1.858 1.533 3.997 2.284 6.438 2.14 1.482-.085 3.133-.284 4.994-1.86.47.234.962.327 1.78.397.63.059 1.236-.03 1.705-.128.735-.156.684-.837.419-.961-2.155-1.004-1.682-.595-2.113-.926 1.096-1.296 2.746-2.642 3.392-7.003.05-.347.007-.565 0-.845-.004-.17.035-.237.23-.256a4.173 4.173 0 001.545-.475c1.396-.763 1.96-2.015 2.093-3.517.02-.23-.004-.467-.247-.588zM11.581 18c-2.089-1.642-3.102-2.183-3.52-2.16-.392.024-.321.471-.235.763.09.288.207.486.371.739.114.167.192.416-.113.603-.673.416-1.842-.14-1.897-.167-1.361-.802-2.5-1.86-3.301-3.307-.774-1.393-1.224-2.887-1.298-4.482-.02-.386.093-.522.477-.592a4.696 4.696 0 011.529-.039c2.132.312 3.946 1.265 5.468 2.774.868.86 1.525 1.887 2.202 2.891.72 1.066 1.494 2.082 2.48 2.914.348.292.625.514.891.677-.802.09-2.14.11-3.054-.614zm1-6.44a.306.306 0 01.415-.287.302.302 0 01.2.288.306.306 0 01-.31.307.303.303 0 01-.304-.308zm3.11 1.596c-.2.081-.399.151-.59.16a1.245 1.245 0 01-.798-.254c-.274-.23-.47-.358-.552-.758a1.73 1.73 0 01.016-.588c.07-.327-.008-.537-.239-.727-.187-.156-.426-.199-.688-.199a.559.559 0 01-.254-.078c-.11-.054-.2-.19-.114-.358.028-.054.16-.186.192-.21.356-.202.767-.136 1.146.016.352.144.618.408 1.001.782.391.451.462.576.685.914.176.265.336.537.445.848.067.195-.019.354-.25.452z"],
+  mistral: ["Mistral", "M3.428 3.4h3.429v3.428h3.429v3.429h-.002 3.431V6.828h3.427V3.4h3.43v13.714H24v3.429H13.714v-3.428h-3.428v-3.429h-3.43v3.428h3.43v3.429H0v-3.429h3.428V3.4zm10.286 13.715h3.428v-3.429h-3.427v3.429z"],
+  xai: ["xAI", "M6.469 8.776L16.512 23h-4.464L2.005 8.776H6.47zm-.004 7.9l2.233 3.164L6.467 23H2l4.465-6.324zM22 2.582V23h-3.659V7.764L22 2.582zM22 1l-9.952 14.095-2.233-3.163L17.533 1H22z"],
+  together: ["Together", "M23.197 4.503A6 6 0 0015 2.307a5.973 5.973 0 00-2.995 4.933l5.996.008v.515h-5.996c.039.937.298 1.87.8 2.74a6 6 0 1010.39-6z", "M.805 4.5A6 6 0 003 12.697a5.972 5.972 0 005.77.127L5.779 7.627l.446-.257 2.997 5.192A6 6 0 10.804 4.5z", "M12 23.894a6 6 0 005.999-6c0-2.13-1.1-3.996-2.775-5.06l-3.005 5.189-.444-.258 2.997-5.192A6 6 0 1012 23.894z"],
+  fireworks: ["Fireworks", "M14.8 5l-2.801 6.795L9.195 5H7.397l3.072 7.428a1.64 1.64 0 003.038.002L16.598 5H14.8zm1.196 10.352l5.124-5.244-.699-1.669-5.596 5.739a1.664 1.664 0 00-.343 1.807 1.642 1.642 0 001.516 1.012L16 17l8-.02-.699-1.669-7.303.041h-.002zM2.88 10.104l.699-1.669 5.596 5.739c.468.479.603 1.189.343 1.807a1.643 1.643 0 01-1.516 1.012l-8-.018-.002.002.699-1.669 7.303.042-5.122-5.246z"],
+  ollama: ["Ollama", "M7.905 1.09c.216.085.411.225.588.41.295.306.544.744.734 1.263.191.522.315 1.1.362 1.68a5.054 5.054 0 012.049-.636l.051-.004c.87-.07 1.73.087 2.48.474.101.053.2.11.297.17.05-.569.172-1.134.36-1.644.19-.52.439-.957.733-1.264a1.67 1.67 0 01.589-.41c.257-.1.53-.118.796-.042.401.114.745.368 1.016.737.248.337.434.769.561 1.287.23.934.27 2.163.115 3.645l.053.04.026.019c.757.576 1.284 1.397 1.563 2.35.435 1.487.216 3.155-.534 4.088l-.018.021.002.003c.417.762.67 1.567.724 2.4l.002.03c.064 1.065-.2 2.137-.814 3.19l-.007.01.01.024c.472 1.157.62 2.322.438 3.486l-.006.039a.651.651 0 01-.747.536.648.648 0 01-.54-.742c.167-1.033.01-2.069-.48-3.123a.643.643 0 01.04-.617l.004-.006c.604-.924.854-1.83.8-2.72-.046-.779-.325-1.544-.8-2.273a.644.644 0 01.18-.886l.009-.006c.243-.159.467-.565.58-1.12a4.229 4.229 0 00-.095-1.974c-.205-.7-.58-1.284-1.105-1.683-.595-.454-1.383-.673-2.38-.61a.653.653 0 01-.632-.371c-.314-.665-.772-1.141-1.343-1.436a3.288 3.288 0 00-1.772-.332c-1.245.099-2.343.801-2.67 1.686a.652.652 0 01-.61.425c-1.067.002-1.893.252-2.497.703-.522.39-.878.935-1.066 1.588a4.07 4.07 0 00-.068 1.886c.112.558.331 1.02.582 1.269l.008.007c.212.207.257.53.109.785-.36.622-.629 1.549-.673 2.44-.05 1.018.186 1.902.719 2.536l.016.019a.643.643 0 01.095.69c-.576 1.236-.753 2.252-.562 3.052a.652.652 0 01-1.269.298c-.243-1.018-.078-2.184.473-3.498l.014-.035-.008-.012a4.339 4.339 0 01-.598-1.309l-.005-.019a5.764 5.764 0 01-.177-1.785c.044-.91.278-1.842.622-2.59l.012-.026-.002-.002c-.293-.418-.51-.953-.63-1.545l-.005-.024a5.352 5.352 0 01.093-2.49c.262-.915.777-1.701 1.536-2.269.06-.045.123-.09.186-.132-.159-1.493-.119-2.73.112-3.67.127-.518.314-.95.562-1.287.27-.368.614-.622 1.015-.737.266-.076.54-.059.797.042zm4.116 9.09c.936 0 1.8.313 2.446.855.63.527 1.005 1.235 1.005 1.94 0 .888-.406 1.58-1.133 2.022-.62.375-1.451.557-2.403.557-1.009 0-1.871-.259-2.493-.734-.617-.47-.963-1.13-.963-1.845 0-.707.398-1.417 1.056-1.946.668-.537 1.55-.849 2.485-.849zm0 .896a3.07 3.07 0 00-1.916.65c-.461.37-.722.835-.722 1.25 0 .428.21.829.61 1.134.455.347 1.124.548 1.943.548.799 0 1.473-.147 1.932-.426.463-.28.7-.686.7-1.257 0-.423-.246-.89-.683-1.256-.484-.405-1.14-.643-1.864-.643zm.662 1.21l.004.004c.12.151.095.37-.056.49l-.292.23v.446a.375.375 0 01-.376.373.375.375 0 01-.376-.373v-.46l-.271-.218a.347.347 0 01-.052-.49.353.353 0 01.494-.051l.215.172.22-.174a.353.353 0 01.49.051zm-5.04-1.919c.478 0 .867.39.867.871a.87.87 0 01-.868.871.87.87 0 01-.867-.87.87.87 0 01.867-.872zm8.706 0c.48 0 .868.39.868.871a.87.87 0 01-.868.871.87.87 0 01-.867-.87.87.87 0 01.867-.872zM7.44 2.3l-.003.002a.659.659 0 00-.285.238l-.005.006c-.138.189-.258.467-.348.832-.17.692-.216 1.631-.124 2.782.43-.128.899-.208 1.404-.237l.01-.001.019-.034c.046-.082.095-.161.148-.239.123-.771.022-1.692-.253-2.444-.134-.364-.297-.65-.453-.813a.628.628 0 00-.107-.09L7.44 2.3zm9.174.04l-.002.001a.628.628 0 00-.107.09c-.156.163-.32.45-.453.814-.29.794-.387 1.776-.23 2.572l.058.097.008.014h.03a5.184 5.184 0 011.466.212c.086-1.124.038-2.043-.128-2.722-.09-.365-.21-.643-.349-.832l-.004-.006a.659.659 0 00-.285-.239h-.004z"],
+  lmstudio: ["LM Studio", "M2.84 2a1.273 1.273 0 100 2.547h14.107a1.273 1.273 0 100-2.547H2.84zM7.935 5.33a1.273 1.273 0 000 2.548H22.04a1.274 1.274 0 000-2.547H7.935zM3.624 9.935c0-.704.57-1.274 1.274-1.274h14.106a1.274 1.274 0 010 2.547H4.898c-.703 0-1.274-.57-1.274-1.273zM1.273 12.188a1.273 1.273 0 100 2.547H15.38a1.274 1.274 0 000-2.547H1.273zM3.624 16.792c0-.704.57-1.274 1.274-1.274h14.106a1.273 1.273 0 110 2.547H4.898c-.703 0-1.274-.57-1.274-1.273zM13.029 18.849a1.273 1.273 0 100 2.547h9.698a1.273 1.273 0 100-2.547h-9.698z", "M2.84 2a1.273 1.273 0 100 2.547h10.287a1.274 1.274 0 000-2.547H2.84zM7.935 5.33a1.273 1.273 0 000 2.548H18.22a1.274 1.274 0 000-2.547H7.935zM3.624 9.935c0-.704.57-1.274 1.274-1.274h10.286a1.273 1.273 0 010 2.547H4.898c-.703 0-1.274-.57-1.274-1.273zM1.273 12.188a1.273 1.273 0 100 2.547H11.56a1.274 1.274 0 000-2.547H1.273zM3.624 16.792c0-.704.57-1.274 1.274-1.274h10.286a1.273 1.273 0 110 2.547H4.898c-.703 0-1.274-.57-1.274-1.273zM13.029 18.849a1.273 1.273 0 100 2.547h5.78a1.273 1.273 0 100-2.547h-5.78z"],
+  github: ["GitHub", "M12 0c6.63 0 12 5.276 12 11.79-.001 5.067-3.29 9.567-8.175 11.187-.6.118-.825-.25-.825-.56 0-.398.015-1.665.015-3.242 0-1.105-.375-1.813-.81-2.181 2.67-.295 5.475-1.297 5.475-5.822 0-1.297-.465-2.344-1.23-3.169.12-.295.54-1.503-.12-3.125 0 0-1.005-.324-3.3 1.209a11.32 11.32 0 00-3-.398c-1.02 0-2.04.133-3 .398-2.295-1.518-3.3-1.209-3.3-1.209-.66 1.622-.24 2.83-.12 3.125-.765.825-1.23 1.887-1.23 3.169 0 4.51 2.79 5.527 5.46 5.822-.345.294-.66.81-.765 1.577-.69.31-2.415.81-3.495-.973-.225-.354-.9-1.223-1.845-1.209-1.005.015-.405.56.015.781.51.28 1.095 1.327 1.23 1.666.24.663 1.02 1.93 4.035 1.385 0 .988.015 1.916.015 2.196 0 .31-.225.664-.825.56C3.303 21.374-.003 16.867 0 11.791 0 5.276 5.37 0 12 0z"],
+};
+
+function providerIdentity(id) {
+  return Object.hasOwn(PROVIDER_MARKS, id) ? PROVIDER_MARKS[id] : null;
+}
+
+function providerMark(id) {
+  const mark = providerIdentity(id);
+  if (!mark) return icon("providers");
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("fill", "currentColor");
+  svg.setAttribute("fill-rule", "evenodd");
+  svg.classList.add("provider-logo");
+  for (const shape of mark.slice(1)) {
+    const path = document.createElementNS(svg.namespaceURI, "path");
+    path.setAttribute("d", shape);
+    svg.append(path);
+  }
+  return svg;
+}
+
+const SECTION_LABELS = {
+  overview: "Overview", providers: "Providers", routes: "Routes", usage: "Usage", settings: "Settings",
+};
 const SECTION_DESCRIPTIONS = {
-  overview: "Routing configuration and upstream quota.",
-  providers: "Upstream endpoints, account access, and credentials.",
+  overview: "",
+  providers: "Manage Upstream Accounts and inspect Provider configuration.",
   routes: "Switch the active Route Profile or inspect configured Routes.",
   usage: "Observed Quota Windows and budget warnings.",
   settings: "Gateway defaults, privacy, and network access.",
@@ -477,12 +585,19 @@ const GROUPS = {
   usage: [["Budget", ["stat", "alert", "note"]], ["Quota Windows", ["meter", "empty"]]],
   settings: [["Gateway configuration", ["stat", "empty", "note"]]],
 };
-const STATUS = {
-  locked: ["Locked", "lock"],
-  connecting: ["Connecting", "waiting"],
-  connected: ["Connected", "connected"],
-  reconnecting: ["Reconnecting", "waiting"],
-  disconnected_stale: ["Disconnected", "offline"],
+const PAIRING_STATUS = {
+  idle: ["Pairing required", "lock"],
+  reauth: ["Pair again", "lock", "The Gateway ended this session. Pair again to resume synchronization."],
+  exchanging: ["Pairing browser", "waiting"],
+  rejected: ["Code rejected", "offline", "The code was rejected or expired. Run arahkan pair for a new code."],
+  unreachable: ["Gateway unreachable", "offline", "Check the Gateway connection and retry pairing."],
+  unavailable: ["Pairing unavailable", "offline", "The Gateway could not create a session. Try pairing again."],
+};
+const CONNECTION_STATUS = {
+  ...PAIRING_STATUS,
+  live: ["Live", "connected"],
+  stale: ["Snapshot stale", "offline"],
+  loading: ["Loading snapshot", "waiting"],
 };
 
 function icon(id) {
@@ -502,7 +617,7 @@ function icon(id) {
 const systemTheme = window.matchMedia("(prefers-color-scheme: dark)");
 const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 let lastSection;
-let lastConnection;
+let lastStatus;
 let errorMessage = "";
 
 function applyTheme() {
@@ -535,7 +650,7 @@ function setNotice(id, text) {
 
 function showBanner(text) {
   errorMessage = text;
-  setNotice("banner", text || view?.banner || "");
+  setNotice("banner", text);
 }
 
 function showFeedback(text) {
@@ -599,7 +714,7 @@ function credentialForm(row) {
   form.append(label, detail, input, button);
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (view.read_only || input.disabled) return;
+    if (!synchronized || view.read_only || input.disabled) return;
     const secret = input.value;
     input.value = "";
     if (!secret) return;
@@ -618,14 +733,17 @@ function renderEntry(node, row, index) {
       node.append(credentialForm(row));
     } else {
       const description = el("div");
-      description.append(el("div", "entry-name", row.label), el("div", "entry-detail"));
+      const name = el("div", "entry-name");
+      if (kind === "provider") name.append(providerMark(row.label));
+      name.append(el("span", null, row.label));
+      description.append(name, el("div", "entry-detail"));
       const end = el("div", "entry-end");
       end.append(el("span", "datum"));
       node.append(description, end);
       if (kind === "meter") {
         const meter = document.createElement("meter");
         meter.max = 100;
-        meter.setAttribute("aria-label", "Quota remaining for " + row.label);
+        meter.setAttribute("aria-label", "Quota used for " + row.label);
         node.append(meter);
       }
     }
@@ -635,7 +753,7 @@ function renderEntry(node, row, index) {
     input.id = "credential-" + index;
     node.querySelector("label").htmlFor = input.id;
     if (!row.enabled) input.value = "";
-    input.disabled = node.querySelector("button").disabled = !row.enabled;
+    input.disabled = node.querySelector("button").disabled = !row.enabled || !synchronized;
     return node;
   }
   const value = node.querySelector(".datum");
@@ -645,10 +763,18 @@ function renderEntry(node, row, index) {
   }
   value.hidden = !row.value;
   const detail = node.querySelector(".entry-detail");
-  if (detail.textContent !== row.detail) detail.textContent = row.detail;
+  if (kind === "meter" && view.section === "overview") {
+    if (detail.dataset.provider !== row.detail) {
+      detail.dataset.provider = row.detail;
+      detail.classList.add("provider-detail");
+      detail.replaceChildren(providerMark(row.detail), providerIdentity(row.detail)?.[0] ?? row.detail);
+    }
+  } else if (detail.textContent !== row.detail) {
+    detail.textContent = row.detail;
+  }
   detail.hidden = !row.detail;
   const meter = node.querySelector("meter");
-  if (meter) meter.value = row.percent;
+  if (meter) meter.value = 100 - row.percent;
   const end = node.querySelector(".entry-end");
   let button = end.querySelector("button");
   if (!row.action) {
@@ -669,7 +795,7 @@ function renderEntry(node, row, index) {
     if (button.lastChild.textContent !== label) button.lastChild.textContent = label;
     button.setAttribute("aria-label", label + " " + row.label);
     button.dataset.action = row.action;
-    button.disabled = !row.enabled;
+    button.disabled = !row.enabled || !synchronized;
     button.hidden = kind === "profile" && row.value === "Active";
   }
   end.hidden = !row.value && (!button || button.hidden);
@@ -711,23 +837,19 @@ function renderGroup(node, group) {
 
 function renderContent() {
   const rows = $("rows");
-  const locked = view.connection === "locked";
-  const loading = loadingGateway;
+  const loading = !view.last_sync_ms && !gatewayUnavailable;
   rows.setAttribute("aria-busy", String(loading));
-  if (locked || loading) {
-    const mode = locked ? "locked" : "loading";
+  if (loading || !view.last_sync_ms) {
+    const mode = loading ? "loading" : "unreachable";
     if (rows.firstElementChild?.dataset.mode === mode) return;
-    let status;
-    if (locked) {
-      status = emptyState("Pair this browser",
-        "Run arahkan ui on the Gateway, or enter a code from arahkan pair.", "lock");
-    } else {
-      status = el("div", "loading");
-      status.setAttribute("role", "status");
+    const status = loading
+      ? el("div", "loading")
+      : emptyState("Gateway unreachable", "Reconnect to load the Gateway snapshot.", "offline");
+    if (loading) {
       const skeleton = el("div", "skeleton");
       skeleton.setAttribute("aria-hidden", "true");
       skeleton.append(el("span"), el("span"));
-      status.append(el("p", null, "Loading Gateway data"), skeleton);
+      status.append(el("p", null, "Loading Gateway snapshot"), skeleton);
     }
     status.dataset.mode = mode;
     rows.replaceChildren(status);
@@ -746,8 +868,21 @@ function renderContent() {
 
 function renderSummary() {
   const host = $("summary");
-  const overview = view.section === "overview" && view.connection !== "locked" && !loadingGateway;
-  const rows = overview ? view.rows.filter((row) => row.kind === "inventory" || row.kind === "stat") : [];
+  const overview = view.section === "overview" && view.last_sync_ms > 0;
+  $("overview-status").hidden = !overview;
+  if (overview) {
+    const activeProfile = view.rows.find((row) => row.kind === "stat");
+    const profile = $("overview-profile");
+    if (!profile.firstChild) profile.append(icon("routes"), el("span", null, activeProfile.label), el("strong"));
+    if (profile.lastChild.textContent !== activeProfile.value) {
+      profile.lastChild.textContent = activeProfile.value;
+      animateValue(profile.lastChild);
+    }
+    $("overview-status").dataset.state = synchronized ? "live" : "stale";
+    const status = synchronized ? "Snapshot current" : "Snapshot stale · read-only";
+    if ($("snapshot-status").textContent !== status) $("snapshot-status").textContent = status;
+  }
+  const rows = overview ? view.rows.filter((row) => row.kind === "inventory") : [];
   host.hidden = !rows.length;
   if (!rows.length) {
     host.replaceChildren();
@@ -756,7 +891,7 @@ function renderSummary() {
   if (!host.firstChild) host.append(el("dl", "summary"));
   reconcile(host.firstChild, rows, (row) => row.label, (node, row) => {
     if (!node) {
-      node = el("div", row.kind === "stat" ? "featured" : null);
+      node = el("div");
       node.append(el("dt", null, row.label), el("dd", "datum", row.value));
     } else if (node.lastChild.textContent !== row.value) {
       node.lastChild.textContent = row.value;
@@ -782,9 +917,27 @@ function renderGateway() {
     else node.lastChild.removeAttribute("title");
     return node;
   });
-  const locked = view.connection === "locked";
-  $("pair-form").hidden = !locked;
-  $("session-actions").hidden = locked;
+  const needsPairing = !session.token;
+  $("pair-help").hidden = !needsPairing;
+  $("pair-form").hidden = !needsPairing;
+  $("session-actions").hidden = !session.token && !view.last_sync_ms;
+  $("gateway-panel").hidden = !session.token && !view.last_sync_ms;
+  $("origin-details").hidden = false;
+  $("reconnect").hidden = needsPairing;
+  $("sign-out").hidden = needsPairing;
+
+  const disabled = pairingStatus === "exchanging";
+  $("pair-code").disabled = $("remember").disabled = $("pair-submit").disabled = disabled;
+  $("pair-code").required = !retryCode;
+  $("pair-code").setAttribute("aria-invalid", String(pairingStatus === "rejected"));
+  $("pair-submit").lastChild.textContent = disabled ? "Pairing browser" : retryCode ? "Retry pairing" : "Pair browser";
+  const notice = $("pair-notice");
+  const [, glyph, message] = PAIRING_STATUS[pairingStatus] ?? [];
+  if (notice.dataset.state !== pairingStatus) {
+    notice.dataset.state = pairingStatus;
+    notice.replaceChildren(...(message ? [icon(glyph), el("span", null, message)] : []));
+  }
+  notice.hidden = !needsPairing || !message;
 }
 
 async function runAction(action) {
@@ -796,7 +949,7 @@ async function runAction(action) {
     $("pair-code").focus();
     return;
   }
-  await push(parsed);
+  if (synchronized) await push(parsed);
 }
 
 function renderNavigation() {
@@ -804,14 +957,7 @@ function renderNavigation() {
     if (!node) {
       node = el("a");
       node.href = "#" + item.id;
-      node.append(icon(item.id), el("span", null, item.id));
-      node.setAttribute("aria-label", item.title);
-      node.addEventListener("click", (event) => {
-        if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-        event.preventDefault();
-        if (location.hash !== node.hash) history.pushState(null, "", node.hash);
-        selectSection(true);
-      });
+      node.append(icon(item.id), el("span", null, SECTION_LABELS[item.id]));
     }
     if (item.active) node.setAttribute("aria-current", "page");
     else node.removeAttribute("aria-current");
@@ -829,91 +975,120 @@ async function selectSection(focus = false) {
   }
 }
 
+function renderProviders() {
+  const ids = [...new Set(view.provider_ids)];
+  $("provider-summary").hidden = !ids.length;
+  reconcile($("provider-list"), ids, (id) => id, (node, id) => {
+    if (node) return node;
+    const name = id === "redacted" ? "Provider identities redacted"
+      : providerIdentity(id)?.[0] ?? id;
+    node = el("li");
+    node.append(providerMark(id), el("span", null, name));
+    return node;
+  });
+}
+
 function render() {
   if (!view) return;
-  if (view.connection !== lastConnection) {
-    lastConnection = view.connection;
-    const [label, glyph] = STATUS[view.connection];
-    $("connection").dataset.state = view.connection;
-    $("connection").replaceChildren(icon(glyph), el("span", null, label));
-    $("app").dataset.connection = view.connection;
+  const dashboard = Boolean(session.token || view.last_sync_ms);
+  const origin = session.origin || location.origin;
+  const local = ["127.0.0.1", "localhost", "[::1]"].includes(new URL(origin).hostname);
+  const gateway = local ? "Local Gateway" : new URL(origin).host;
+  const status = synchronized ? "live"
+    : view.last_sync_ms ? "stale"
+    : session.token ? (gatewayUnavailable ? "unreachable" : "loading")
+    : pairingStatus;
+  if (status !== lastStatus) {
+    lastStatus = status;
+    const [label, glyph, detail] = CONNECTION_STATUS[status];
+    const connection = $("connection");
+    connection.dataset.state = status;
+    connection.replaceChildren(icon(glyph), el("span", null, label));
+    if (!dashboard && detail) connection.setAttribute("aria-label", label + ". " + detail);
+    else connection.removeAttribute("aria-label");
+    animateValue(connection);
   }
+  const stamp = $("last-sync");
+  stamp.hidden = !view.last_sync_ms;
+  if (view.last_sync_ms) {
+    const sync = syncTimeFormat.format(view.last_sync_ms);
+    stamp.dateTime = new Date(view.last_sync_ms).toISOString();
+    if (stamp.textContent !== `Last sync ${sync}`) stamp.textContent = `Last sync ${sync}`;
+  }
+  $("shell").dataset.mode = dashboard ? "dashboard" : "pairing";
+  $("sidebar").hidden = !dashboard;
+  $("dashboard-content").hidden = !dashboard;
+  const context = dashboard ? gateway : "";
+  if ($("header-origin").textContent !== context) $("header-origin").textContent = context;
+  $("page-context").hidden = !dashboard;
+  if ($("page-context").textContent !== gateway) $("page-context").textContent = gateway;
+  const title = dashboard ? view.title : "Pair this browser";
+  if ($("section-title").textContent !== title) $("section-title").textContent = title;
+  const description = dashboard ? SECTION_DESCRIPTIONS[view.section] : "";
+  if ($("section-description").textContent !== description) $("section-description").textContent = description;
   if (view.section !== lastSection) {
     lastSection = view.section;
-    $("section-title").textContent = view.title;
-    $("section-description").textContent = SECTION_DESCRIPTIONS[view.section];
     $("rows").replaceChildren();
-    $("rows").classList.remove("section-enter");
-    requestAnimationFrame(() => $("rows").classList.add("section-enter"));
     renderNavigation();
   }
-  setNotice("banner", errorMessage || view.banner);
+  setNotice("banner", errorMessage);
   renderSummary();
-  renderContent();
+  if (dashboard) renderContent();
+  renderProviders();
   renderGateway();
 }
 
 // ---------- Boot ----------
 
+function takePairingLink() {
+  const link = readPairingLink(location.hash, Object.keys(SECTION_LABELS));
+  if (!link) return null;
+  history.replaceState(null, "", location.pathname + location.search + link.destination);
+  // Pairing links are same-origin and supersede any remembered session.
+  session.lock();
+  resetConnection();
+  session.origin = "";
+  sessionStorage.removeItem(ORIGIN_KEY);
+  pairingStatus = "idle";
+  retryCode = "";
+  focusAfterPairing = false;
+  return link;
+}
+
 async function boot() {
-  const fragment = new URLSearchParams(location.hash.slice(1));
-  const hasPairFragment = fragment.has("pair");
-  const pairCode = fragment.get("pair");
-  if (hasPairFragment) {
-    // Same-origin pairing always binds to this page's Gateway and clears
-    // any previously remembered session so a failed attempt cannot leave
-    // stale authority behind for auto-restore on reload.
-    session.lock();
-    session.origin = "";
-    sessionStorage.removeItem(ORIGIN_KEY);
-    history.replaceState(null, "", location.pathname + location.search);
-  }
+  const link = takePairingLink();
 
   initTheme();
   document.querySelector(".skip-link").addEventListener("click", (event) => {
     event.preventDefault();
     $("section-title").focus();
   });
-  $("session-actions").append(
-    actionButton("Reconnect", "retry", () => { showFeedback(""); reconnectNow(); }),
-    actionButton("Lock", "lock", () => runAction("lock")),
-    actionButton("Sign out", "sign_out", () => runAction("sign_out")),
-  );
+  const reconnect = actionButton("Reconnect", "retry", () => { showFeedback(""); reconnectNow(); });
+  reconnect.id = "reconnect";
+  const signOut = actionButton("Sign out", "sign_out", () => runAction("sign_out"));
+  signOut.id = "sign-out";
+  $("session-actions").append(reconnect, actionButton("Lock", "lock", () => runAction("lock")), signOut);
+  const submit = actionButton("Pair browser", "lock");
+  submit.id = "pair-submit";
+  submit.type = "submit";
+  submit.className = "primary";
+  $("pair-form").querySelector("button").replaceWith(submit);
   $("gateway-origin").value = session.origin;
   await instantiate();
+  if (!link && session.restore(session.origin)) $("remember").checked = true;
   await push({ type: "set_origin", origin: session.origin });
   await selectSection();
-
-  if (hasPairFragment) {
-    if (pairCode) {
-      try {
-        await exchangePairingCode(pairCode);
-      } catch {
-        showBanner("That pairing code was rejected or expired. Run arahkan pair for a new code.");
-      }
-    } else {
-      showBanner("That pairing code was rejected or expired. Run arahkan pair for a new code.");
-    }
-  } else if (session.restore(session.origin)) {
-    $("remember").checked = true;
-    connectEvents();
-  }
-
+  $("pair-code").addEventListener("input", () => {
+    if (!retryCode) return;
+    retryCode = "";
+    renderGateway();
+  });
   $("pair-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     showFeedback("");
-    const code = $("pair-code").value.trim();
+    const code = $("pair-code").value.trim() || retryCode;
     $("pair-code").value = "";
-    if (!code) return;
-    const button = $("pair-form").querySelector("button");
-    button.disabled = true;
-    try {
-      await exchangePairingCode(code);
-    } catch {
-      showBanner("That pairing code was rejected or expired. Run arahkan pair for a new code.");
-    } finally {
-      button.disabled = false;
-    }
+    await exchangePairingCode(code, true);
   });
   $("origin-form").addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -923,15 +1098,12 @@ async function boot() {
       showBanner("Gateway origin must use HTTPS or a loopback HTTP address (127.0.0.1, localhost, or [::1]).");
       return;
     }
-    // Switching origin locks the previous session first, remembered
-    // token included, so it is never sent to the new Gateway.
     if (session.switchOrigin(origin)) {
-      eventsConnection.stop();
-      lastEventId = null;
-      lastFrameAt = 0;
-      lastStaleRestartAt = 0;
-      loadingGateway = false;
-      if (view?.connection !== "locked") await push({ type: "lock" });
+      resetConnection();
+      pairingStatus = "idle";
+      retryCode = "";
+      focusAfterPairing = false;
+      if (view.connection !== "locked") await push({ type: "lock" });
     }
     if (session.origin) sessionStorage.setItem(ORIGIN_KEY, session.origin);
     else sessionStorage.removeItem(ORIGIN_KEY);
@@ -940,12 +1112,33 @@ async function boot() {
     $("origin-details").querySelector("summary").focus();
     showFeedback("Gateway origin updated.");
   });
-  window.addEventListener("hashchange", () => {
+  $("app").addEventListener("click", followSectionLink);
+  $("nav-links").addEventListener("click", followSectionLink);
+  window.addEventListener("hashchange", async () => {
+    const nextLink = takePairingLink();
+    if (nextLink) {
+      showFeedback("");
+      $("gateway-origin").value = "";
+      $("remember").checked = false;
+      const ticket = session.ticket();
+      await push({ type: "start_session" });
+      if (!session.isCurrent(ticket)) return;
+      await push({ type: "set_origin", origin: session.origin });
+      await selectSection();
+      if (session.isCurrent(ticket)) await exchangePairingCode(nextLink.code, true);
+      return;
+    }
     if (location.hash !== "#section-title") selectSection();
   });
   window.addEventListener("online", reconnectNow);
+  window.addEventListener("offline", () => {
+    if (!session.token) return;
+    resetConnection();
+    gatewayUnavailable = true;
+    push({ type: "connection", state: "disconnected_stale" });
+  });
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") reconnectNow();
+    if (document.visibilityState === "visible" && !eventsConnection.active) reconnectNow();
   });
   let resizeTimer = null;
   window.addEventListener("resize", () => {
@@ -955,6 +1148,7 @@ async function boot() {
   setInterval(async () => {
     const now = Date.now();
     if (session.token && lastFrameAt && now - lastFrameAt > STALE_AFTER_MS) {
+      synchronized = false;
       await push({ type: "tick", now_ms: now });
       if (session.token && eventsConnection.active && now - lastStaleRestartAt > STALE_AFTER_MS) {
         lastStaleRestartAt = now;
@@ -962,10 +1156,22 @@ async function boot() {
       }
     }
   }, 5_000);
+
+  if (link) await exchangePairingCode(link.code, true);
+  else connectEvents();
+}
+
+function followSectionLink(event) {
+  const link = event.target.closest('a[href^="#"]');
+  if (!link || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  if (location.hash !== link.hash) history.pushState(null, "", link.hash);
+  selectSection(true);
 }
 
 boot().catch((error) => {
-  $("rows").replaceChildren();
-  $("rows").setAttribute("aria-busy", "false");
+  $("panel-title").textContent = "Dashboard unavailable";
+  $("pair-help").textContent = "Reload to try starting the Dashboard again.";
+  $("connection").textContent = "Startup failed";
   showBanner("Dashboard failed to start: " + error.message);
 });

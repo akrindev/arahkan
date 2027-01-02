@@ -4,6 +4,37 @@
 
 export const SESSION_KEY = "arahkan.session";
 
+export function readPairingLink(hash, destinations) {
+  const fragment = new URLSearchParams(hash.slice(1));
+  if (!fragment.has("pair")) return null;
+  const section = fragment.get("section");
+  return {
+    code: fragment.get("pair"),
+    destination: destinations.includes(section) ? "#" + section : "",
+  };
+}
+
+export async function requestPairingSession(origin, code, request = fetch) {
+  let response;
+  try {
+    response = await request(`${origin}/api/v1/auth/exchange`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code }),
+      signal: AbortSignal.timeout(10_000),
+    });
+  } catch {
+    return { status: "unreachable" };
+  }
+  if (response.status === 400 || response.status === 401) return { status: "rejected" };
+  if (!response.ok) return { status: "unavailable" };
+  const reply = await response.json().catch(() => null);
+  if (typeof reply?.access_token !== "string" || !reply.access_token) {
+    return { status: "unavailable" };
+  }
+  return { status: "accepted", token: reply.access_token };
+}
+
 // Allow same-origin (""), loopback HTTP, and HTTPS origins only.
 // Non-loopback HTTP, non-HTTP schemes, userinfo, paths, queries, and
 // fragments are rejected so credentials never leave over cleartext.

@@ -5,8 +5,34 @@ import {
   SessionCustody,
   SseConnection,
   isAllowedGatewayOrigin,
+  readPairingLink,
+  requestPairingSession,
   parseRowAction,
 } from "./dashboard-session.js";
+
+test("A pairing link restores only a known Dashboard destination", () => {
+  const destinations = ["overview", "routes"];
+  assert.deepEqual(readPairingLink("#pair=one-time&section=routes", destinations),
+    { code: "one-time", destination: "#routes" });
+  assert.deepEqual(readPairingLink("#pair=&section=https%3A%2F%2Fexample.com", destinations),
+    { code: "", destination: "" });
+  assert.equal(readPairingLink("#routes", destinations), null);
+});
+
+test("The pairing exchange distinguishes rejected codes from transport failure", async () => {
+  const reply = (status) => () => Promise.resolve(new Response(null, { status }));
+  assert.equal((await requestPairingSession("", "fixture", reply(401))).status, "rejected");
+  assert.equal((await requestPairingSession("", "fixture", reply(429))).status, "unavailable");
+  const unreachable = () => Promise.reject(new TypeError("Failed to fetch"));
+  assert.equal((await requestPairingSession("", "fixture", unreachable)).status, "unreachable");
+  const accepted = await requestPairingSession("", "fixture", async (url, request) => {
+    assert.equal(url, "/api/v1/auth/exchange");
+    assert.equal(request.method, "POST");
+    assert.deepEqual(JSON.parse(request.body), { code: "fixture" });
+    return Response.json({ access_token: "fixture-session" });
+  });
+  assert.deepEqual(accepted, { status: "accepted", token: "fixture-session" });
+});
 
 function memoryStorage() {
   const entries = new Map();

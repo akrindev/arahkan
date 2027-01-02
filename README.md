@@ -123,7 +123,10 @@ requires an admin bearer token and is shown read-only with that
 explanation instead of a form the Gateway would reject. `arahkan ui`
 prints a pairing URL with a one-time code in the fragment, and pairing
 also works through the CLI (`arahkan pair [--ttl 5m]`) and the API
-below. Gateway Target selection is likewise not wired into
+below. Append `&section=routes` to a pairing link to open Routes after
+pairing. The Dashboard clears the pairing code from the address bar
+and keeps the session in memory unless **Remember session in this tab**
+is selected. Gateway Target selection is likewise not wired into
 the daemon yet; the target store is a hardened persistence seam only,
 so no endpoint switches the active Gateway Target.
 

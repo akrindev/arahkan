@@ -103,6 +103,7 @@ pub fn handle_push(input: str) -> str {
         "toggle_account" => .Some(arahkan.ui_shared.DashboardMsg.ToggleAccount(event.id.clone(), event.enabled))
         "enable_privacy_mode" => .Some(arahkan.ui_shared.DashboardMsg.EnablePrivacyMode)
         "set_origin" => .Some(arahkan.ui_shared.DashboardMsg.SetGatewayOrigin(event.origin.clone()))
+        "start_session" => .Some(arahkan.ui_shared.DashboardMsg.StartSession)
         "lock" => .Some(arahkan.ui_shared.DashboardMsg.Lock)
         "sign_out" => .Some(arahkan.ui_shared.DashboardMsg.SignOut)
         _ => return error_reply("unknown_event")
