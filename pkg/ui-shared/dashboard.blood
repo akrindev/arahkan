@@ -14,11 +14,12 @@ pub enum DashboardSection {
     Providers
     Routes
     Usage
+    Access
     Settings
 }
 
 pub fn all_sections() -> Vec<DashboardSection> {
-    [.Overview, .Providers, .Routes, .Usage, .Settings]
+    [.Overview, .Providers, .Routes, .Usage, .Access, .Settings]
 }
 
 pub fn DashboardSection.id(section: DashboardSection) -> str {
@@ -27,6 +28,7 @@ pub fn DashboardSection.id(section: DashboardSection) -> str {
         .Providers => "providers"
         .Routes => "routes"
         .Usage => "usage"
+        .Access => "access"
         .Settings => "settings"
     }
 }
@@ -37,6 +39,7 @@ pub fn DashboardSection.title(section: DashboardSection) -> str {
         .Providers => "Providers & Accounts"
         .Routes => "Routes & Profiles"
         .Usage => "Usage & Budgets"
+        .Access => "Access"
         .Settings => "Settings"
     }
 }
@@ -47,6 +50,7 @@ pub fn section_from_id(id: str) -> Option<DashboardSection> {
         "providers" => .Some(.Providers)
         "routes" => .Some(.Routes)
         "usage" => .Some(.Usage)
+        "access" => .Some(.Access)
         "settings" => .Some(.Settings)
         _ => .None
     }
@@ -509,6 +513,8 @@ pub struct DashboardView {
     pub provider_ids: Vec<str> = []
     @std.Json(omit_empty)
     pub routes: Option<RoutesView> = .None
+    @std.Json(omit_empty)
+    pub access: Option<AccessView> = .None
 }
 
 priv fn row(kind: str, label: str, value: str) -> ViewRow {
@@ -632,6 +638,7 @@ pub fn render(state: DashboardState, width_px: u32) -> DashboardView {
         })
     }
     let routes: Option<RoutesView> = if state.section == .Routes { .Some(routes_view(state)) } else { .None }
+    let access: Option<AccessView> = if state.section == .Access { .Some(access_view(state)) } else { .None }
     let rows = match state.section {
         .Overview => overview_rows(state)
         .Providers => provider_rows(state)
@@ -640,6 +647,10 @@ pub fn render(state: DashboardState, width_px: u32) -> DashboardView {
             .None => []
         }
         .Usage => usage_rows(state)
+        .Access => match access {
+            .Some(details) => access_rows(details)
+            .None => []
+        }
         .Settings => settings_rows(state)
     }
     let banner = match state.connection {
@@ -671,5 +682,6 @@ pub fn render(state: DashboardState, width_px: u32) -> DashboardView {
         gateway_panel: gateway_panel_rows(state),
         provider_ids: move provider_ids,
         routes: move routes,
+        access: move access,
     }
 }

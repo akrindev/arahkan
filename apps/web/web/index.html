@@ -44,7 +44,10 @@
           <span id="overview-profile" class="overview-profile"></span>
           <p id="snapshot-status" class="snapshot-status"></p>
           <span id="overview-routes" class="route-count" hidden></span>
-          <a href="#routes">Route Profiles <span aria-hidden="true">↗</span></a>
+          <div class="overview-status-links">
+            <a href="#access">Client setup <span aria-hidden="true">↗</span></a>
+            <a href="#routes">Route Profiles <span aria-hidden="true">↗</span></a>
+          </div>
         </div>
         <div id="overview-content" class="section-stack" hidden>
           <div id="overview-notice" class="overview-notice panel" hidden>
@@ -172,6 +175,162 @@
                 <span id="usage-legend-bottleneck" class="quota-key quota-key-bottleneck" hidden>Bottleneck / exhausted / stale</span>
                 <span class="quota-key quota-key-remaining">Remaining</span>
                 <span id="usage-legend-pace" class="quota-key quota-key-pace" hidden>Pace · elapsed window</span>
+              </div>
+            </div>
+          </section>
+        </div>
+        <div id="access-content" class="section-stack" hidden>
+          <div id="access-notice" class="overview-notice panel" hidden>
+            <p id="access-notice-text" class="notice-inline" role="status"></p>
+            <button type="button" id="access-retry" hidden>Retry reads</button>
+          </div>
+          <section aria-labelledby="access-endpoint-title">
+            <div class="usage-section-head">
+              <h2 id="access-endpoint-title" class="overview-heading">Inference endpoint &amp; Route</h2>
+              <span id="access-endpoint-meta" class="usage-section-meta"></span>
+            </div>
+            <div class="panel access-panel">
+              <div id="access-address-box" class="access-address-box" hidden>
+                <p id="access-address-prompt" class="notice-inline"></p>
+                <form id="access-address-form" class="access-inline-form" novalidate>
+                  <label for="access-address-input">Client-reachable inference address</label>
+                  <div class="access-input-row">
+                    <input id="access-address-input" type="url" placeholder="https://gateway.example:8787" autocomplete="url" spellcheck="false" aria-describedby="access-address-prompt access-address-error">
+                    <button type="submit" class="primary" id="access-address-apply">Use address</button>
+                    <button type="button" id="access-address-clear" hidden>Clear address</button>
+                  </div>
+                  <p id="access-address-error" class="origin-error" role="alert" hidden></p>
+                </form>
+              </div>
+              <p id="access-cleartext-warning" class="access-warning notice-inline" role="status" hidden></p>
+              <div class="access-field-list">
+                <div class="access-field-row">
+                  <div class="access-field-info">
+                    <span class="route-label">Inference endpoint</span>
+                    <code id="access-root-value" class="access-value"></code>
+                    <p id="access-root-hint" class="muted"></p>
+                  </div>
+                  <div class="access-field-actions">
+                    <button type="button" id="access-edit-address" hidden>Use custom address</button>
+                    <button type="button" id="access-copy-root" class="primary" disabled>Copy endpoint</button>
+                  </div>
+                </div>
+                <div class="access-field-row">
+                  <div class="access-field-info">
+                    <span class="route-label">OpenAI-compatible base URL</span>
+                    <code id="access-openai-value" class="access-value"></code>
+                    <p class="muted">Use with OpenAI-compatible SDKs, Codex CLI, Cursor, Cline, Aider, OpenCode, and Zed.</p>
+                  </div>
+                  <div class="access-field-actions">
+                    <button type="button" id="access-copy-openai" disabled>Copy /v1 URL</button>
+                  </div>
+                </div>
+                <div class="access-field-row" id="access-route-row">
+                  <div class="access-field-info">
+                    <span class="route-label">Usable Route name</span>
+                    <div id="access-route-picker" class="access-route-controls" hidden>
+                      <label for="access-route-select" class="sr-only">Choose Route</label>
+                      <select id="access-route-select"></select>
+                    </div>
+                    <code id="access-route-single" class="access-value" hidden></code>
+                    <div id="access-route-manual-wrap" class="access-manual-route" hidden>
+                      <label for="access-route-manual">Enter a Route name known to your client</label>
+                      <input id="access-route-manual" type="text" placeholder="Route name" autocomplete="off" spellcheck="false">
+                    </div>
+                    <div id="access-route-meta" class="access-route-meta" hidden></div>
+                    <div id="access-route-empty" class="access-empty-guidance" hidden>
+                      <p id="access-route-empty-title" class="entry-name"></p>
+                      <p id="access-route-empty-body" class="muted"></p>
+                      <div class="access-empty-links">
+                        <a id="access-link-providers" href="#providers">Open Providers</a>
+                        <a id="access-link-routes" href="#routes">Open Routes</a>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="access-field-actions" id="access-route-actions">
+                    <button type="button" id="access-copy-route" disabled>Copy Route</button>
+                  </div>
+                </div>
+                <div class="access-field-row access-control-origin-row">
+                  <div class="access-field-info">
+                    <span class="route-label">Control Plane origin (separate listener)</span>
+                    <code id="access-control-origin" class="access-value"></code>
+                    <p class="muted">Serves this Dashboard and /api/v1/* management routes only. Point inference clients at the inference endpoint above.</p>
+                  </div>
+                </div>
+              </div>
+              <p id="access-copy-status" class="access-copy-status" role="status" hidden></p>
+            </div>
+          </section>
+          <section aria-labelledby="access-cli-title">
+            <div class="usage-section-head">
+              <h2 id="access-cli-title" class="overview-heading">Configure a client via CLI</h2>
+              <span class="usage-section-meta">Browser never writes local files</span>
+            </div>
+            <div class="panel access-panel">
+              <div class="access-cli-head">
+                <div class="route-controls">
+                  <label for="access-tool-select">Client tool</label>
+                  <select id="access-tool-select"></select>
+                </div>
+                <p id="access-tool-note" class="muted"></p>
+              </div>
+              <p class="access-boundary-note muted">Preview changes with <code>--print-only</code>, review the output, and run apply or restore commands from your own terminal. The browser never modifies local tool configuration.</p>
+              <p id="access-cli-blocked" class="access-cli-blocked notice-inline" hidden></p>
+              <div class="access-command-list">
+                <div class="access-command-row" id="access-cmd-preview-row">
+                  <div class="access-command-body">
+                    <span class="route-label">1. Preview without writing files</span>
+                    <pre class="access-command-code"><code id="access-cmd-preview"></code></pre>
+                    <p class="muted">If inference auth is enabled, append <code>--token-env ARAHKAN_API_KEY</code> so credentials stay out of shell arguments.</p>
+                  </div>
+                  <button type="button" id="access-copy-preview">Copy preview</button>
+                </div>
+                <div class="access-command-row" id="access-cmd-apply-row">
+                  <div class="access-command-body">
+                    <span class="route-label">2. Apply from your terminal</span>
+                    <pre class="access-command-code"><code id="access-cmd-apply"></code></pre>
+                    <p id="access-cmd-apply-note" class="muted"></p>
+                  </div>
+                  <button type="button" id="access-copy-apply">Copy apply</button>
+                </div>
+                <div class="access-command-row">
+                  <div class="access-command-body">
+                    <span id="access-cmd-restore-label" class="route-label">3. Restore previous configuration</span>
+                    <pre class="access-command-code"><code id="access-cmd-restore"></code></pre>
+                    <p id="access-cmd-restore-note" class="muted"></p>
+                  </div>
+                  <button type="button" id="access-copy-restore">Copy restore</button>
+                </div>
+                <div class="access-command-row access-command-list-row">
+                  <div class="access-command-body">
+                    <span class="route-label">Inspect all supported tools</span>
+                    <pre class="access-command-code"><code id="access-cmd-list">arahkan connect --list</code></pre>
+                  </div>
+                  <button type="button" id="access-copy-list">Copy list</button>
+                </div>
+              </div>
+            </div>
+          </section>
+          <section aria-labelledby="access-permissions-title">
+            <div class="usage-section-head">
+              <h2 id="access-permissions-title" class="overview-heading">Client API Keys &amp; permissions</h2>
+              <span class="usage-section-meta">Pairing session · restricted</span>
+            </div>
+            <div class="panel access-permissions-panel">
+              <div class="access-permissions-grid">
+                <div class="access-permission-col">
+                  <h3>Allowed in this pairing session</h3>
+                  <p class="muted">Read Gateway configuration, Routes, Providers, and Quota Windows; switch the runtime Route Profile; toggle Upstream Accounts; and enable Privacy Mode.</p>
+                </div>
+                <div class="access-permission-col">
+                  <h3>Restricted to admin bearer tokens</h3>
+                  <p class="muted">Listing, issuing, editing, disabling, and revoking Client API Keys on <code>/api/v1/keys</code> return HTTP 403 for pairing sessions. Browser key management is not enabled in this release.</p>
+                </div>
+              </div>
+              <div class="access-admin-workflow">
+                <h3>Supported admin workflow</h3>
+                <p class="muted">Use an admin Control Plane client on the Gateway host with the admin bearer token from the owner-only <code>runtime.json</code> discovery file (or <code>gateway.control_secret_ref</code> in headless mode). Start the Gateway with <code>--config &lt;path&gt;</code> so Client API Key changes persist, and supply <code>expected_seq</code> on writes. When no Client API Key or <code>inference_secret_ref</code> is configured on a local loopback Gateway, clients can call the inference endpoint without an API key.</p>
               </div>
             </div>
           </section>

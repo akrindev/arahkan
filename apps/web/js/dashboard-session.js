@@ -305,6 +305,169 @@ export function mergeReadFailures(previous, updates) {
   return next;
 }
 
+// Mirrors ConnectTool.all() and ConnectTool.target_mode() in pkg/domain/connect.blood.
+export const CONNECT_TOOLS = [
+  { slug: "claude-code", name: "Claude Code", mode: "file", targetHint: "~/.claude/settings.json" },
+  { slug: "codex", name: "Codex CLI", mode: "file", targetHint: "~/.codex/config.toml" },
+  { slug: "aider", name: "Aider", mode: "file", targetHint: "~/.aider.conf.yml" },
+  { slug: "cursor", name: "Cursor", mode: "ui-only", targetHint: "Cursor Settings UI" },
+  { slug: "cline", name: "Cline (VS Code)", mode: "ui-only", targetHint: "Cline VS Code extension UI" },
+  { slug: "opencode", name: "OpenCode", mode: "file", targetHint: "~/.config/opencode/opencode.json" },
+  { slug: "zed", name: "Zed", mode: "file", targetHint: "~/.config/zed/settings.json" },
+];
+
+function isLoopbackHostname(hostname) {
+  if (!hostname) return false;
+  const lower = hostname.toLowerCase();
+  if (lower === "localhost" || lower === "localhost." || lower === "[::1]" || lower === "::1") {
+    return true;
+  }
+  const parts = lower.split(".");
+  if (parts.length !== 4 || parts[0] !== "127") return false;
+  return parts.every((seg) => /^\d{1,3}$/.test(seg) && Number(seg) <= 255);
+}
+
+function isLoopbackOriginUrl(origin) {
+  if (!origin) return true;
+  try {
+    return isLoopbackHostname(new URL(origin).hostname);
+  } catch {
+    return false;
+  }
+}
+
+export function normalizeInferenceAddress(raw) {
+  if (typeof raw !== "string") {
+    return { ok: false, error: "Enter an http:// or https:// inference address reachable by your client." };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: "Enter an http:// or https:// inference address reachable by your client." };
+  }
+  if (/[^\x21-\x7e]|[?#@\\]/.test(trimmed)) {
+    return { ok: false, error: "Address must use printable ASCII without spaces, credentials, query parameters, or fragments." };
+  }
+  if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
+    return { ok: false, error: "Address must start with http:// or https://." };
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: "Enter a valid URL with a host, such as http://127.0.0.1:8787 or https://gateway.example:8787." };
+  }
+  if (!parsed.hostname || parsed.username || parsed.password || parsed.search || parsed.hash) {
+    return { ok: false, error: "Address must include a host without credentials, query parameters, or fragments." };
+  }
+  const schemeLen = parsed.protocol.length + 2;
+  let end = trimmed.length;
+  while (end > schemeLen && trimmed[end - 1] === "/") end -= 1;
+  const noSlash = trimmed.slice(0, end);
+  if (noSlash.length <= schemeLen) {
+    return { ok: false, error: "Address must include a host." };
+  }
+  const rootUrl = noSlash.endsWith("/v1") && noSlash.length > schemeLen + 3
+    ? noSlash.slice(0, -3)
+    : noSlash;
+  try {
+    const check = new URL(rootUrl);
+    if (!check.hostname) return { ok: false, error: "Address must include a host." };
+  } catch {
+    return { ok: false, error: "Enter a valid inference address." };
+  }
+  const cleartextRemote = parsed.protocol === "http:" && !isLoopbackHostname(parsed.hostname);
+  return {
+    ok: true,
+    rootUrl,
+    openaiUrl: `${rootUrl}/v1`,
+    cleartextRemote,
+  };
+}
+
+export function resolveAccessEndpoint(access, controlOrigin, manualAddress = "") {
+  let baseStatus = access?.endpoint_status ?? "unavailable";
+  if (baseStatus === "known" && controlOrigin && !isLoopbackOriginUrl(controlOrigin)) {
+    baseStatus = "remote_unknown";
+  }
+  if (manualAddress && manualAddress.trim()) {
+    const normalized = normalizeInferenceAddress(manualAddress);
+    if (normalized.ok) {
+      return {
+        status: "manual",
+        baseStatus,
+        rootUrl: normalized.rootUrl,
+        openaiUrl: normalized.openaiUrl,
+        cleartextRemote: normalized.cleartextRemote,
+        needsManual: false,
+      };
+    }
+  }
+  if (baseStatus === "known" && access?.inference_root_url) {
+    const rootUrl = access.inference_root_url;
+    const openaiUrl = access.inference_openai_url || `${rootUrl}/v1`;
+    let cleartextRemote = false;
+    try {
+      const parsed = new URL(rootUrl);
+      cleartextRemote = parsed.protocol === "http:" && !isLoopbackHostname(parsed.hostname);
+    } catch { /* keep false */ }
+    return {
+      status: "known",
+      baseStatus: "known",
+      rootUrl,
+      openaiUrl,
+      cleartextRemote,
+      needsManual: false,
+    };
+  }
+  return {
+    status: baseStatus,
+    baseStatus,
+    rootUrl: "",
+    openaiUrl: "",
+    cleartextRemote: false,
+    needsManual: baseStatus !== "unavailable",
+  };
+}
+
+function shellQuoteArg(value) {
+  if (/^[A-Za-z0-9._:/@-]+$/.test(value)) return value;
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+export function buildConnectCommands({ toolSlug, route = "", baseUrl = "" }) {
+  const tool = CONNECT_TOOLS.find((entry) => entry.slug === toolSlug) ?? CONNECT_TOOLS[0];
+  const cleanRoute = typeof route === "string" ? route.trim() : "";
+  const cleanUrl = typeof baseUrl === "string" ? baseUrl.trim() : "";
+  const list = "arahkan connect --list";
+  const restore = `arahkan connect ${tool.slug} --restore`;
+  const hasRoute = cleanRoute.length > 0 && !/[\x00-\x1f\x7f]/.test(cleanRoute);
+  const hasUrl = cleanUrl.length > 0;
+  if (!hasRoute || !hasUrl) {
+    return {
+      tool,
+      ready: false,
+      missing: !hasRoute && !hasUrl ? "both" : (!hasUrl ? "address" : "route"),
+      list,
+      preview: "",
+      apply: "",
+      restore,
+    };
+  }
+  const routeArg = shellQuoteArg(cleanRoute);
+  const routeFlag = cleanRoute.startsWith("-") ? `--route=${routeArg}` : `--route ${routeArg}`;
+  const urlArg = shellQuoteArg(cleanUrl);
+  const baseCmd = `arahkan connect ${tool.slug} ${routeFlag} --base-url ${urlArg}`;
+  return {
+    tool,
+    ready: true,
+    missing: "",
+    list,
+    preview: `${baseCmd} --print-only`,
+    apply: baseCmd,
+    restore,
+  };
+}
+
 // A remembered token is stored bound to the Gateway origin that issued
 // it. Restoring it for any other origin discards it, so a token can
 // never be replayed against a different Gateway after an origin switch

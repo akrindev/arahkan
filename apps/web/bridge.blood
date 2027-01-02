@@ -127,7 +127,7 @@ pub fn handle_push(input: str) -> str {
         .None
     }
     let view = arahkan.ui_shared.render(state, envelope.width)
-    if view.routes.is_some() { view.rows.clear() }
+    if view.routes.is_some() || view.access.is_some() { view.rows.clear() }
     std.json.encode(PushReply {
         state: state.clone(),
         view: move view,
