@@ -305,6 +305,9 @@ test("computeElapsedWindowPct returns elapsed percent only when period start and
   const now = 1_700_000_000_000;
   // 5h window (18,000s), 25% remaining -> 75% elapsed
   assert.equal(computeElapsedWindowPct(now + 4_500_000, 18_000, now), 75);
+  // Near-endpoint clamping keeps marker strictly inside (0, 100)
+  assert.equal(computeElapsedWindowPct(now + 17_999_999, 18_000, now), 0.5);
+  assert.equal(computeElapsedWindowPct(now + 1, 18_000, now), 99.5);
   // Unknown reset or non-determinable period (BillingCycle / Balance -> null or 0)
   assert.equal(computeElapsedWindowPct(0, 18_000, now), null);
   assert.equal(computeElapsedWindowPct(now + 4_500_000, null, now), null);

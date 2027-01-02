@@ -167,6 +167,9 @@ pub fn update(mut state: DashboardState, move msg: DashboardMsg) {
                 if state.snapshot is .Some(snapshot) {
                     if !snapshot.privacy_redacted && snapshot.seq <= config.seq { state.snapshot = .None }
                 }
+                if state.budgets is .Some(budgets) {
+                    if !budgets.privacy_redacted && budgets.seq <= config.seq { state.budgets = .None }
+                }
             }
             state.config = .Some(move config)
             state.last_sync_ms = now_ms
@@ -179,6 +182,9 @@ pub fn update(mut state: DashboardState, move msg: DashboardMsg) {
             if budgets.privacy_redacted {
                 if state.snapshot is .Some(snapshot) {
                     if !snapshot.privacy_redacted && snapshot.seq <= budgets.seq { state.snapshot = .None }
+                }
+                if state.config is .Some(config) {
+                    if !config.gateway.privacy_mode && config.seq <= budgets.seq { state.config = .None }
                 }
             }
             state.budgets = .Some(move budgets)
@@ -223,6 +229,7 @@ pub fn update(mut state: DashboardState, move msg: DashboardMsg) {
             if state.read_only() || account_id.is_empty() || account_id == arahkan.domain.PRIVACY_REDACTED_ID { return }
             if state.config is .Some(config) && config.gateway.privacy_mode { return }
             if state.snapshot is .Some(snapshot) && snapshot.privacy_redacted { return }
+            if state.budgets is .Some(budgets) && budgets.privacy_redacted { return }
             state.pending.push(GatewayCommand {
                 kind: "toggle_account", method: "PATCH",
                 path: "/api/v1/accounts/${encode_path_segment(account_id)}",

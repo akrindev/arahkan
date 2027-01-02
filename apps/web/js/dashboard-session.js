@@ -220,7 +220,7 @@ export function formatResetInfo(resetMs, nowMs) {
   return { known: true, absolute, countdown, iso };
 }
 
-// Return the elapsed window percentage (0.1..99.9) only when both period
+// Return the elapsed window percentage (0.5..99.5) only when both period
 // start and end are determinable (Fixed/Rolling window with period_sec > 0
 // and resetMs > 0, with nowMs strictly inside the active period).
 export function computeElapsedWindowPct(resetMs, periodSec, nowMs) {
@@ -234,7 +234,8 @@ export function computeElapsedWindowPct(resetMs, periodSec, nowMs) {
   const startMs = resetMs - periodMs;
   if (nowMs <= startMs || nowMs >= resetMs) return null;
   const pct = ((nowMs - startMs) / periodMs) * 100;
-  return Math.round(pct * 10) / 10;
+  const rounded = Math.round(pct * 10) / 10;
+  return Math.min(99.5, Math.max(0.5, rounded));
 }
 
 export function mergeReadFailures(previous, updates) {

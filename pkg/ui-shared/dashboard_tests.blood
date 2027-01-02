@@ -730,3 +730,46 @@ test "Dashboard Usage keeps visible data and marks partial read failure when onl
     assert budgets_view.rows.any { row => row.kind == "budget_global" && row.value == "$120.00 USD / month" }
     assert budgets_view.rows.any { row => row.kind == "snapshot_read_error" }
 }
+
+test "Dashboard Usage does not mark small non-zero remaining capacity as Exhausted and clears stale unredacted budgets on Privacy Mode" {
+    let state = DashboardState.new()
+    update(mut state, .ConnectionChanged(.Connected, 1000))
+    update(mut state, .BudgetsReceived(arahkan.domain.BudgetsResponse {
+        seq: 5,
+        privacy_redacted: false,
+        budgets: arahkan.domain.BudgetsView { global_monthly_usd: .Some("99.00"), soft_warning_pct: 80 },
+    }, 1000))
+    let snap = arahkan.quota.SnapshotV1 {
+        seq: 5, generated_at_ms: 1000, active_profile: "balanced",
+        windows: [
+            arahkan.quota.Window {
+                scope: .Model, account_id: "alice", provider_id: "openai", target_model: "gpt-4.1",
+                metric: .Tokens, kind: .Fixed, period_sec: 60,
+                limit_units: 100_000, used_units: 99_999, remaining_units: 1, remaining_bps: 0,
+                source: .LiveHeaders, confidence: .Exact,
+            },
+            arahkan.quota.Window {
+                scope: .Account, account_id: "alice", provider_id: "openai",
+                metric: .Requests, kind: .Balance,
+                limit_units: 0, used_units: 0, remaining_units: 0, remaining_bps: 4200,
+                source: .UsageApi, confidence: .Exact,
+            },
+        ],
+    }
+    update(mut state, .SnapshotReceived(move snap, 1000))
+    update(mut state, .SelectSection(.Usage))
+    let view = render(state, 1200)
+    let meters = view.rows.filter { row => row.kind == "meter" }
+    assert meters[0].status == "Measured"
+    assert meters[0].capacity == "1 of 100,000 tokens remaining"
+    assert meters[1].capacity == "Absolute limit not reported"
+
+    // Privacy Mode enabled via config at seq 6 clears older unredacted budgets at seq 5.
+    let priv_cfg = sample_config()
+    priv_cfg.seq = 6
+    priv_cfg.gateway.privacy_mode = true
+    priv_cfg.budgets = arahkan.domain.BudgetsView { global_monthly_usd: .None, soft_warning_pct: 0 }
+    update(mut state, .ConfigReceived(move priv_cfg, 1100))
+    assert state.budgets.is_none()
+    assert !std.json.encode(state).contains("99.00")
+}

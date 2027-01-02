@@ -41,20 +41,19 @@ priv fn window_source_label(source: arahkan.quota.SignalSource) -> str {
     }
 }
 
-priv fn window_confidence_label(confidence: arahkan.quota.Confidence) -> str {
-    match confidence {
-        .Exact => "Measured"
-        .Estimated => "Estimated"
-        .Stale => "Stale"
-        .Unknown => "No observations"
-    }
-}
-
+// Determines Privacy Mode from the highest-seq authoritative envelope(s) so an
+// older stale budgets/config read never pins Privacy Mode on after a newer seq
+// turns it off, while equal-seq ties fail closed to redacted.
 priv fn usage_privacy_active(state: DashboardState) -> bool {
-    let config_privacy = if state.config is .Some(config) { config.gateway.privacy_mode } else { false }
-    let budgets_privacy = if state.budgets is .Some(budgets) { budgets.privacy_redacted } else { false }
-    let snapshot_privacy = if state.snapshot is .Some(snapshot) { snapshot.privacy_redacted } else { false }
-    config_privacy || budgets_privacy || snapshot_privacy
+    let max_seq: u64 = 0
+    if state.config is .Some(c) && c.seq > max_seq { max_seq = c.seq }
+    if state.budgets is .Some(b) && b.seq > max_seq { max_seq = b.seq }
+    if state.snapshot is .Some(s) && s.seq > max_seq { max_seq = s.seq }
+    let active = false
+    if state.config is .Some(c) && c.seq == max_seq && c.gateway.privacy_mode { active = true }
+    if state.budgets is .Some(b) && b.seq == max_seq && b.privacy_redacted { active = true }
+    if state.snapshot is .Some(s) && s.seq == max_seq && s.privacy_redacted { active = true }
+    active
 }
 
 priv fn effective_budgets_view(state: DashboardState) -> Option<arahkan.domain.BudgetsView> {
@@ -80,27 +79,7 @@ priv fn find_budget_warning(
     .None
 }
 
-priv fn usage_account_identities(state: DashboardState) -> Map<str, OverviewAccount> {
-    let accounts: Map<str, OverviewAccount> = Map.new()
-    if state.config is .Some(config) {
-        for account in config.accounts {
-            accounts.insert(account.id.clone(), OverviewAccount {
-                label: account.label.clone(), provider_id: account.provider_id.clone(),
-            })
-        }
-    }
-    if state.snapshot is .Some(snapshot) {
-        for account in snapshot.accounts {
-            if account.label.is_empty() && accounts.contains(account.account_id) { continue }
-            accounts.insert(account.account_id.clone(), OverviewAccount {
-                label: account.label.clone(), provider_id: account.provider_id.clone(),
-            })
-        }
-    }
-    accounts
-}
-
-priv fn usage_window_capacity(window: arahkan.quota.Window, redacted: bool, observed: bool, clamped_bps: u32) -> str {
+priv fn usage_window_capacity(window: arahkan.quota.Window, redacted: bool, observed: bool) -> str {
     if redacted {
         return "Monetary capacity and limit redacted"
     }
@@ -118,7 +97,7 @@ priv fn usage_window_capacity(window: arahkan.quota.Window, redacted: bool, obse
         let unit = metric_unit_label(window.metric, window.limit_units)
         return "$rem of $lim $unit remaining"
     }
-    remaining_text(clamped_bps)
+    "Absolute limit not reported"
 }
 
 priv fn usage_window_row(
@@ -134,8 +113,10 @@ priv fn usage_window_row(
     let period = window_period(window)
     let source = window_source_label(window.source)
     let confidence = window_confidence_label(window.confidence)
+    // Match routing_headroom: only true zero remaining_units is exhausted;
+    // small non-zero remaining counts that truncate to 0 bps stay non-exhausted.
     let valid_zero = observed && !redacted
-        && (window.remaining_units == 0 || clamped_bps == 0)
+        && window.remaining_units == 0
         && (window.limit_units > 0 || window.source == .UsageApi)
     let status = if redacted {
         "Redacted"
@@ -165,11 +146,7 @@ priv fn usage_window_row(
     let key = if privacy {
         "usage-redacted:$index"
     } else {
-        let key_parts: Vec<str> = [
-            window.account_id.clone(), "${window.scope}", window.target_model.clone(),
-            metric.clone(), period.clone(), "${window.period_sec}",
-        ]
-        std.json.encode(key_parts)
+        window_row_key(window, metric, period)
     }
     ViewRow {
         kind: "meter",
@@ -185,7 +162,7 @@ priv fn usage_window_row(
         confidence,
         status,
         value: if redacted { "Redacted" } else if !observed { "Unobserved" } else { remaining_text(clamped_bps) },
-        capacity: usage_window_capacity(window, redacted, observed, clamped_bps),
+        capacity: usage_window_capacity(window, redacted, observed),
         remaining_bps: if redacted || !observed { .None } else { .Some(clamped_bps) },
         percent: if redacted || !observed { 0 } else { (clamped_bps + 50) / 100 },
         tabular: true,
@@ -247,6 +224,14 @@ priv fn append_budget_alerts(
     }
 }
 
+priv fn warning_spend_clause(warning: arahkan.quota.BudgetWarning) -> str {
+    if !warning.spent_usd.is_empty() {
+        "${usd_amount_text(warning.spent_usd)} spent (${warning.used_pct}%)"
+    } else {
+        "${warning.used_pct}% used"
+    }
+}
+
 priv fn append_budget_rows(
     mut rows: Vec<ViewRow>,
     state: DashboardState,
@@ -282,7 +267,7 @@ priv fn append_budget_rows(
             .None => "Configured"
         }
         let detail = match warning {
-            .Some(w) => "Soft warning at ${budgets.soft_warning_pct}% · Hard cap enforced · ${usd_amount_text(w.spent_usd)} spent (${w.used_pct}%)"
+            .Some(w) => "Soft warning at ${budgets.soft_warning_pct}% · Hard cap enforced · ${warning_spend_clause(w)}"
             .None => "Soft warning at ${budgets.soft_warning_pct}% · Hard cap enforced at 100%"
         }
         rows.push(ViewRow {
@@ -339,10 +324,10 @@ priv fn append_budget_rows(
                     cap_text,
                 ]
                 if warning is .Some(w) {
-                    parts.push("${usd_amount_text(w.spent_usd)} spent (${w.used_pct}%)")
+                    parts.push(warning_spend_clause(w))
                 }
                 if !account.enabled {
-                    parts.push("Account disabled")
+                    parts.push("Upstream Account disabled")
                 }
                 rows.push(ViewRow {
                     kind: "budget_account",
@@ -367,7 +352,7 @@ priv fn append_budget_rows(
                     detail: if account.enabled {
                         "No monthly USD budget configured for this Upstream Account."
                     } else {
-                        "No monthly USD budget configured · Account disabled."
+                        "No monthly USD budget configured · Upstream Account disabled."
                     },
                     tabular: true,
                 })
@@ -395,7 +380,7 @@ priv fn usage_rows(state: DashboardState) -> Vec<ViewRow> {
             value: "Identities and monetary budget or cost figures are redacted. Nonmonetary Quota Windows remain visible.",
         })
     }
-    let accounts = if privacy { Map.new<str, OverviewAccount>() } else { usage_account_identities(state) }
+    let accounts = if privacy { Map.new<str, OverviewAccount>() } else { account_identities(state) }
 
     if state.snapshot is .Some(snapshot) {
         append_budget_alerts(mut rows, snapshot, accounts, privacy)
@@ -419,7 +404,7 @@ priv fn usage_rows(state: DashboardState) -> Vec<ViewRow> {
             kind: "quota_empty",
             key: "usage-quota-empty",
             label: "No Quota Windows observed yet",
-            value: "Quota Windows appear after the first routed request, rate-limit header, or usage poll.",
+            value: "Quota Windows appear after the first routed request, live HTTP response header, or usage poll.",
         })
         return rows
     }
