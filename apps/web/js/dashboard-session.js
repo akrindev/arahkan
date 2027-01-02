@@ -61,22 +61,32 @@ export function isAllowedGatewayOrigin(origin) {
 // account IDs (for example "toggle_account:team:prod:true").
 // Serving observations are optional. Configuration, stale data, and redaction
 // cannot establish an active path.
-export function describeRouteActivity(route, { stale = false, redacted = false } = {}) {
+export function describeRouteActivity(route, { stale = false, redacted = false, nowMs = Date.now() } = {}) {
   const observed = ["serving", "unobserved", "cooldown", "reauth", "stale"];
-  const targets = route.targets.map(({ activity }) => {
+  const status = ({ activity, serving_until_ms, cooldown_until_ms }) => {
     if (redacted) return "configured";
     if (stale) return "stale";
+    if (activity === "serving" && serving_until_ms && serving_until_ms <= nowMs) return "unobserved";
+    if (activity === "cooldown" && cooldown_until_ms && cooldown_until_ms <= nowMs) return "unobserved";
     return observed.includes(activity) ? activity : "configured";
-  });
+  };
+  const targets = route.targets.map(status);
   let spillover = "blocked";
-  if (route.allow_paid_spillover) {
+  if (route.allow_paid_spillover || (!redacted && route.paid_target)) {
     spillover = "unavailable";
     if (!redacted) {
-      const activity = stale ? "stale" : route.spillover_activity;
-      if (["active", "inactive", "stale"].includes(activity)) spillover = activity;
+      if (stale) {
+        spillover = "stale";
+      } else if (route.paid_target) {
+        const paid = status(route.paid_target);
+        spillover = paid === "serving" ? "active" : paid === "unobserved" ? "inactive" : paid;
+      } else if (["active", "inactive", "stale"].includes(route.spillover_activity)) {
+        spillover = route.spillover_activity;
+      }
     }
   }
-  return { targets, spillover };
+  const pool = !redacted && route.pool_target ? status(route.pool_target) : undefined;
+  return pool ? { targets, spillover, pool } : { targets, spillover };
 }
 
 // Detail fragments contain opaque numbers. Across masked refreshes a changed

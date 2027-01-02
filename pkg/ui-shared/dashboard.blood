@@ -89,6 +89,7 @@ pub struct DashboardState {
     pub connection: ConnectionState = .Locked
     pub seq: u64 = 0
     pub profile_seq: u64 = 0
+    pub route_activity_seq: u64 = 0
     pub last_sync_ms: u64 = 0
     pub gateway_origin: str = ""
     pub active_profile: str = ""
@@ -140,7 +141,8 @@ pub fn update(mut state: DashboardState, move msg: DashboardMsg) {
             // would discard live quota. An equal-seq snapshot is a refresh
             // of the same server state and replaces the previous one.
             if state.snapshot is .Some(current) {
-                if snapshot.seq < current.seq { return }
+                if snapshot.seq < current.seq
+                    || (snapshot.seq == current.seq && snapshot.generated_at_ms < current.generated_at_ms) { return }
             }
             if state.config is .Some(config) {
                 if config.gateway.privacy_mode && !snapshot.privacy_redacted && snapshot.seq <= config.seq { return }
@@ -203,8 +205,12 @@ pub fn update(mut state: DashboardState, move msg: DashboardMsg) {
             }
             state.available_profiles = profile.available_profiles.clone()
         }
-        .GatewayEvent(seq, _kind, now_ms) => {
+        .GatewayEvent(seq, kind, now_ms) => {
             if seq <= state.seq { return }
+            if kind == "account.changed" || kind == "account.needs_reauth" || kind == "account.reauthenticated"
+                || kind == "config.changed" || kind == "profile.changed" {
+                state.route_activity_seq = std.num.max(state.route_activity_seq, seq)
+            }
             state.seq = seq
             state.last_sync_ms = now_ms
             if state.connection == .DisconnectedStale || state.connection == .Reconnecting {
@@ -300,6 +306,7 @@ priv fn clear_session(mut state: DashboardState) {
     state.connection = .Locked
     state.seq = 0
     state.profile_seq = 0
+    state.route_activity_seq = 0
     state.last_sync_ms = 0
     state.active_profile = ""
     state.available_profiles = []

@@ -59,6 +59,40 @@ test "Control Plane reads require the configured bearer and expose only quota me
         assert !raw.contains("env:ARAHKAN_CONTROL_TEST")
         assert !raw.contains("control-test")
         assert !raw.contains("https://api.openai.com")
+        assert !raw.contains("\"serving\":[{")
+        assert infer_tokens(1).status == 200
+        let activity = std.json.encode(request_quota_snapshot()?)
+        assert activity.contains("\"route_name\":\"smart\"")
+        assert activity.contains("\"paid_spillover\":false")
+        assert !activity.contains("private prompt")
+        // Switching Route Profile clears prior serving observations.
+        QuotaRuntime.switch_profile(.FreeFirst)
+        let after_switch = request_quota_snapshot()?.route_activity ?? arahkan.quota.RouteActivity {}
+        assert after_switch.serving.is_empty()
+        // A 429 rate-limit response puts the configured Target into cooldown and clears serving.
+        assert infer_tokens(1).status == 200
+        UpstreamTransportCtrl.push_response(
+            UpstreamResponseHead {
+                status: 429,
+                content_type: "application/json",
+                headers: [arahkan.domain.HeaderPair { name: "retry-after", value: "60" }],
+            },
+            [std.bytes.of_str(r#"{"error":{"message":"rate limited"}}"#)],
+        )
+        UpstreamTransportCtrl.push_response(
+            UpstreamResponseHead { status: 200, content_type: "application/json", headers: [] },
+            [std.bytes.of_str(r#"{"usage":{"prompt_tokens":1,"completion_tokens":0,"total_tokens":1},"choices":[]}"#)],
+        )
+        assert http.call_exchange(http.TestReq.post("/v1/chat/completions")
+            .body_json(r#"{"model":"smart","messages":[{"role":"user","content":"private prompt"}]}"#)).status == 200
+        let cooled = request_quota_snapshot()?.route_activity ?? arahkan.quota.RouteActivity {}
+        assert cooled.cooldowns.len() == 1
+        assert cooled.cooldowns[0].account_id == "first"
+        assert cooled.serving.len() == 1
+        assert cooled.serving[0].account_id == "second"
+        // Privacy Mode omits route_activity completely.
+        let redacted = request_quota_snapshot()?.redact_for_privacy()
+        assert redacted.route_activity.is_none()
     }
 }
 

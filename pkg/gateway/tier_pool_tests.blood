@@ -84,15 +84,28 @@ test "Gateway returns free_pool_exhausted and never dispatches to a paid account
 @tag("native")
 test "Gateway uses paid spillover only after the eligible free Tier Pool is exhausted" {
     let cfg = tier_pool_config("allow_paid_spillover = true\n")?
+    cfg.control_secret_ref = .Some("env:ARAHKAN_CONTROL_TEST")
+    let rt = RouterRuntime.from_config(cfg)
+    let rt_q = RouterRuntime.share(rt)
     provide {
-        std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(),
-        QuotaRuntime.Off, OAuthRuntime.Off, OAuthLogin.Off, ControlPlane.Off, ControlCrypto.Off, GatewayExchange(cfg),
+        std.sys.MemFs, std.sys.Clock.Test, SecretStore.Memory(), UpstreamTransport.Memory(),
+        OAuthRuntime.Off, OAuthLogin.Off, ControlPlane.Off, ControlCrypto.Off,
+        arahkan.ledger.QuotaStore.Memory(), WidgetSnapshotSink.Memory(), http.SseHub.None,
+        GatewayExchangeWithRuntime(cfg, move rt, false),
+        QuotaRuntime.Live(cfg, move rt_q, arahkan.quota.compiled_in_limit_feed()),
     } {
+        SecretStore.put("env:ARAHKAN_CONTROL_TEST", arahkan.domain.SecretBytes.from_str("control-test"))?
         SecretStore.put("free-key", arahkan.domain.SecretBytes.from_str("free-test"))?
         SecretStore.put("paid-key", arahkan.domain.SecretBytes.from_str("paid-test"))?
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000 })
         tier_pool_upstream_response("free-test", 200, [])
         assert tier_pool_request().status == 200
         assert UpstreamTransportCtrl.recorded_requests().len() == 1
+        let free = request_quota_snapshot()?.route_activity ?? arahkan.quota.RouteActivity {}
+        assert free.serving.len() == 1
+        assert free.serving[0].account_id == "free"
+        assert !free.serving[0].paid_spillover
+        assert free.serving[0].pool_cooldown_until_ms == 0
         tier_pool_upstream_response("free-test", 503, [])
         assert tier_pool_request().status == 503
         assert UpstreamTransportCtrl.recorded_requests().len() == 2
@@ -100,6 +113,18 @@ test "Gateway uses paid spillover only after the eligible free Tier Pool is exha
         tier_pool_upstream_response("paid-test", 200, [])
         assert tier_pool_request().status == 200
         assert UpstreamTransportCtrl.recorded_requests().len() == 4
+        let paid = request_quota_snapshot()?.route_activity ?? arahkan.quota.RouteActivity {}
+        assert paid.serving.len() == 1
+        assert paid.serving[0].account_id == "paid"
+        assert paid.serving[0].paid_spillover
+        assert paid.serving[0].from_pool
+        assert paid.serving[0].pool_cooldown_until_ms == 0
+        assert paid.blocked_pool_targets.len() == 1
+        assert paid.blocked_pool_targets[0].account_id == "free"
+        assert paid.blocked_pool_targets[0].cooldown_until_ms > 0
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 8_001_000_000 })
+        let idle = request_quota_snapshot()?.route_activity ?? arahkan.quota.RouteActivity {}
+        assert idle.serving.is_empty()
     }
 }
 

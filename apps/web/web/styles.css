@@ -313,12 +313,13 @@ code { color: var(--text); background: var(--elevated); padding: 2px 4px; border
 .route-announcement { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); }
 .route-line { stroke: var(--control); stroke-width: var(--route-width, 1.5px); }
 .route-arrow { stroke: var(--control); stroke-width: 1.5px; }
-.route-pulse { display: none; opacity: 0; stroke: var(--accent); stroke-width: var(--route-width, 2px); stroke-linecap: round; stroke-dasharray: 7 93; }
+.route-pulse { display: none; opacity: 0; stroke: var(--accent); stroke-width: calc(var(--route-width, 2px) + 1.5px); stroke-linecap: round; stroke-dasharray: 7 93; }
 .route-path[data-paid] .route-line { stroke-dasharray: 4 4; }
 .route-path[data-flow] .route-line, .route-path[data-flow] .route-arrow { stroke: var(--accent); }
+.route-path[data-flow] .route-line { opacity: .7; }
 .route-path[data-flow] .route-pulse { display: inline; animation: route-flow 1.4s linear 2; }
-.route-path[data-flow]:not(:first-child) .route-pulse { animation-delay: .15s; }
-.route-path[data-paid][data-flow] .route-pulse { animation-duration: 2.4s; }
+.route-path[data-flow]:not(:first-child) .route-pulse { animation-delay: .35s; }
+.route-path[data-paid][data-flow] .route-pulse { animation-duration: 2.4s; animation-delay: .15s; }
 @keyframes route-flow {
   from { stroke-dashoffset: 100; opacity: 0; }
   18% { opacity: 1; }
@@ -338,16 +339,17 @@ code { color: var(--text); background: var(--elevated); padding: 2px 4px; border
   overflow-wrap: anywhere;
 }
 .route-node strong, .route-node span { display: block; }
-.route-node > div { min-inline-size: 0; }
+.route-node > div:not(.route-node-status) { flex: 1 1 0; min-inline-size: 0; }
 .route-node strong { font: 700 .8125rem/1.5 var(--mono); }
 .route-node small { display: block; font-size: .75rem; }
 .route-node .route-model { color: var(--text); font-family: var(--mono); }
 .route-node svg, .route-node img { flex: none; }
 .route-gateway-node { border-color: var(--accent); }
 .route-paid-node { border-style: dashed; background: var(--surface); }
-.route-node-status { margin-inline-start: auto; text-align: end; font: .75rem/1.4 var(--mono); color: var(--muted); }
+.route-node-status { flex: 0 0 auto; max-inline-size: 100%; overflow-wrap: break-word; margin-inline-start: auto; text-align: end; font: .75rem/1.4 var(--mono); color: var(--muted); }
 .route-node-status[data-tone="serving"],
 .route-node-status [data-tone="serving"] { color: var(--accent); }
+.route-node-status[data-tone="stopped"],
 .route-node-status [data-tone="stopped"] { color: var(--warning); }
 
 @media (max-width: 790px) {

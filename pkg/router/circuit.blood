@@ -141,6 +141,19 @@ pub fn CircuitBreakerState.can_attempt(
     p_ok && a_ok && t_ok
 }
 
+pub fn CircuitBreakerState.cooldown_until(
+    state: CircuitBreakerState, provider_id: str, account_id: str, model_id: str, now_ms: u64,
+) -> u64 {
+    let until_ms = now_ms
+    for key in [provider_scope_key(provider_id), account_scope_key(account_id), target_scope_key(account_id, model_id)] {
+        let entry = state.entry_of(key)
+        if effective_status(entry, now_ms) is .Open {
+            until_ms = std.num.max(until_ms, entry.opened_at_ms.saturating_add(entry.cooldown_ms))
+        }
+    }
+    until_ms
+}
+
 priv fn try_claim_probe_key(
     mut state: CircuitBreakerState,
     full_key: str,

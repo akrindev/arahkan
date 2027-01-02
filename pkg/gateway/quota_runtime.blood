@@ -4,6 +4,7 @@ pub const SSE_TOPIC_EVENTS: str = "arahkan.events"
 priv const BURST_WINDOW_MS: u64 = 15_000
 priv const BURST_REQUEST_THRESHOLD: u32 = 3
 priv const LEDGER_RETRY_QUEUE_CAP: u64 = 256
+priv const SERVING_TARGET_TTL_MS: u64 = 8_000
 
 @derive(Copy, Eq, Show)
 pub enum BudgetGateDecision {
@@ -51,6 +52,10 @@ pub shareable service QuotaRuntime default QuotaRuntime.Off {
         let _ = latency_ms
         let _ = now_ms
     }
+    fn record_route_attempt(
+        _config: arahkan.domain.GatewayConfig, _profile: arahkan.domain.RouteProfile,
+        _target: arahkan.router.ResolvedTarget, _path: RouteAttemptPath, _served: bool, _now_ms: u64,
+    ) {}
     fn record_limit_event(
         route_name: str,
         provider_id: str,
@@ -130,6 +135,9 @@ priv struct QuotaState {
     priv widget_debouncer: WidgetSnapshotDebouncer
     priv widget_dirty: bool = false
     priv needs_reauth: Set<str>
+    priv serving_targets: Map<str, arahkan.quota.ServingTarget>
+    priv blocked_pool_targets: Map<(str, bool), PoolTargetObservation>
+    priv circuits: arahkan.router.CircuitBreakerState
     priv profile: arahkan.domain.RouteProfile
     priv current_month_start_ms: i64 = 0
     priv spend_restored: bool = true
@@ -457,9 +465,11 @@ priv fn initial_quota_state(
     config: arahkan.domain.GatewayConfig,
     feed: arahkan.quota.LimitFeedV1,
     catalog: Map<str, Vec<arahkan.domain.RoutingModel>>,
+    router_slot: std.sync.Mutex<RouterRuntime>,
 ) -> std.sync.Mutex<QuotaState> needs { std.sys.Clock, arahkan.ledger.QuotaStore } {
     let engine = arahkan.quota.EngineState.new()
     let poll_scheduler = arahkan.quota.PollSchedulerState.new()
+    let circuits = std.sync.Mutex.with(router_slot, { rt => route_circuits(rt) })
     let now = wall_ms()
     let month_start = utc_month_start_ms(now)
     let raw_inst = std.sys.Clock.now()
@@ -487,6 +497,9 @@ priv fn initial_quota_state(
         widget_debouncer: WidgetSnapshotDebouncer.new(),
         widget_dirty: false,
         needs_reauth: Set.new(),
+        serving_targets: Map.new(),
+        blocked_pool_targets: Map.new(),
+        circuits: move circuits,
         profile: config.default_profile,
         current_month_start_ms: month_start,
         spend_restored,
@@ -544,6 +557,7 @@ priv fn build_snapshot(
         }
     }
     snapshot.needs_reauth = account_reauth_notices(config, st.needs_reauth)
+    snapshot.route_activity = snapshot_route_activity(config, st, now_ms)
     if config.privacy_mode { snapshot.redact_for_privacy() } else { move snapshot }
 }
 
@@ -567,7 +581,9 @@ priv fn flush_quota_delta(
 ) -> Option<SseEventRecord> {
     let .Some(snapshot) = st.coalescer.flush_due(now_ms) else { return .None }
     // Authentication and Privacy Mode can change while this snapshot is queued.
+    snapshot.generated_at_ms = now_ms
     snapshot.needs_reauth = account_reauth_notices(config, st.needs_reauth)
+    snapshot.route_activity = snapshot_route_activity(config, st, now_ms)
     let snapshot = if config.privacy_mode { snapshot.redact_for_privacy() } else { move snapshot }
     snapshot.seq = st.ring.next_seq()
     let payload = std.json.encode(snapshot)
@@ -605,7 +621,9 @@ priv fn emit_sse_frame(rec: SseEventRecord) needs { http.SseHub } {
 }
 
 priv fn widget_publication(snapshot: arahkan.quota.SnapshotV1) -> WidgetPublication {
-    WidgetPublication { seq: snapshot.seq, bytes: std.bytes.of_str(std.json.encode(snapshot)) }
+    let widget = snapshot.clone()
+    widget.route_activity = .None
+    WidgetPublication { seq: widget.seq, bytes: std.bytes.of_str(std.json.encode(widget)) }
 }
 
 priv fn release_quota_publication(move output: std.sync.Mutex<QuotaPublication>) {
@@ -862,7 +880,7 @@ pub layer QuotaRuntime.Live(
     let router_slot: std.sync.Mutex<RouterRuntime> = std.sync.Mutex.new(move router)
     defer release_router_slot(move router_slot)
     let catalog: Map<str, Vec<arahkan.domain.RoutingModel>> = arahkan.quota.routing_catalog(feed, config)
-    let state: std.sync.Mutex<QuotaState> = initial_quota_state(config, feed, catalog)
+    let state: std.sync.Mutex<QuotaState> = initial_quota_state(config, feed, catalog, router_slot)
     defer release_quota_state(move state)
     let output: std.sync.Mutex<QuotaPublication> = std.sync.Mutex.new(QuotaPublication {})
     defer release_quota_publication(move output)
@@ -1061,6 +1079,44 @@ pub layer QuotaRuntime.Live(
         publish_quota_outputs(state, output, commit.widget_bytes, commit.sse_record)
     }
 
+    fn record_route_attempt(
+        config: arahkan.domain.GatewayConfig, profile: arahkan.domain.RouteProfile,
+        target: arahkan.router.ResolvedTarget, path: RouteAttemptPath, served: bool, now_ms: u64,
+    ) {
+        std.sync.Mutex.with(state, { mut st =>
+            st.circuits = std.sync.Mutex.with(router_slot, { rt => route_circuits(rt) })
+            // An in-flight response can finish after its Route or policy was replaced.
+            if st.config.privacy_mode || st.config != config || st.profile != profile { return }
+            if !(path is .Configured) {
+                record_pool_attempt(mut st, target, path is .PaidSpillover, served, now_ms)
+            }
+            let expiry = now_ms.saturating_add(SERVING_TARGET_TTL_MS)
+            let update_serving = true
+            let clear_serving = false
+            if st.serving_targets.get_view(target.route_name) is .Some(current) {
+                if current.expires_at_ms > expiry {
+                    update_serving = false
+                } else if !served && current.account_id == target.account_id && current.model_id == target.model_id {
+                    clear_serving = true
+                }
+            }
+            if clear_serving {
+                let _ = st.serving_targets.remove(target.route_name)
+            }
+            if update_serving && served {
+                st.serving_targets.insert(target.route_name.clone(), arahkan.quota.ServingTarget {
+                    route_name: target.route_name.clone(), account_id: target.account_id.clone(),
+                    model_id: target.model_id.clone(), expires_at_ms: expiry,
+                    from_pool: !(path is .Configured), paid_spillover: path is .PaidSpillover,
+                })
+            }
+            // Buffered observations and critical limit events can publish this
+            // together with their quota update. Streams also have the timer.
+            let snap = build_snapshot(config, mut st, now_ms)
+            st.coalescer.queue_delta(move snap, now_ms)
+        })
+    }
+
     fn record_limit_event(
         route_name: str,
         provider_id: str,
@@ -1198,6 +1254,8 @@ pub layer QuotaRuntime.Live(
                 seed_config_windows(mut st.engine, next, feed, st.catalog, now)
             }
             st.config = next.clone()
+            st.serving_targets.clear()
+            st.blocked_pool_targets.clear()
             st.config_gen += 1
             .Ok(control_snapshot_commit(mut st, now, event))
         })
@@ -1225,6 +1283,10 @@ pub layer QuotaRuntime.Live(
     fn switch_profile(profile: arahkan.domain.RouteProfile) {
         let now = wall_ms()
         let commit: ObsCommit = std.sync.Mutex.with(state, { mut st =>
+            if st.profile != profile {
+                st.serving_targets.clear()
+                st.blocked_pool_targets.clear()
+            }
             st.profile = profile
             std.sync.Mutex.with(router_slot, { rt => rt.set_profile(profile) })
             control_snapshot_commit(mut st, now, .ProfileChanged)

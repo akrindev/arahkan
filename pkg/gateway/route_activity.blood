@@ -1,0 +1,90 @@
+namespace arahkan.gateway
+
+@derive(Copy)
+pub enum RouteAttemptPath {
+    Configured
+    PrimaryPool
+    PaidSpillover
+}
+
+priv struct PoolTargetObservation {
+    priv target: arahkan.quota.BlockedPoolTarget
+    priv observed_at_ms: u64
+}
+
+priv fn pool_target_cooldown(
+    st: QuotaState, provider_id: str, account_id: str, model_id: str, now_ms: u64,
+) -> u64 {
+    let circuit = st.circuits.cooldown_until(provider_id, account_id, model_id, now_ms)
+    let quota = st.engine.routing_headroom(account_id, model_id, now_ms)
+    let until = if quota.exhausted { std.num.max(circuit, quota.exhausted_resets_at_ms ?? 0) } else { circuit }
+    if until > now_ms { until } else { 0 }
+}
+
+priv fn record_pool_attempt(
+    mut st: QuotaState, target: arahkan.router.ResolvedTarget, paid: bool, served: bool, now_ms: u64,
+) {
+    let key = (target.route_name.clone(), paid)
+    if st.blocked_pool_targets.get_view(key) is .Some(current) {
+        if current.observed_at_ms > now_ms { return }
+        if served && current.target.account_id == target.account_id && current.target.model_id == target.model_id {
+            let _ = st.blocked_pool_targets.remove(key)
+        }
+    }
+    if served { return }
+    let until = pool_target_cooldown(st, target.provider_id, target.account_id, target.model_id, now_ms)
+    if until <= now_ms && !st.needs_reauth.contains(target.account_id) { return }
+    st.blocked_pool_targets.insert(key, PoolTargetObservation {
+        target: arahkan.quota.BlockedPoolTarget {
+            route_name: target.route_name.clone(), account_id: target.account_id.clone(),
+            model_id: target.model_id.clone(), paid_spillover: paid,
+        },
+        observed_at_ms: now_ms,
+    })
+}
+
+priv fn append_target_cooldown(
+    account_id: str, model_id: str, until_ms: u64, now_ms: u64,
+    mut seen: Set<(str, str)>, mut activity: arahkan.quota.RouteActivity,
+) {
+    if until_ms > now_ms && seen.insert((account_id.clone(), model_id.clone())) {
+        activity.cooldowns.push(arahkan.quota.TargetCooldown { account_id: account_id.clone(), model_id: model_id.clone(), until_ms })
+    }
+}
+
+priv fn snapshot_route_activity(
+    config: arahkan.domain.GatewayConfig, st: QuotaState, now_ms: u64,
+) -> Option<arahkan.quota.RouteActivity> {
+    if config.privacy_mode { return .None }
+    let activity = arahkan.quota.RouteActivity {}
+    let seen: Set<(str, str)> = Set.new()
+    for route in config.routes {
+        for paid in [false, true] {
+            let .Some(blocked) = st.blocked_pool_targets.get_view((route.name.clone(), paid)) else { continue }
+            let target = blocked.target.clone()
+            let .Some(account) = config.find_account(target.account_id) else { continue }
+            let until_ms = pool_target_cooldown(st, account.provider_id, target.account_id, target.model_id, now_ms)
+            if until_ms > now_ms || st.needs_reauth.contains(target.account_id) {
+                target.cooldown_until_ms = until_ms
+                activity.blocked_pool_targets.push(move target)
+            }
+        }
+        for target in route.targets {
+            let .Some(account) = config.find_account(target.account_id) else { continue }
+            let until_ms = st.circuits.cooldown_until(account.provider_id, target.account_id, target.model_id, now_ms)
+            append_target_cooldown(target.account_id, target.model_id, until_ms, now_ms, mut seen, mut activity)
+        }
+        if st.serving_targets.get_view(route.name) is .Some(serving_ref) {
+            if serving_ref.expires_at_ms <= now_ms { continue }
+            let .Some(account) = config.find_account(serving_ref.account_id) else { continue }
+            let serving = serving_ref.to_owned()
+            if serving.from_pool {
+                serving.pool_cooldown_until_ms = pool_target_cooldown(st, account.provider_id, serving.account_id, serving.model_id, now_ms)
+            }
+            let until_ms = st.circuits.cooldown_until(account.provider_id, serving.account_id, serving.model_id, now_ms)
+            append_target_cooldown(serving.account_id, serving.model_id, until_ms, now_ms, mut seen, mut activity)
+            activity.serving.push(move serving)
+        }
+    }
+    .Some(move activity)
+}

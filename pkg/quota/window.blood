@@ -95,6 +95,43 @@ pub struct AccountReauthNotice {
     pub label: str
 }
 
+/// A recent accepted inference response. Only routing identifiers and times
+/// cross the Control Plane boundary.
+@derive(Eq, Show, std.Json)
+pub struct ServingTarget {
+    pub route_name: str
+    pub account_id: str
+    pub model_id: str
+    pub expires_at_ms: u64
+    pub from_pool: bool = false
+    pub paid_spillover: bool = false
+    pub pool_cooldown_until_ms: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BlockedPoolTarget {
+    pub route_name: str
+    pub account_id: str
+    pub model_id: str
+    pub paid_spillover: bool
+    pub cooldown_until_ms: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TargetCooldown {
+    pub account_id: str
+    pub model_id: str
+    pub until_ms: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RouteActivity {
+    pub serving: Vec<ServingTarget> = []
+    pub cooldowns: Vec<TargetCooldown> = []
+    @std.Json(omit_empty)
+    pub blocked_pool_targets: Vec<BlockedPoolTarget> = []
+}
+
 @derive(Eq, Show, std.Json)
 pub struct SnapshotV1 {
     pub schema_version: u32 = QUOTA_SNAPSHOT_SCHEMA_VERSION
@@ -106,6 +143,8 @@ pub struct SnapshotV1 {
     pub windows: Vec<Window> = []
     pub budget_warnings: Vec<BudgetWarning> = []
     pub needs_reauth: Vec<AccountReauthNotice> = []
+    @std.Json(omit_empty)
+    pub route_activity: Option<RouteActivity> = .None
 }
 
 // Privacy Mode contract for quota snapshots (snapshot, events, and the OS
@@ -117,6 +156,7 @@ pub struct SnapshotV1 {
 pub fn SnapshotV1.redact_for_privacy(snapshot: SnapshotV1) -> SnapshotV1 {
     let out = snapshot.clone()
     out.privacy_redacted = true
+    out.route_activity = .None
     for acct in mut out.accounts {
         if !acct.account_id.is_empty() { acct.account_id = "redacted" }
         if !acct.provider_id.is_empty() { acct.provider_id = "redacted" }
