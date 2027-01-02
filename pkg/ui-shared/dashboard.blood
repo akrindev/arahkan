@@ -118,6 +118,7 @@ pub enum DashboardMsg {
     ToggleAccount(str, bool)
     EnablePrivacyMode
     SetGatewayOrigin(str)
+    StartSession
     Lock
     SignOut
 }
@@ -215,6 +216,11 @@ pub fn update(mut state: DashboardState, move msg: DashboardMsg) {
             })
         }
         .SetGatewayOrigin(origin) => state.gateway_origin = origin
+        .StartSession => {
+            clear_session(mut state)
+            state.pending.clear()
+            state.connection = .Connecting
+        }
         .Lock => {
             clear_session(mut state)
             state.pending = [GatewayCommand { kind: "lock" }]
@@ -417,6 +423,7 @@ pub struct DashboardView {
     pub nav: Vec<NavItem> = []
     pub rows: Vec<ViewRow> = []
     pub gateway_panel: Vec<ViewRow> = []
+    pub provider_ids: Vec<str> = []
 }
 
 priv fn row(kind: str, label: str, value: str) -> ViewRow {
@@ -661,6 +668,12 @@ pub fn render(state: DashboardState, width_px: u32) -> DashboardView {
         .Connecting => ""
         .Connected => ""
     }
+    let provider_ids: Vec<str> = []
+    if state.config is .Some(config) {
+        for provider in config.providers {
+            provider_ids.push(if config.gateway.privacy_mode { "redacted" } else { provider.id.clone() })
+        }
+    }
     DashboardView {
         breakpoint: breakpoint_for_width(width_px),
         section: state.section.id(),
@@ -673,5 +686,6 @@ pub fn render(state: DashboardState, width_px: u32) -> DashboardView {
         nav,
         rows,
         gateway_panel: gateway_panel_rows(state),
+        provider_ids: move provider_ids,
     }
 }

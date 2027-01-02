@@ -28,6 +28,24 @@ test "Web bridge rejects malformed input without trapping" {
     assert handle_push("").contains("\"error\"")
 }
 
+test "Web bridge retains the stale snapshot status until a new pairing starts" {
+    let snapshot = r#"{"seq":17,"active_profile":"balanced","accounts":[]}"#
+    let synced = handle_push("{\"event\":{\"type\":\"snapshot\",\"snapshot\":$snapshot,\"now_ms\":1000}}")
+    let selected = handle_push("{\"state\":${extract_state(synced)},\"event\":{\"type\":\"select_section\",\"id\":\"routes\"}}")
+    let stale = handle_push("{\"state\":${extract_state(selected)},\"event\":{\"type\":\"connection\",\"state\":\"disconnected_stale\"}}")
+    assert stale.contains("\"seq\":17")
+    assert stale.contains("\"last_sync_ms\":1000")
+    let attempted = handle_push("{\"state\":${extract_state(stale)},\"event\":{\"type\":\"switch_profile\",\"profile\":\"free-first\"}}")
+    assert handle_drain("{\"state\":${extract_state(attempted)}}").contains("\"commands\":[]")
+    let paired = handle_push("{\"state\":${extract_state(stale)},\"event\":{\"type\":\"start_session\"}}")
+    let view = std.json.Cursor.new(std.bytes.of_str(paired)).field("view")?.decode<arahkan.ui_shared.DashboardView>()?
+    assert view.read_only
+    assert view.connection == "connecting"
+    assert view.last_sync_ms == 0
+    assert view.seq == 0
+    assert view.section == "routes"
+}
+
 test "Web bridge sends a write-only credential outside state and view" {
     let config = std.json.encode(arahkan.domain.MaskedConfigResponse {
         seq: 1,

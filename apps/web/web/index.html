@@ -10,57 +10,69 @@
 </head>
 <body>
 <a class="skip-link" href="#section-title">Skip to content</a>
-<header class="masthead">
-  <div class="frame masthead-inner">
-    <div class="brand"><span>arahkan</span><span class="brand-context">dashboard</span></div>
+<div class="shell" id="shell" data-mode="loading">
+  <header class="masthead">
+    <div class="brand"><img src="./favicon.png" alt="" width="26" height="26"><span>arahkan</span></div>
+    <div class="header-context">
+      <div id="connection" class="connection" role="status"><span>Starting Dashboard</span></div>
+      <span id="header-origin" class="header-origin"></span>
+    </div>
     <div class="header-controls">
-      <div id="connection" class="connection" role="status"></div>
-      <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Dark mode"></button>
+      <time id="last-sync" hidden></time>
+      <button id="theme-toggle" class="theme-toggle" type="button" aria-pressed="false">Dark mode</button>
+    </div>
+  </header>
+  <div class="sidebar" id="sidebar" hidden>
+    <div class="brand"><img src="./favicon.png" alt="" width="26" height="26"><span>arahkan</span></div>
+    <nav id="nav-links" class="nav-links" aria-label="Dashboard sections"></nav>
+    <div class="sidebar-summary" id="provider-summary" hidden>
+      <h2>Configured Providers</h2>
+      <ul id="provider-list"></ul>
     </div>
   </div>
-</header>
-<nav id="nav" class="navigation" aria-label="Dashboard sections">
-  <div id="nav-links" class="frame nav-links"></div>
-</nav>
-<main id="app" class="frame layout">
-  <div class="page-heading">
-    <h1 id="section-title" tabindex="-1">overview</h1>
-    <p id="section-description"></p>
-  </div>
-  <p id="banner" class="banner" role="alert" hidden></p>
-  <p id="feedback" class="banner" role="status" hidden></p>
-  <div class="workspace">
-    <div class="section-stack">
-      <div id="summary" hidden></div>
-      <div id="rows" class="section-content" aria-busy="true">
-        <div class="loading" role="status">
-          <p>Loading dashboard</p>
-          <div class="skeleton" aria-hidden="true"><span></span><span></span></div>
+  <main id="app" class="layout">
+    <div class="page-heading">
+      <p id="page-context" class="caption" hidden></p>
+      <h1 id="section-title" tabindex="-1">Pair this browser</h1>
+      <p id="section-description" class="muted"></p>
+    </div>
+    <p id="banner" class="banner" role="alert" hidden></p>
+    <p id="feedback" class="banner" role="status" hidden></p>
+    <div class="workspace">
+      <div id="dashboard-content" class="section-stack" hidden>
+        <div id="overview-status" class="overview-status" hidden>
+          <span id="overview-profile" class="overview-profile"></span>
+          <p id="snapshot-status" class="snapshot-status"></p>
+          <a href="#routes">Route Profiles <span aria-hidden="true">↗</span></a>
         </div>
+        <div id="summary" hidden></div>
+        <div id="rows" class="section-content"></div>
       </div>
-    </div>
-    <aside class="gateway panel" aria-labelledby="panel-title">
-      <h2 id="panel-title">gateway connection</h2>
-      <dl id="gateway-panel" class="gateway-data"></dl>
-      <div id="session-actions" class="session-actions" hidden></div>
-      <form id="pair-form" class="pair-form" method="post" hidden>
-        <label for="pair-code">Pairing code</label>
-        <input id="pair-code" autocomplete="one-time-code" autocapitalize="none" spellcheck="false" required>
-        <label class="check"><input type="checkbox" id="remember"> Remember session in this tab</label>
-        <button type="submit" class="primary">Pair browser</button>
-      </form>
-      <details id="origin-details">
-        <summary>Change gateway origin</summary>
-        <form id="origin-form">
-          <label for="gateway-origin">Gateway origin</label>
-          <input id="gateway-origin" name="gateway-origin" type="url" placeholder="http://127.0.0.1:8787" aria-describedby="origin-hint" autocomplete="url" enterkeyhint="go">
-          <small id="origin-hint">Leave blank to use this page’s origin.</small>
-          <button type="submit">Use origin</button>
+      <section class="gateway panel" aria-labelledby="panel-title">
+        <h2 id="panel-title">Gateway connection</h2>
+        <p id="pair-help">Run <code>arahkan ui</code> on the Gateway to open a pairing link, or run <code>arahkan pair</code> and enter the code here.</p>
+        <p id="pair-notice" class="pair-notice" hidden></p>
+        <form id="pair-form" class="pair-form" method="post" hidden>
+          <label for="pair-code">Pairing code</label>
+          <input id="pair-code" type="password" autocomplete="one-time-code" autocapitalize="none" spellcheck="false" aria-describedby="pair-help pair-notice" required>
+          <label class="check"><input type="checkbox" id="remember"> Remember session in this tab</label>
+          <button type="submit" class="primary">Pair browser</button>
         </form>
-      </details>
-    </aside>
-  </div>
-</main>
+        <dl id="gateway-panel" class="gateway-data" hidden></dl>
+        <div id="session-actions" class="session-actions" hidden></div>
+        <details id="origin-details" hidden>
+          <summary>Change Gateway origin</summary>
+          <form id="origin-form">
+            <label for="gateway-origin">Gateway origin</label>
+            <input id="gateway-origin" name="gateway-origin" type="url" placeholder="http://127.0.0.1:8787" aria-describedby="origin-hint" autocomplete="url" enterkeyhint="go">
+            <small id="origin-hint">Leave blank to use this page’s origin.</small>
+            <button type="submit">Use origin</button>
+          </form>
+        </details>
+      </section>
+    </div>
+  </main>
+</div>
 <noscript>Arahkan Dashboard needs JavaScript and WebAssembly.</noscript>
 <script type="module" src="./arahkan-host.js"></script>
 </body>
