@@ -1,0 +1,387 @@
+namespace arahkan.ui_shared
+
+priv fn provider_dialect_label(dialect: str) -> str {
+    match dialect {
+        "openai_chat" => "OpenAI Chat"
+        "openai_responses" => "OpenAI Responses"
+        "anthropic_messages" => "Anthropic Messages"
+        "gemini" => "Gemini"
+        _ => dialect.clone()
+    }
+}
+
+priv fn provider_auth_label(auth_kind: str) -> str {
+    match auth_kind {
+        "bearer" => "Bearer"
+        "basic" => "Basic"
+        "x_api_key" => "X-API-Key"
+        "x_goog_api_key" => "X-Goog-API-Key"
+        "none" => "No auth"
+        _ => auth_kind.clone()
+    }
+}
+
+priv fn account_tier_label(tier: str, privacy: bool) -> str {
+    if privacy { return "Redacted" }
+    match tier {
+        "free" => "Free"
+        "subscription" => "Subscription"
+        "pay-as-you-go" => "Pay-as-you-go"
+        "local" => "Local"
+        "" => "Unset"
+        _ => tier.clone()
+    }
+}
+
+priv fn secret_backend_label(backend: str) -> str {
+    match backend {
+        "env" => "environment variable"
+        "file" => "file"
+        "store" => "credential store"
+        _ => backend.clone()
+    }
+}
+
+priv fn confidence_status(confidence: arahkan.quota.Confidence) -> str {
+    match confidence {
+        .Exact => "Observed"
+        .Estimated => "Estimated"
+        .Stale => "Stale"
+        .Unknown => "Unobserved"
+    }
+}
+
+priv fn window_count_label(count: u64) -> str {
+    if count == 1 { "1 window" } else { "$count windows" }
+}
+
+priv fn account_credential_summary(
+    account: arahkan.domain.MaskedAccountView,
+    auth_kind: str,
+    privacy: bool,
+) -> str {
+    if privacy {
+        if account.has_oauth { return "OAuth configured (redacted)" }
+        if account.secret_configured { return "Configured (redacted)" }
+        return "No stored credential (redacted)"
+    }
+    if account.has_oauth {
+        if account.secret_configured && !account.secret_masked.is_empty() {
+            let backend = secret_backend_label(account.secret_backend)
+            if !backend.is_empty() {
+                return "OAuth · ${account.secret_masked} · $backend"
+            }
+            return "OAuth · ${account.secret_masked}"
+        }
+        return "OAuth configured"
+    }
+    if account.secret_configured {
+        let masked = if account.secret_masked.is_empty() { "••••••••" } else { account.secret_masked.clone() }
+        let backend = secret_backend_label(account.secret_backend)
+        if !backend.is_empty() && backend != "none" {
+            return "$masked · $backend"
+        }
+        return masked
+    }
+    if auth_kind == "none" { return "No credential required (local)" }
+    "No credentials"
+}
+
+priv fn provider_detail_text(provider: arahkan.domain.MaskedProviderView, privacy: bool) -> str {
+    let parts: Vec<str> = []
+    if !provider.dialect.is_empty() { parts.push(provider_dialect_label(provider.dialect)) }
+    if !provider.auth_kind.is_empty() { parts.push(provider_auth_label(provider.auth_kind)) }
+    if privacy {
+        parts.push("Base URL redacted")
+    } else if !provider.base_url.is_empty() {
+        parts.push(provider.base_url.clone())
+    }
+    if provider.has_oauth { parts.push("OAuth") }
+    std.text.join(parts, " · ")
+}
+
+priv fn account_count_label(count: u64) -> str {
+    if count == 1 { "1 Upstream Account" } else { "$count Upstream Accounts" }
+}
+
+priv fn account_budget_text(account: arahkan.domain.MaskedAccountView, privacy: bool) -> str {
+    if privacy { return "Redacted" }
+    let .Some(limit) = account.monthly_budget_usd else { return "Not configured" }
+    let cap = if account.budget_hard_cap { "hard cap on" } else { "soft warning only" }
+    let amount = "$"
+    amount.push(limit)
+    "$amount / month · warning at ${account.budget_soft_warning_pct}% · $cap"
+}
+
+priv fn account_observation(
+    snapshot: Option<arahkan.quota.SnapshotV1>,
+    account_id: str,
+) -> (str, str) {
+    let .Some(snap) = snapshot else { return ("Unobserved", "No quota snapshot loaded yet.") }
+    for summary in snap.accounts {
+        if summary.account_id == account_id {
+            if summary.confidence == .Unknown {
+                return ("Unobserved", "No quota observations recorded yet.")
+            }
+            let remaining = remaining_text(std.num.min(summary.remaining_bps, arahkan.quota.BPS_SCALE))
+            let detail = if summary.window_count > 0 {
+                "$remaining · ${window_count_label(summary.window_count.to_u64())}"
+            } else {
+                remaining
+            }
+            return (confidence_status(summary.confidence), detail)
+        }
+    }
+    let observed_windows: u64 = 0
+    let best_bps: u32 = arahkan.quota.BPS_SCALE
+    let best_conf: arahkan.quota.Confidence = .Unknown
+    for window in snap.windows {
+        if window.account_id != account_id || window.confidence == .Unknown { continue }
+        observed_windows += 1
+        let clamped = std.num.min(window.remaining_bps, arahkan.quota.BPS_SCALE)
+        if observed_windows == 1 || clamped < best_bps {
+            best_bps = clamped
+            best_conf = window.confidence
+        }
+    }
+    if observed_windows == 0 {
+        return ("Unobserved", "No quota observations recorded yet.")
+    }
+    (confidence_status(best_conf), "${remaining_text(best_bps)} · ${window_count_label(observed_windows)}")
+}
+
+priv fn account_row(
+    state: DashboardState,
+    account: arahkan.domain.MaskedAccountView,
+    auth_kind: str,
+    needs_reauth: bool,
+    redacted_index: Option<u64>,
+) -> ViewRow {
+    let privacy = redacted_index.is_some()
+    let tier = account_tier_label(account.tier, privacy)
+    let credential = account_credential_summary(account, auth_kind, privacy)
+    let missing_credentials = !privacy && !account.secret_configured && !account.has_oauth && auth_kind != "none"
+    let (obs_status, obs_detail) = if privacy {
+        ("Redacted", "Quota observations are not joined to accounts while Privacy Mode is active.")
+    } else {
+        account_observation(state.snapshot, account.id)
+    }
+    let status = if privacy {
+        "Redacted"
+    } else if needs_reauth {
+        "Reauthentication required"
+    } else if missing_credentials {
+        "No credentials"
+    } else {
+        obs_status.clone()
+    }
+    let guidance = if privacy {
+        "Toggling is disabled while Privacy Mode masks account identities to prevent changing the wrong Upstream Account."
+    } else if needs_reauth {
+        "Authorization expired or was rejected. Reauthenticate this Upstream Account through the Gateway CLI or an admin Control Plane client."
+    } else if missing_credentials {
+        "No credential is configured for this Upstream Account. Configure secret_ref in arahkan.toml or store a credential with an admin bearer token on the Gateway host."
+    } else if !account.enabled {
+        "This Upstream Account is disabled and excluded from routing. Enable it above when ready to route requests."
+    } else if status == "Unobserved" {
+        "No quota observations have been recorded yet. Observations appear after the first routed request or usage poll."
+    } else if status == "Stale" {
+        "The last quota observation is stale. Fresh headroom updates on the next routed request or usage poll."
+    } else {
+        "Eligible for configured Routes. Replacing credentials or editing account settings requires an admin bearer token on the Gateway host."
+    }
+    let (display_label, key) = match redacted_index {
+        .Some(idx) => ("Redacted Upstream Account #${idx + 1}", "redacted-account:$idx")
+        .None => (
+            if account.label.is_empty() { account.id.clone() } else { account.label.clone() },
+            account.id.clone(),
+        )
+    }
+    let can_address = !privacy && !account.id.is_empty() && account.id != arahkan.domain.PRIVACY_REDACTED_ID
+    let action = if can_address {
+        "toggle_account:${account.id}:${if account.enabled { "false" } else { "true" }}"
+    } else {
+        ""
+    }
+    let polling = if account.poll_usage { "Usage polling on" } else { "Usage polling off" }
+    let summary_parts: Vec<str> = [tier.clone(), credential.clone(), status.clone()]
+    if !privacy && !account.tags.is_empty() {
+        summary_parts.push("Tags: ${std.text.join(account.tags, ", ")}")
+    }
+    ViewRow {
+        kind: "account",
+        key,
+        account_id: if can_address { account.id.clone() } else { "" },
+        provider_id: if privacy { "" } else { account.provider_id.clone() },
+        label: display_label,
+        value: if account.enabled { "Enabled" } else { "Disabled" },
+        status,
+        tier,
+        credential,
+        observation: "$obs_detail · $polling",
+        budget: account_budget_text(account, privacy),
+        guidance,
+        detail: std.text.join(summary_parts, " · "),
+        action,
+        enabled: can_address && !state.read_only(),
+    }
+}
+
+priv fn append_provider_group(
+    mut rows: Vec<ViewRow>,
+    state: DashboardState,
+    provider_id: str,
+    auth_kind: str,
+    detail: str,
+    accounts: Vec<arahkan.domain.MaskedAccountView>,
+    reauth_ids: Set<str>,
+) {
+    let group_accounts: Vec<arahkan.domain.MaskedAccountView> = []
+    for account in accounts {
+        if account.provider_id == provider_id {
+            group_accounts.push(account.clone())
+        }
+    }
+    let is_custom = arahkan.domain.builtin_provider(provider_id).is_none()
+    rows.push(ViewRow {
+        kind: "provider",
+        key: provider_id.clone(),
+        provider_id: provider_id.clone(),
+        label: provider_id.clone(),
+        value: account_count_label(group_accounts.len()),
+        status: if is_custom { "Custom Provider" } else { "" },
+        detail: detail.clone(),
+    })
+    if group_accounts.is_empty() {
+        rows.push(ViewRow {
+            kind: "provider_empty",
+            key: "empty:$provider_id",
+            provider_id: provider_id.clone(),
+            label: "No Upstream Accounts",
+            value: "0 accounts",
+            detail: "Add an [[accounts]] entry for this Provider in the Gateway configuration to route requests through it.",
+        })
+    } else {
+        for account in group_accounts {
+            let needs_reauth = reauth_ids.contains(account.id)
+            rows.push(account_row(state, account, auth_kind, needs_reauth, .None))
+        }
+    }
+}
+
+priv fn provider_rows(state: DashboardState) -> Vec<ViewRow> {
+    let rows: Vec<ViewRow> = []
+    let .Some(config) = state.config else {
+        if state.last_sync_ms > 0 {
+            rows.push(ViewRow {
+                kind: "read_error",
+                key: "providers-config-error",
+                label: "Provider configuration unavailable",
+                value: "The Gateway configuration could not be loaded. Retry reads to inspect Providers and Upstream Accounts.",
+            })
+        } else {
+            rows.push(row("empty", "Configuration not loaded", "Connect to a Gateway to load Providers."))
+        }
+        return rows
+    }
+    let snapshot_redacted = if state.snapshot is .Some(snapshot) { snapshot.privacy_redacted } else { false }
+    let privacy = config.gateway.privacy_mode || snapshot_redacted
+    if config.providers.is_empty() && config.accounts.is_empty() {
+        rows.push(row(
+            "empty",
+            "No Providers configured",
+            "Add a Provider or [[accounts]] entry in arahkan.toml and reload the Gateway to manage Upstream Accounts here.",
+        ))
+        rows.push(admin_note(
+            "Provider and Upstream Account editing requires an admin bearer token; this pairing session can toggle accounts only.",
+        ))
+        return rows
+    }
+
+    if privacy {
+        rows.push(ViewRow {
+            kind: "privacy",
+            key: "providers-privacy",
+            label: "Privacy Mode active",
+            value: "Provider and Upstream Account identities are redacted. Account toggles are disabled to prevent changing the wrong identity.",
+        })
+        if state.snapshot is .Some(snapshot) && !snapshot.needs_reauth.is_empty() {
+            let count = snapshot.needs_reauth.len()
+            let noun = if count == 1 { "Upstream Account requires" } else { "Upstream Accounts require" }
+            rows.push(ViewRow {
+                kind: "alert",
+                key: "redacted-reauth",
+                label: "Reauthentication required",
+                value: "$count $noun reauthentication",
+                detail: "Identities are hidden while Privacy Mode is active. Check the Gateway CLI or an admin Control Plane client to identify which account needs reauthentication.",
+            })
+        }
+        for i in 0..config.providers.len() {
+            let provider = config.providers[i]
+            rows.push(ViewRow {
+                kind: "provider",
+                key: "redacted-provider:$i",
+                provider_id: "",
+                label: "Redacted Provider #${i + 1}",
+                value: "Grouping hidden in Privacy Mode",
+                status: "Redacted",
+                detail: provider_detail_text(provider, true),
+            })
+        }
+        if !config.accounts.is_empty() {
+            rows.push(ViewRow {
+                kind: "provider",
+                key: "redacted-accounts",
+                provider_id: "",
+                label: "Redacted Upstream Accounts",
+                value: account_count_label(config.accounts.len()),
+                status: "Redacted",
+                detail: "Accounts are listed separately because Provider identities are redacted.",
+            })
+            for i in 0..config.accounts.len() {
+                rows.push(account_row(state, config.accounts[i], "", false, .Some(i)))
+            }
+        }
+        rows.push(admin_note(
+            "Provider and Upstream Account editing requires an admin bearer token; toggling accounts is also disabled while Privacy Mode masks identities.",
+        ))
+        return rows
+    }
+
+    let reauth_ids: Set<str> = Set.new()
+    if state.snapshot is .Some(snapshot) {
+        for notice in snapshot.needs_reauth {
+            if !notice.account_id.is_empty() && notice.account_id != arahkan.domain.PRIVACY_REDACTED_ID {
+                let _ = reauth_ids.insert(notice.account_id.clone())
+            }
+        }
+    }
+
+    let seen_providers: Set<str> = Set.new()
+    for provider in config.providers {
+        let _ = seen_providers.insert(provider.id.clone())
+        append_provider_group(
+            mut rows,
+            state,
+            provider.id,
+            provider.auth_kind,
+            provider_detail_text(provider, false),
+            config.accounts,
+            reauth_ids,
+        )
+    }
+
+    // Defensive grouping for any account whose provider_id is absent from config.providers.
+    for account in config.accounts {
+        if seen_providers.contains(account.provider_id) { continue }
+        let _ = seen_providers.insert(account.provider_id.clone())
+        let fallback_auth = arahkan.domain.builtin_provider(account.provider_id)
+            .map { move p => arahkan.domain.auth_kind_wire_name(p.auth_kind) } ?? ""
+        append_provider_group(mut rows, state, account.provider_id, fallback_auth, "", config.accounts, reauth_ids)
+    }
+
+    rows.push(admin_note(
+        "This pairing session can inspect Providers and enable or disable Upstream Accounts. Adding accounts, replacing credentials, and OAuth setup require an admin bearer token on the Gateway host.",
+    ))
+    rows
+}

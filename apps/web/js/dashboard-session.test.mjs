@@ -4,7 +4,9 @@ import test from "node:test";
 import {
   SessionCustody,
   SseConnection,
+  classifyAccountToggleResponse,
   isAllowedGatewayOrigin,
+  preserveRowOrder,
   readPairingLink,
   requestPairingSession,
   parseRowAction,
@@ -187,4 +189,76 @@ test("Scheduled reconnect passes an active AbortSignal directly to the stream ru
   assert.equal(signals.length, 1);
   assert.ok(signals[0] instanceof AbortSignal);
   assert.equal(signals[0].aborted, false);
+});
+
+test("classifyAccountToggleResponse distinguishes confirmed, permission, persistence, conflict, and ambiguous outcomes", () => {
+  const confirmed = classifyAccountToggleResponse(
+    200,
+    { seq: 8, accounts: [{ id: "claude-team", enabled: false }] },
+    "claude-team",
+    false,
+  );
+  assert.equal(confirmed.outcome, "confirmed");
+  assert.equal(confirmed.reread, true);
+
+  const ambiguous200 = classifyAccountToggleResponse(
+    200,
+    { seq: 8, accounts: [{ id: "claude-team", enabled: true }] },
+    "claude-team",
+    false,
+  );
+  assert.equal(ambiguous200.outcome, "ambiguous");
+  assert.equal(ambiguous200.reread, true);
+
+  const unauth = classifyAccountToggleResponse(401, { error: "unauthorized" }, "claude-team", false);
+  assert.equal(unauth.outcome, "reauth");
+  assert.match(unauth.message, /pair/i);
+
+  const forbidden = classifyAccountToggleResponse(403, { error: "admin_required" }, "claude-team", false);
+  assert.equal(forbidden.outcome, "forbidden");
+  assert.equal(forbidden.reread, true);
+  assert.match(forbidden.message, /permission/i);
+
+  const notPersistent = classifyAccountToggleResponse(
+    503,
+    { error: "config_not_persistent", message: "started without a config file" },
+    "claude-team",
+    false,
+  );
+  assert.equal(notPersistent.outcome, "not_persistent");
+  assert.match(notPersistent.message, /--config/);
+
+  const unwritable = classifyAccountToggleResponse(
+    503,
+    { error: "config_unavailable", message: "could not be saved" },
+    "claude-team",
+    false,
+  );
+  assert.equal(unwritable.outcome, "config_unavailable");
+  assert.equal(unwritable.reread, true);
+  assert.match(unwritable.message, /permissions/i);
+
+  const conflict = classifyAccountToggleResponse(409, { error: "seq_conflict" }, "claude-team", false);
+  assert.equal(conflict.outcome, "conflict");
+  assert.equal(conflict.reread, true);
+
+  const lost = classifyAccountToggleResponse(null, null, "claude-team", false);
+  assert.equal(lost.outcome, "connection_lost");
+  assert.equal(lost.reread, true);
+  assert.match(lost.message, /connection/i);
+
+  const gateway500 = classifyAccountToggleResponse(500, null, "claude-team", false);
+  assert.equal(gateway500.outcome, "ambiguous");
+  assert.equal(gateway500.reread, true);
+});
+
+test("preserveRowOrder defers reordering while a row is in use and restores Gateway order when idle", () => {
+  assert.deepEqual(
+    preserveRowOrder(["a", "b", "c"], ["c", "a", "d"], true),
+    ["a", "c", "d"],
+  );
+  assert.deepEqual(
+    preserveRowOrder(["a", "b", "c"], ["c", "a", "d"], false),
+    ["c", "a", "d"],
+  );
 });

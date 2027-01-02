@@ -81,6 +81,102 @@ export function parseRowAction(action) {
   return null;
 }
 
+// Classify an Upstream Account toggle reply (or transport failure when
+// status is null) into actionable operator guidance and whether the host
+// must re-read current state from the Gateway.
+export function classifyAccountToggleResponse(status, body, accountId, targetEnabled) {
+  if (status == null) {
+    return {
+      outcome: "connection_lost",
+      reread: true,
+      message: "Connection was interrupted before confirmation arrived. Current state has been reloaded from the Gateway; verify the Upstream Account status before trying again.",
+    };
+  }
+  if (status === 200) {
+    const accounts = Array.isArray(body?.accounts) ? body.accounts : null;
+    const match = accounts?.find((entry) => entry?.id === accountId);
+    if (Number.isSafeInteger(body?.seq) && match && match.enabled === targetEnabled) {
+      return {
+        outcome: "confirmed",
+        reread: true,
+        message: targetEnabled ? "enabled." : "disabled.",
+      };
+    }
+    return {
+      outcome: "ambiguous",
+      reread: true,
+      message: "The Gateway returned an ambiguous result. Current state has been reloaded from the Gateway; verify the Upstream Account status before trying again.",
+    };
+  }
+  if (status === 401) {
+    return {
+      outcome: "reauth",
+      reread: false,
+      message: "This pairing session expired or was revoked. Pair this browser again to toggle Upstream Accounts.",
+    };
+  }
+  if (status === 403) {
+    return {
+      outcome: "forbidden",
+      reread: true,
+      message: "Insufficient permissions to toggle this Upstream Account. Use a permitted session or an admin bearer token on the Gateway host.",
+    };
+  }
+  if (status === 404) {
+    return {
+      outcome: "not_found",
+      reread: true,
+      message: "This Upstream Account was not found on the Gateway. Reloading current configuration.",
+    };
+  }
+  if (status === 409) {
+    return {
+      outcome: "conflict",
+      reread: true,
+      message: "Gateway configuration changed while saving. Reloading current state before another attempt.",
+    };
+  }
+  if (status === 503) {
+    if (body?.error === "config_not_persistent") {
+      return {
+        outcome: "not_persistent",
+        reread: false,
+        message: "Configuration cannot be persisted because the Gateway was started without a configuration file. Restart the Gateway with --config <path> pointing to a writable arahkan.toml file.",
+      };
+    }
+    if (body?.error === "config_unavailable") {
+      return {
+        outcome: "config_unavailable",
+        reread: true,
+        message: "The Gateway could not write its configuration file. Check file permissions on arahkan.toml on the Gateway host, then reload and try again.",
+      };
+    }
+  }
+  if (status >= 500) {
+    return {
+      outcome: "ambiguous",
+      reread: true,
+      message: `The Gateway returned an ambiguous result (HTTP ${status}). Current state has been reloaded from the Gateway; verify the Upstream Account status before trying again.`,
+    };
+  }
+  return {
+    outcome: "rejected",
+    reread: true,
+    message: `The Gateway rejected the Upstream Account change (HTTP ${status}). Reloading current state.`,
+  };
+}
+
+// Defer reordering mounted rows while an operator has focus or expanded
+// details inside the list, while still dropping removed rows and appending
+// newly added ones.
+export function preserveRowOrder(mountedKeys, incomingKeys, keepInPlace) {
+  if (!keepInPlace || !mountedKeys.length) return [...incomingKeys];
+  const positions = new Map(mountedKeys.map((key, index) => [key, index]));
+  return [...incomingKeys].sort(
+    (a, b) => (positions.get(a) ?? Infinity) - (positions.get(b) ?? Infinity),
+  );
+}
+
 // A remembered token is stored bound to the Gateway origin that issued
 // it. Restoring it for any other origin discards it, so a token can
 // never be replayed against a different Gateway after an origin switch

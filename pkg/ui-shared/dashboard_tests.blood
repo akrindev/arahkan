@@ -223,19 +223,259 @@ test "Dashboard discards stale config and profile envelopes" {
     assert state.seq == 9
 }
 
-test "Dashboard credential form is disabled for pairing sessions with an explanation" {
+test "Dashboard Providers explains admin-only credential changes without exposing a credential form" {
     let state = connected_state()
     update(mut state, .SelectSection(.Providers))
     let view = render(state, 1200)
-    let found = false
-    for row in view.rows {
-        if row.kind == "credential_form" {
-            found = true
-            assert !row.enabled
-            assert row.detail.contains("admin")
-        }
+    assert !view.rows.any { row => row.kind == "credential_form" }
+    assert view.rows.any { row => row.kind == "note" && row.detail.contains("admin") }
+}
+
+test "Dashboard Providers groups Upstream Accounts by Provider and marks empty and custom Providers" {
+    let config = sample_config()
+    config.providers = [
+        arahkan.domain.MaskedProviderView {
+            id: "anthropic", dialect: "anthropic_messages", base_url: "https://api.anthropic.com",
+            auth_kind: "x_api_key", default_tier: "subscription", models: ["claude-sonnet-4-5"],
+        },
+        arahkan.domain.MaskedProviderView {
+            id: "openai", dialect: "openai_chat", base_url: "https://api.openai.com",
+            auth_kind: "bearer", default_tier: "pay-as-you-go", models: ["gpt-4.1"],
+        },
+        arahkan.domain.MaskedProviderView {
+            id: "internal-vllm", dialect: "openai_chat", base_url: "https://llm.internal.example/v1",
+            auth_kind: "bearer", default_tier: "local", models: ["qwen-32b"],
+        },
+    ]
+    config.accounts = [
+        arahkan.domain.MaskedAccountView {
+            id: "claude-team", provider_id: "anthropic", label: "Claude Team", enabled: true,
+            poll_usage: true, tier: "subscription", secret_configured: true,
+            secret_backend: "env", secret_masked: "••••••••",
+            monthly_budget_usd: .Some("60.00"),
+        },
+        arahkan.domain.MaskedAccountView {
+            id: "vllm-lab", provider_id: "internal-vllm", label: "Lab Cluster", enabled: false,
+            poll_usage: false, tier: "local", secret_configured: true,
+            secret_backend: "store", secret_masked: "••••••••",
+        },
+    ]
+    let snapshot = sample_snapshot(7)
+    snapshot.accounts = [arahkan.quota.AccountQuotaSummary {
+        account_id: "claude-team", provider_id: "anthropic", label: "Claude Team",
+        remaining_bps: 6400, confidence: .Exact, window_count: 2,
+    }]
+    snapshot.windows = []
+    let state = DashboardState.new()
+    update(mut state, .ConnectionChanged(.Connected, 1000))
+    update(mut state, .ConfigReceived(move config, 1000))
+    update(mut state, .SnapshotReceived(move snapshot, 1000))
+    update(mut state, .SelectSection(.Providers))
+    let view = render(state, 1200)
+
+    let kinds: Vec<str> = view.rows.map { row => "${row.kind}:${row.key}" }
+    assert kinds[0] == "provider:anthropic"
+    assert kinds[1] == "account:claude-team"
+    assert kinds[2] == "provider:openai"
+    assert kinds[3] == "provider_empty:empty:openai"
+    assert kinds[4] == "provider:internal-vllm"
+    assert kinds[5] == "account:vllm-lab"
+
+    assert view.rows[0].value == "1 Upstream Account"
+    assert view.rows[0].status == ""
+    assert view.rows[1].account_id == "claude-team"
+    assert view.rows[1].tier == "Subscription"
+    assert view.rows[1].value == "Enabled"
+    assert view.rows[1].credential == "•••••••• · environment variable"
+    assert view.rows[1].budget == "$60.00 / month · warning at 80% · hard cap on"
+    assert view.rows[1].status == "Observed"
+    assert view.rows[1].action == "toggle_account:claude-team:false"
+    assert view.rows[1].enabled
+
+    assert view.rows[2].value == "0 Upstream Accounts"
+    assert view.rows[3].label == "No Upstream Accounts"
+    assert view.rows[3].provider_id == "openai"
+
+    assert view.rows[4].status == "Custom Provider"
+    assert view.rows[5].value == "Disabled"
+    assert view.rows[5].tier == "Local"
+    assert view.rows[5].credential == "•••••••• · credential store"
+    assert view.rows[5].status == "Unobserved"
+    assert view.rows[5].action == "toggle_account:vllm-lab:true"
+}
+
+test "Dashboard Providers distinguishes missing credentials, reauth, unobserved, stale, and local no-auth accounts" {
+    let config = sample_config()
+    config.providers = [
+        arahkan.domain.MaskedProviderView {
+            id: "openai", dialect: "openai_chat", base_url: "https://api.openai.com",
+            auth_kind: "bearer", default_tier: "pay-as-you-go",
+        },
+        arahkan.domain.MaskedProviderView {
+            id: "ollama", dialect: "openai_chat", base_url: "http://127.0.0.1:11434/v1",
+            auth_kind: "none", default_tier: "local",
+        },
+    ]
+    config.accounts = [
+        arahkan.domain.MaskedAccountView {
+            id: "no-cred", provider_id: "openai", label: "No Cred Key", enabled: true,
+            poll_usage: true, tier: "pay-as-you-go", secret_configured: false,
+            secret_backend: "none", secret_masked: "",
+        },
+        arahkan.domain.MaskedAccountView {
+            id: "reauth-acct", provider_id: "openai", label: "OAuth Team", enabled: true,
+            poll_usage: true, tier: "subscription", has_oauth: true,
+            secret_configured: true, secret_backend: "store", secret_masked: "••••••••",
+        },
+        arahkan.domain.MaskedAccountView {
+            id: "unknown-obs", provider_id: "openai", label: "Fresh Key", enabled: true,
+            poll_usage: true, tier: "free", secret_configured: true,
+            secret_backend: "env", secret_masked: "••••••••",
+        },
+        arahkan.domain.MaskedAccountView {
+            id: "stale-acct", provider_id: "openai", label: "Stale Key", enabled: true,
+            poll_usage: true, tier: "pay-as-you-go", secret_configured: true,
+            secret_backend: "file", secret_masked: "••••••••",
+        },
+        arahkan.domain.MaskedAccountView {
+            id: "local-ollama", provider_id: "ollama", label: "Local Workstation", enabled: true,
+            poll_usage: false, tier: "local", secret_configured: false,
+            secret_backend: "none", secret_masked: "",
+        },
+    ]
+    let snapshot = sample_snapshot(9)
+    snapshot.needs_reauth = [arahkan.quota.AccountReauthNotice { account_id: "reauth-acct", label: "OAuth Team" }]
+    snapshot.accounts = [
+        arahkan.quota.AccountQuotaSummary {
+            account_id: "unknown-obs", provider_id: "openai", label: "Fresh Key",
+            remaining_bps: 10_000, confidence: .Unknown, window_count: 1,
+        },
+        arahkan.quota.AccountQuotaSummary {
+            account_id: "stale-acct", provider_id: "openai", label: "Stale Key",
+            remaining_bps: 4100, confidence: .Stale, window_count: 1,
+        },
+    ]
+    snapshot.windows = []
+    let state = DashboardState.new()
+    update(mut state, .ConnectionChanged(.Connected, 1000))
+    update(mut state, .ConfigReceived(move config, 1000))
+    update(mut state, .SnapshotReceived(move snapshot, 1000))
+    update(mut state, .SelectSection(.Providers))
+    let view = render(state, 1200)
+    let accounts: Map<str, ViewRow> = Map.new()
+    for entry in view.rows {
+        if entry.kind == "account" { accounts.insert(entry.key.clone(), entry.clone()) }
     }
-    assert found
+    let .Some(no_cred) = accounts.lookup("no-cred") else {
+        assert false
+        return
+    }
+    assert no_cred.status == "No credentials"
+    assert no_cred.credential == "No credentials"
+    assert no_cred.guidance.contains("secret_ref")
+
+    let .Some(reauth) = accounts.lookup("reauth-acct") else {
+        assert false
+        return
+    }
+    assert reauth.status == "Reauthentication required"
+    assert reauth.credential.contains("OAuth")
+    assert reauth.guidance.contains("Reauthenticate")
+
+    let .Some(unknown_obs) = accounts.lookup("unknown-obs") else {
+        assert false
+        return
+    }
+    assert unknown_obs.status == "Unobserved"
+    assert unknown_obs.credential == "•••••••• · environment variable"
+
+    let .Some(stale) = accounts.lookup("stale-acct") else {
+        assert false
+        return
+    }
+    assert stale.status == "Stale"
+    assert stale.observation.contains("41% remaining")
+
+    let .Some(local) = accounts.lookup("local-ollama") else {
+        assert false
+        return
+    }
+    assert local.credential == "No credential required (local)"
+    assert local.status == "Unobserved"
+}
+
+test "Dashboard Providers keeps redacted accounts distinct and blocks toggles under Privacy Mode" {
+    let config = sample_config()
+    config.gateway.privacy_mode = true
+    config.providers = [
+        arahkan.domain.MaskedProviderView {
+            id: "redacted", dialect: "anthropic_messages", base_url: "",
+            auth_kind: "x_api_key", default_tier: "",
+        },
+        arahkan.domain.MaskedProviderView {
+            id: "redacted", dialect: "openai_chat", base_url: "",
+            auth_kind: "bearer", default_tier: "",
+        },
+    ]
+    config.accounts = [
+        arahkan.domain.MaskedAccountView {
+            id: "redacted", provider_id: "redacted", label: "Upstream Account",
+            enabled: true, poll_usage: true, tier: "", secret_configured: true,
+            secret_backend: "", secret_masked: "",
+        },
+        arahkan.domain.MaskedAccountView {
+            id: "redacted", provider_id: "redacted", label: "Upstream Account",
+            enabled: false, poll_usage: true, tier: "", secret_configured: false,
+            secret_backend: "", secret_masked: "",
+        },
+    ]
+    let snapshot = sample_snapshot(10)
+    snapshot.privacy_redacted = true
+    snapshot.needs_reauth = [arahkan.quota.AccountReauthNotice { account_id: "redacted", label: "Upstream Account" }]
+    let state = DashboardState.new()
+    update(mut state, .ConnectionChanged(.Connected, 1000))
+    update(mut state, .ConfigReceived(move config, 1000))
+    update(mut state, .SnapshotReceived(move snapshot, 1000))
+    update(mut state, .SelectSection(.Providers))
+
+    let view = render(state, 1200)
+    assert view.rows.any { entry => entry.kind == "privacy" }
+    assert view.rows.any { entry => entry.kind == "alert" && entry.label == "Reauthentication required" }
+    let redacted_accounts = view.rows.filter { entry => entry.kind == "account" }
+    assert redacted_accounts.len() == 2
+    assert redacted_accounts[0].key != redacted_accounts[1].key
+    assert redacted_accounts[0].label != redacted_accounts[1].label
+    assert redacted_accounts[0].value == "Enabled"
+    assert redacted_accounts[1].value == "Disabled"
+    assert redacted_accounts[0].credential == "Configured (redacted)"
+    assert redacted_accounts[1].credential == "No stored credential (redacted)"
+    for entry in redacted_accounts {
+        assert entry.action.is_empty()
+        assert !entry.enabled
+        assert entry.account_id.is_empty()
+        assert entry.status == "Redacted"
+    }
+
+    // Reducer also refuses any direct toggle when Privacy Mode is active or target ID is redacted.
+    update(mut state, .ToggleAccount("redacted", false))
+    update(mut state, .ToggleAccount("real-id", false))
+    assert drain_commands(mut state).is_empty()
+}
+
+test "Dashboard Providers distinguishes partial config read failure from empty Gateway" {
+    let state = DashboardState.new()
+    update(mut state, .ConnectionChanged(.Connected, 1000))
+    update(mut state, .SnapshotReceived(sample_snapshot(5), 1000))
+    update(mut state, .SelectSection(.Providers))
+    let partial = render(state, 1200)
+    assert partial.rows.any { entry => entry.kind == "read_error" && entry.label.contains("unavailable") }
+
+    let empty_cfg = sample_config()
+    empty_cfg.providers = []
+    empty_cfg.accounts = []
+    update(mut state, .ConfigReceived(move empty_cfg, 1100))
+    let empty = render(state, 1200)
+    assert empty.rows.any { entry => entry.kind == "empty" && entry.label == "No Providers configured" }
 }
 
 test "Dashboard enables Privacy Mode through the session-allowed config patch" {
