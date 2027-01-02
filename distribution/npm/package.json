@@ -1,6 +1,6 @@
 {
   "name": "arahkan",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "A native AI Gateway that routes requests across accounts and tracks live quota",
   "license": "MIT",
   "repository": {
@@ -17,8 +17,8 @@
     "arahkan.toml.example"
   ],
   "optionalDependencies": {
-    "arahkan-linux-x64": "0.3.0",
-    "arahkan-darwin-arm64": "0.3.0",
-    "arahkan-windows-x64": "0.3.0"
+    "arahkan-linux-x64": "0.4.0",
+    "arahkan-darwin-arm64": "0.4.0",
+    "arahkan-windows-x64": "0.4.0"
   }
 }

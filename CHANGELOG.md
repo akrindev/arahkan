@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.4.0](https://github.com/akrindev/arahkan/compare/v0.3.0...v0.4.0) (2027-01-02)
+
+
+### Features
+
+* **ui:** unifies Provider identity mapping with local Lobe Icons ([#144](https://github.com/akrindev/arahkan/issues/144)) ([d938150](https://github.com/akrindev/arahkan/commit/d938150a90018787271eb1aecee695e462f5153e))
+* **web:** adds Access client setup destination ([#129](https://github.com/akrindev/arahkan/issues/129)) ([d072ff1](https://github.com/akrindev/arahkan/commit/d072ff1a7542e9f40d08b156888c15e8fffebe5f))
+* **web:** adds Blood-dark Dashboard pairing shell ([#120](https://github.com/akrindev/arahkan/issues/120)) ([dba2dcc](https://github.com/akrindev/arahkan/commit/dba2dcc5a9974bd79ba241e956896ed80a43a8da))
+* **web:** adds connection and privacy controls to Settings ([#124](https://github.com/akrindev/arahkan/issues/124)) ([2223258](https://github.com/akrindev/arahkan/commit/222325898c33b9ebab9b6e6ebb3dc4fa82d43f04))
+* **web:** connects Route chain electric flow to Gateway activity ([#128](https://github.com/akrindev/arahkan/issues/128)) ([fd96767](https://github.com/akrindev/arahkan/commit/fd967678aea29fc3abaa8c757f75bbb7f77cb935))
+* **web:** displays Quota Windows and budgets in Usage ([#126](https://github.com/akrindev/arahkan/issues/126)) ([9c23bc9](https://github.com/akrindev/arahkan/commit/9c23bc995f77acf1bf248ed747fbdceae809e4e9))
+* **web:** explains Route chains and switches Route Profiles ([#127](https://github.com/akrindev/arahkan/issues/127)) ([ac9f38b](https://github.com/akrindev/arahkan/commit/ac9f38b26ab2d5b0e3f7b2dcc33dc07281fe9bf8))
+* **web:** groups Providers and adds Upstream Account toggles ([#125](https://github.com/akrindev/arahkan/issues/125)) ([dd5228c](https://github.com/akrindev/arahkan/commit/dd5228ca0fb17de4275969af46ad1ae1b11abdb9))
+* **web:** shows the first Gateway action in Overview ([#122](https://github.com/akrindev/arahkan/issues/122)) ([3231bb0](https://github.com/akrindev/arahkan/commit/3231bb032abc02ac35f7eb2c8cf5845c180386b6))
+
+
+### Documentation
+
+* adds Blood-dark design and subscription OAuth policy ([#143](https://github.com/akrindev/arahkan/issues/143)) ([1261995](https://github.com/akrindev/arahkan/commit/1261995909b1b20c32bfebbd8754ce06572b19de))
+
 ## [0.3.0](https://github.com/akrindev/arahkan/compare/v0.2.2...v0.3.0) (2027-01-01)
 
 
