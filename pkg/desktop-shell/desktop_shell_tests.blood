@@ -277,11 +277,66 @@ test "Privacy Mode redacts Notch Bar labels and falls back to Solid on reduced t
     assert vm.bottleneck_pct == 12
     assert vm.health is .Critical
     assert vm.accounts[0].provider_label == "Provider"
+    assert vm.accounts[0].provider_mark_id.is_empty()
+    assert vm.accounts[0].provider_monogram.is_empty()
     assert vm.accounts[0].account_label == "Upstream Account"
     assert !std.json.encode(vm).contains("Claude")
     assert !std.json.encode(vm).contains("acct-openai")
     assert effective_material(.GlassLive, TransparencyPolicy { os_reduced_transparency: true, respect_reduced_transparency: true }) is .Solid
     assert effective_material(.GlassLive, TransparencyPolicy { os_reduced_transparency: true, respect_reduced_transparency: false }) is .GlassLive
+}
+
+test "Notch Bar resolves canonical Provider labels, marks, and unknown monograms from shared identity" {
+    let snap = arahkan.quota.SnapshotV1 {
+        seq: 12,
+        generated_at_ms: 2_000,
+        active_profile: "balanced",
+        accounts: [
+            arahkan.quota.AccountQuotaSummary {
+                account_id: "acct-codex",
+                provider_id: "codex",
+                label: "Codex Sub",
+                remaining_bps: 7500,
+                confidence: .Exact,
+                window_count: 1,
+            },
+            arahkan.quota.AccountQuotaSummary {
+                account_id: "acct-claude",
+                provider_id: "claude-code",
+                label: "Claude Sub",
+                remaining_bps: 6000,
+                confidence: .Exact,
+                window_count: 1,
+            },
+            arahkan.quota.AccountQuotaSummary {
+                account_id: "acct-opencode",
+                provider_id: "opencode-go",
+                label: "OpenCode",
+                remaining_bps: 9000,
+                confidence: .Exact,
+                window_count: 1,
+            },
+            arahkan.quota.AccountQuotaSummary {
+                account_id: "acct-custom",
+                provider_id: "internal-vllm",
+                label: "Lab",
+                remaining_bps: 4000,
+                confidence: .Exact,
+                window_count: 1,
+            },
+        ],
+    }
+    let vm = build_notch_view(.Some(move snap), "balanced", NotchViewFlags {})
+    assert vm.accounts[0].provider_label == "Codex"
+    assert vm.accounts[0].provider_mark_id == "codex"
+    assert vm.accounts[0].provider_monogram.is_empty()
+    assert vm.accounts[1].provider_label == "Claude Code"
+    assert vm.accounts[1].provider_mark_id == "claude"
+    assert vm.accounts[2].provider_label == "OpenCode Go"
+    assert vm.accounts[2].provider_mark_id == "opencode"
+    assert vm.accounts[3].provider_label == "internal-vllm"
+    assert vm.accounts[3].provider_mark_id.is_empty()
+    assert vm.accounts[3].provider_monogram == "IV"
 }
 
 @tag("native")

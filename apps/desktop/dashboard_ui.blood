@@ -51,12 +51,27 @@ pub fn desktop_shell_pass(state: DesktopAppState, mut sh: ui.app.Shell<DesktopWi
     sh.on_close(.CloseDashboard)
 }
 
+pub fn desktop_row_summary(row: arahkan.ui_shared.ViewRow, privacy: bool) -> str {
+    let label = if row.kind == "provider" && !row.provider_id.is_empty() {
+        let identity = arahkan.ui_shared.resolve_provider_identity(row.provider_id, privacy)
+        if identity.mark_kind is .Monogram && !identity.monogram.is_empty() {
+            "[${identity.monogram}] ${identity.display_name}"
+        } else {
+            identity.display_name
+        }
+    } else {
+        row.label.clone()
+    }
+    if row.value.is_empty() { label } else { "$label: ${row.value}" }
+}
+
 pub fn draw_desktop(
     _win: DesktopWinId,
     state: DesktopAppState,
     mut v: ui.View<DesktopUiMsg>,
 ) {
     let view = arahkan.ui_shared.render(state.controller.dashboard, state.controller.config.desktop.dashboard_width)
+    let privacy = state.controller.effective_privacy()
     v.col("root", ui.Box { gap: 12.0, pad: ui.Insets.all(16.0), h: .Fill }) { mut v =>
         // Top navigation bar spanning the six shared Dashboard sections.
         v.row("nav", ui.Box { gap: 8.0 }) { mut v =>
@@ -79,11 +94,7 @@ pub fn draw_desktop(
             for i in 0..view.rows.len() {
                 let row = view.rows[i]
                 v.row_ix(i, ui.Box { gap: 8.0 }) { mut v =>
-                    let summary = if row.value.is_empty() {
-                        row.label.clone()
-                    } else {
-                        "${row.label}: ${row.value}"
-                    }
+                    let summary = desktop_row_summary(row, privacy)
                     v.text("label", summary, ui.StyleId.none())
                     if !row.detail.is_empty() {
                         v.text("detail", row.detail, ui.StyleId.none())

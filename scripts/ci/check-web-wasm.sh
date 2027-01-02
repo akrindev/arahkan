@@ -12,6 +12,7 @@ cmp apps/web/js/arahkan-host.js apps/web/web/arahkan-host.js
 cmp apps/web/js/dashboard-session.js apps/web/web/dashboard-session.js
 node apps/web/js/theme.test.mjs
 node apps/web/js/dashboard-session.test.mjs
+node apps/web/js/provider-icons.test.mjs
 
 OUT="$(mktemp -d)"
 trap 'rm -rf "$OUT"' EXIT
@@ -117,6 +118,43 @@ const assert = require("node:assert");
   const drained = call("drain_gateway_commands", { state: switched.state });
   assert.strictEqual(drained.commands.length, 1);
   assert.strictEqual(drained.commands[0].path, "/api/v1/profile");
-  console.log("web wasm bridge ok: zero imports, ABI parity, push/drain roundtrip");
+
+  // Verify shared Provider identity mapping parity through surface.wasm.
+  const { PROVIDER_MARK_PATHS } = await import("./apps/web/js/dashboard-session.js");
+  const allProviderIds = [
+    "codex", "chatgpt", "openai", "claude-code", "anthropic", "gemini-cli", "gemini",
+    "antigravity", "grok-build", "xai", "deepseek", "opencode-go", "opencode-zen",
+    "openrouter", "groq", "mistral", "together", "fireworks", "ollama", "lmstudio", "github",
+    "internal-vllm",
+  ];
+  const withProviders = call("push_gateway_event", {
+    state: pushed.state, width: 1440,
+    event: {
+      type: "config", now_ms: 1100,
+      config: {
+        seq: 5,
+        gateway: { host: "127.0.0.1", port: 8787, default_profile: "balanced", privacy_mode: false, raw_retention_days: 30 },
+        budgets: {},
+        providers: allProviderIds.map((id) => ({ id, dialect: "openai_chat", base_url: "https://example.invalid", auth_kind: "bearer", default_tier: "pay-as-you-go" })),
+      },
+    },
+  });
+  const identities = new Map((withProviders.view.provider_identities ?? []).map((entry) => [entry.id, entry]));
+  for (const id of allProviderIds) {
+    const entry = identities.get(id);
+    assert.ok(entry, `missing WASM identity for ${id}`);
+    if (id === "internal-vllm") {
+      assert.strictEqual(entry.mark_kind, "Monogram");
+      assert.strictEqual(entry.monogram, "IV");
+    } else {
+      assert.strictEqual(entry.mark_kind, "Brand");
+      assert.ok(Object.hasOwn(PROVIDER_MARK_PATHS, entry.mark_id), `WASM mark_id '${entry.mark_id}' missing in Web registry`);
+    }
+  }
+  assert.notStrictEqual(identities.get("codex").mark_id, identities.get("openai").mark_id);
+  assert.notStrictEqual(identities.get("claude-code").mark_id, identities.get("anthropic").mark_id);
+  assert.notStrictEqual(identities.get("gemini-cli").mark_id, identities.get("gemini").mark_id);
+  assert.notStrictEqual(identities.get("grok-build").mark_id, identities.get("xai").mark_id);
+  console.log("web wasm bridge ok: zero imports, ABI parity, provider identity parity, push/drain roundtrip");
 })().catch((error) => { console.error(error); process.exit(1); });
 EOF

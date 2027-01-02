@@ -1,0 +1,160 @@
+namespace arahkan.ui_shared
+
+// Single Provider identity mapping shared across the Web Dashboard (via
+// surface.wasm) and native surfaces (Desktop Dashboard and Notch Bar).
+// Static monochrome marks resolve by mark_id against vendored Lobe Icons
+// (@lobehub/icons-static-svg v1.107.0, MIT License, https://github.com/lobehub/lobe-icons).
+
+pub const LOBE_ICONS_VERSION: str = "1.107.0"
+pub const LOBE_ICONS_LICENSE: str = "MIT"
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ProviderMarkKind {
+    Brand
+    Monogram
+    Redacted
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProviderIdentity {
+    @std.Json(omit_empty)
+    pub id: str = ""
+    pub display_name: str
+    pub mark_kind: ProviderMarkKind
+    @std.Json(omit_empty)
+    pub mark_id: str = ""
+    @std.Json(omit_empty)
+    pub monogram: str = ""
+    pub is_known: bool = false
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+priv fn normalize_provider_key(raw: str) -> str {
+    let trimmed = raw.trim()
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '_' || b == ' ' {
+            out.push_byte('-')
+        } else {
+            out.push_byte(ascii_lower_byte(b))
+        }
+    }
+    out.to_str() ?? trimmed
+}
+
+pub fn provider_monogram(raw_id: str) -> str {
+    let trimmed = raw_id.trim()
+    let first: u8 = 0u8
+    let second_in_first: u8 = 0u8
+    let second_word: u8 = 0u8
+    let words: u64 = 0
+    let in_word = false
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if is_ascii_alnum(b) {
+            let up = ascii_upper_byte(b)
+            if !in_word {
+                in_word = true
+                words += 1
+                if words == 1 {
+                    first = up
+                } else if words == 2 {
+                    second_word = up
+                    break
+                }
+            } else if words == 1 && second_in_first == 0u8 {
+                second_in_first = up
+            }
+        } else {
+            in_word = false
+        }
+    }
+    if first == 0u8 {
+        return "PR"
+    }
+    let out = std.bytes.Bytes.with_capacity(2)
+    out.push_byte(first)
+    if second_word != 0u8 {
+        out.push_byte(second_word)
+    } else if second_in_first != 0u8 {
+        out.push_byte(second_in_first)
+    }
+    out.to_str() ?? "PR"
+}
+
+priv fn known_provider_mapping(key: str) -> Option<(str, str)> {
+    match key {
+        "codex" => .Some(("Codex", "codex"))
+        "chatgpt" => .Some(("ChatGPT", "openai"))
+        "openai" => .Some(("OpenAI", "openai"))
+        "claude-code" => .Some(("Claude Code", "claude"))
+        "claude" => .Some(("Claude", "claude"))
+        "anthropic" => .Some(("Anthropic", "anthropic"))
+        "gemini-cli" | "geminicli" => .Some(("Gemini CLI", "geminicli"))
+        "gemini" => .Some(("Gemini", "gemini"))
+        "antigravity" | "agy" => .Some(("Antigravity", "antigravity"))
+        "grok-build" | "grok-cli" => .Some(("Grok Build", "grok"))
+        "grok" => .Some(("Grok", "grok"))
+        "xai" | "xai-oauth" => .Some(("xAI", "xai"))
+        "deepseek" => .Some(("DeepSeek", "deepseek"))
+        "opencode-go" => .Some(("OpenCode Go", "opencode"))
+        "opencode-zen" => .Some(("OpenCode Zen", "opencode"))
+        "opencode" => .Some(("OpenCode", "opencode"))
+        "openrouter" => .Some(("OpenRouter", "openrouter"))
+        "groq" => .Some(("Groq", "groq"))
+        "mistral" => .Some(("Mistral", "mistral"))
+        "together" => .Some(("Together", "together"))
+        "fireworks" => .Some(("Fireworks", "fireworks"))
+        "ollama" => .Some(("Ollama", "ollama"))
+        "lmstudio" | "lm-studio" => .Some(("LM Studio", "lmstudio"))
+        "github" => .Some(("GitHub", "github"))
+        _ => .None
+    }
+}
+
+pub fn resolve_provider_identity(raw_id: str, redacted: bool) -> ProviderIdentity {
+    let trimmed = raw_id.trim()
+    let key = normalize_provider_key(trimmed)
+    if redacted || trimmed.is_empty() || key == arahkan.domain.PRIVACY_REDACTED_ID {
+        return ProviderIdentity {
+            id: arahkan.domain.PRIVACY_REDACTED_ID,
+            display_name: "Redacted Provider",
+            mark_kind: .Redacted,
+        }
+    }
+    if known_provider_mapping(key) is .Some((display_name, mark_id)) {
+        return ProviderIdentity {
+            id: trimmed.clone(),
+            display_name,
+            mark_kind: .Brand,
+            mark_id,
+            is_known: true,
+        }
+    }
+    ProviderIdentity {
+        id: trimmed.clone(),
+        display_name: trimmed.clone(),
+        mark_kind: .Monogram,
+        monogram: provider_monogram(trimmed),
+    }
+}
+
+pub fn provider_display_name(raw_id: str, redacted: bool) -> str {
+    resolve_provider_identity(raw_id, redacted).display_name
+}
+
+pub fn provider_mark_id(raw_id: str, redacted: bool) -> str {
+    resolve_provider_identity(raw_id, redacted).mark_id
+}

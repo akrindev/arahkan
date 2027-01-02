@@ -291,3 +291,19 @@ test "Headless Dashboard runner closes window without stopping background contro
         assert run_headless_check(arahkan.desktop_shell.DesktopConfig.default()) == 0u8
     }
 }
+
+test "Desktop Dashboard formats Provider rows using shared identity display names, monograms, and redaction" {
+    let codex = arahkan.ui_shared.ViewRow {
+        kind: "provider", provider_id: "codex", label: "codex", value: "1 Upstream Account",
+    }
+    let custom = arahkan.ui_shared.ViewRow {
+        kind: "provider", provider_id: "internal-vllm", label: "internal-vllm", value: "1 Upstream Account",
+    }
+    let redacted = arahkan.ui_shared.ViewRow {
+        kind: "provider", provider_id: "", label: "Redacted Provider #1", value: "Grouping hidden in Privacy Mode",
+    }
+    assert desktop_row_summary(codex, false) == "Codex: 1 Upstream Account"
+    assert desktop_row_summary(custom, false) == "[IV] internal-vllm: 1 Upstream Account"
+    assert desktop_row_summary(codex, true) == "Redacted Provider: 1 Upstream Account"
+    assert desktop_row_summary(redacted, true) == "Redacted Provider #1: Grouping hidden in Privacy Mode"
+}

@@ -1,0 +1,152 @@
+namespace arahkan.ui_shared
+
+test "provider identity resolves all seven Provider families with subscription and API-key distinction" {
+    let codex = resolve_provider_identity("codex", false)
+    assert codex.display_name == "Codex"
+    assert codex.mark_id == "codex"
+    assert codex.mark_kind is .Brand
+    assert codex.monogram.is_empty()
+    assert codex.is_known
+
+    let chatgpt = resolve_provider_identity("chatgpt", false)
+    assert chatgpt.display_name == "ChatGPT"
+    assert chatgpt.mark_id == "openai"
+    assert chatgpt.mark_kind is .Brand
+
+    let openai = resolve_provider_identity("openai", false)
+    assert openai.display_name == "OpenAI"
+    assert openai.mark_id == "openai"
+    assert codex.mark_id != openai.mark_id
+
+    let claude_code = resolve_provider_identity("claude-code", false)
+    assert claude_code.display_name == "Claude Code"
+    assert claude_code.mark_id == "claude"
+    assert claude_code.mark_kind is .Brand
+
+    let claude = resolve_provider_identity("claude", false)
+    assert claude.display_name == "Claude"
+    assert claude.mark_id == "claude"
+
+    let anthropic = resolve_provider_identity("anthropic", false)
+    assert anthropic.display_name == "Anthropic"
+    assert anthropic.mark_id == "anthropic"
+    assert claude_code.mark_id != anthropic.mark_id
+
+    let gemini_cli = resolve_provider_identity("gemini-cli", false)
+    assert gemini_cli.display_name == "Gemini CLI"
+    assert gemini_cli.mark_id == "geminicli"
+    assert gemini_cli.mark_kind is .Brand
+
+    let gemini = resolve_provider_identity("gemini", false)
+    assert gemini.display_name == "Gemini"
+    assert gemini.mark_id == "gemini"
+    assert gemini_cli.mark_id != gemini.mark_id
+
+    let antigravity = resolve_provider_identity("antigravity", false)
+    assert antigravity.display_name == "Antigravity"
+    assert antigravity.mark_id == "antigravity"
+    assert antigravity.mark_kind is .Brand
+    assert resolve_provider_identity("agy", false).mark_id == "antigravity"
+
+    let grok_build = resolve_provider_identity("grok-build", false)
+    assert grok_build.display_name == "Grok Build"
+    assert grok_build.mark_id == "grok"
+    assert grok_build.mark_kind is .Brand
+    assert resolve_provider_identity("grok-cli", false).mark_id == "grok"
+    assert resolve_provider_identity("grok", false).mark_id == "grok"
+
+    let xai = resolve_provider_identity("xai", false)
+    assert xai.display_name == "xAI"
+    assert xai.mark_id == "xai"
+    assert grok_build.mark_id != xai.mark_id
+    assert resolve_provider_identity("xai-oauth", false).mark_id == "xai"
+
+    let deepseek = resolve_provider_identity("deepseek", false)
+    assert deepseek.display_name == "DeepSeek"
+    assert deepseek.mark_id == "deepseek"
+    assert deepseek.mark_kind is .Brand
+
+    let opencode_go = resolve_provider_identity("opencode-go", false)
+    assert opencode_go.display_name == "OpenCode Go"
+    assert opencode_go.mark_id == "opencode"
+    assert opencode_go.mark_kind is .Brand
+
+    let opencode_zen = resolve_provider_identity("opencode-zen", false)
+    assert opencode_zen.display_name == "OpenCode Zen"
+    assert opencode_zen.mark_id == "opencode"
+    assert resolve_provider_identity("opencode", false).mark_id == "opencode"
+}
+
+test "provider identity preserves all twelve built-ins and github with case normalization" {
+    let expected: Vec<(str, str, str)> = [
+        ("openai", "OpenAI", "openai"),
+        ("anthropic", "Anthropic", "anthropic"),
+        ("gemini", "Gemini", "gemini"),
+        ("openrouter", "OpenRouter", "openrouter"),
+        ("groq", "Groq", "groq"),
+        ("deepseek", "DeepSeek", "deepseek"),
+        ("mistral", "Mistral", "mistral"),
+        ("xai", "xAI", "xai"),
+        ("together", "Together", "together"),
+        ("fireworks", "Fireworks", "fireworks"),
+        ("ollama", "Ollama", "ollama"),
+        ("lmstudio", "LM Studio", "lmstudio"),
+        ("github", "GitHub", "github"),
+    ]
+    for (id, name, mark) in expected {
+        let resolved = resolve_provider_identity(id, false)
+        assert resolved.display_name == name
+        assert resolved.mark_id == mark
+        assert resolved.mark_kind is .Brand
+        assert resolved.is_known
+    }
+    let normalized = resolve_provider_identity("  Claude_Code  ", false)
+    assert normalized.display_name == "Claude Code"
+    assert normalized.mark_id == "claude"
+    assert resolve_provider_identity("LM_Studio", false).mark_id == "lmstudio"
+    assert LOBE_ICONS_VERSION == "1.107.0"
+    assert LOBE_ICONS_LICENSE == "MIT"
+}
+
+test "provider identity produces two-letter monograms for unknown custom Providers" {
+    let vllm = resolve_provider_identity("internal-vllm", false)
+    assert vllm.display_name == "internal-vllm"
+    assert vllm.mark_id.is_empty()
+    assert vllm.mark_kind is .Monogram
+    assert vllm.monogram == "IV"
+    assert !vllm.is_known
+
+    let acme = resolve_provider_identity("acme", false)
+    assert acme.monogram == "AC"
+    assert acme.mark_kind is .Monogram
+
+    let gw = resolve_provider_identity("custom_gateway/prod", false)
+    assert gw.monogram == "CG"
+
+    let single = resolve_provider_identity("q", false)
+    assert single.monogram == "Q"
+    assert single.mark_kind is .Monogram
+
+    let punctuation = resolve_provider_identity("---", false)
+    assert punctuation.monogram == "PR"
+    assert punctuation.mark_kind is .Monogram
+}
+
+test "provider identity returns neutral redacted state when Privacy Mode or redacted sentinel applies" {
+    let masked = resolve_provider_identity("anthropic", true)
+    assert masked.mark_kind is .Redacted
+    assert masked.mark_id.is_empty()
+    assert masked.monogram.is_empty()
+    assert masked.display_name == "Redacted Provider"
+    assert !masked.is_known
+
+    let sentinel = resolve_provider_identity(arahkan.domain.PRIVACY_REDACTED_ID, false)
+    assert sentinel.mark_kind is .Redacted
+    assert sentinel.mark_id.is_empty()
+    assert sentinel.monogram.is_empty()
+
+    let empty = resolve_provider_identity("", false)
+    assert empty.mark_kind is .Redacted
+    assert empty.mark_id.is_empty()
+    assert empty.monogram.is_empty()
+}

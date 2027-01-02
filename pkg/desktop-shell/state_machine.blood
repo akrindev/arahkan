@@ -154,6 +154,10 @@ pub struct NotchAccountItem {
     pub account_label: str
     pub remaining_pct: u32
     pub health: NotchHealth
+    @std.Json(omit_empty)
+    pub provider_mark_id: str = ""
+    @std.Json(omit_empty)
+    pub provider_monogram: str = ""
 }
 
 @derive(Eq, Show, std.Json)
@@ -208,7 +212,12 @@ pub fn build_notch_view(
         let pct = (account.remaining_bps + 50) / 100
         if pct < bottleneck_pct { bottleneck_pct = pct }
         if items.len() < 4 {
-            let provider_label = if effective_privacy { "Provider" } else { account.provider_id.clone() }
+            let identity = arahkan.ui_shared.resolve_provider_identity(account.provider_id, effective_privacy)
+            let provider_label = if effective_privacy || identity.mark_kind is .Redacted {
+                "Provider"
+            } else {
+                identity.display_name.clone()
+            }
             let account_label = if effective_privacy {
                 "Upstream Account"
             } else if !account.label.is_empty() {
@@ -221,6 +230,8 @@ pub fn build_notch_view(
                 account_label,
                 remaining_pct: pct,
                 health: health_for_pct(pct, flags.stale),
+                provider_mark_id: identity.mark_id,
+                provider_monogram: identity.monogram,
             })
         }
     }

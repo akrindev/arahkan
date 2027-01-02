@@ -512,9 +512,20 @@ pub struct DashboardView {
     pub gateway_panel: Vec<ViewRow> = []
     pub provider_ids: Vec<str> = []
     @std.Json(omit_empty)
+    pub provider_identities: Vec<ProviderIdentity> = []
+    @std.Json(omit_empty)
     pub routes: Option<RoutesView> = .None
     @std.Json(omit_empty)
     pub access: Option<AccessView> = .None
+}
+
+pub fn DashboardView.provider_identity(view: DashboardView, id: str) -> Option<ProviderIdentity> {
+    for entry in view.provider_identities {
+        if entry.id == id {
+            return .Some(entry.clone())
+        }
+    }
+    .None
 }
 
 priv fn row(kind: str, label: str, value: str) -> ViewRow {
@@ -630,6 +641,58 @@ priv fn gateway_panel_rows(state: DashboardState) -> Vec<ViewRow> {
     ]
 }
 
+priv fn record_provider_identity(
+    mut seen: Set<str>,
+    mut identities: Vec<ProviderIdentity>,
+    raw_id: str,
+    redacted: bool,
+) {
+    if raw_id.is_empty() { return }
+    let key = if redacted { arahkan.domain.PRIVACY_REDACTED_ID } else { raw_id.clone() }
+    if !seen.insert(key.clone()) { return }
+    let entry = resolve_provider_identity(key, redacted)
+    entry.id = key
+    identities.push(move entry)
+}
+
+priv fn collect_provider_identities(
+    provider_ids: Vec<str>,
+    rows: Vec<ViewRow>,
+    routes: Option<RoutesView>,
+    access: Option<AccessView>,
+    redacted: bool,
+) -> Vec<ProviderIdentity> {
+    let seen: Set<str> = Set.new()
+    let identities: Vec<ProviderIdentity> = []
+    for id in provider_ids {
+        record_provider_identity(mut seen, mut identities, id, redacted)
+    }
+    for item in rows {
+        record_provider_identity(mut seen, mut identities, item.provider_id, redacted)
+    }
+    if routes is .Some(rv) {
+        for chain in rv.chains {
+            for target in chain.targets {
+                record_provider_identity(mut seen, mut identities, target.provider, redacted || rv.redacted)
+            }
+            if chain.pool_target is .Some(pt) {
+                record_provider_identity(mut seen, mut identities, pt.provider, redacted || rv.redacted)
+            }
+            if chain.paid_target is .Some(pt) {
+                record_provider_identity(mut seen, mut identities, pt.provider, redacted || rv.redacted)
+            }
+        }
+    }
+    if access is .Some(av) {
+        for route in av.routes {
+            for id in route.provider_ids {
+                record_provider_identity(mut seen, mut identities, id, redacted || av.redacted)
+            }
+        }
+    }
+    identities
+}
+
 pub fn render(state: DashboardState, width_px: u32) -> DashboardView {
     let nav: Vec<NavItem> = []
     for section in all_sections() {
@@ -662,12 +725,14 @@ pub fn render(state: DashboardState, width_px: u32) -> DashboardView {
     }
     let provider_ids: Vec<str> = []
     let snapshot_redacted = if state.snapshot is .Some(snapshot) { snapshot.privacy_redacted } else { false }
-    let redacted = snapshot_redacted || usage_privacy_active(state)
+    let config_redacted = if state.config is .Some(config) { config.gateway.privacy_mode } else { false }
+    let redacted = snapshot_redacted || config_redacted || usage_privacy_active(state)
     if state.config is .Some(config) {
         for provider in config.providers {
-            provider_ids.push(if redacted || config.gateway.privacy_mode { "redacted" } else { provider.id.clone() })
+            provider_ids.push(if redacted { "redacted" } else { provider.id.clone() })
         }
     }
+    let provider_identities = collect_provider_identities(provider_ids, rows, routes, access, redacted)
     DashboardView {
         breakpoint: breakpoint_for_width(width_px),
         section: state.section.id(),
@@ -681,6 +746,7 @@ pub fn render(state: DashboardState, width_px: u32) -> DashboardView {
         rows,
         gateway_panel: gateway_panel_rows(state),
         provider_ids: move provider_ids,
+        provider_identities: move provider_identities,
         routes: move routes,
         access: move access,
     }

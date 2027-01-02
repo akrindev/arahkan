@@ -383,6 +383,9 @@ test "Web Access bridge exposes inference endpoint, Routes, empty-Route state, a
     assert access.routes.len() == 1
     assert access.routes[0].name == "workbench"
     assert access.routes[0].provider_ids == ["anthropic"]
+    let .Some(identity) = view.provider_identity("anthropic") else { assert false; return }
+    assert identity.display_name == "Anthropic"
+    assert identity.mark_id == "anthropic"
 
     let no_routes_cfg = r#"{
         "seq":6,
