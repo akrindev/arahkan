@@ -43,9 +43,34 @@
         <div id="overview-status" class="overview-status" hidden>
           <span id="overview-profile" class="overview-profile"></span>
           <p id="snapshot-status" class="snapshot-status"></p>
+          <span id="overview-routes" class="route-count" hidden></span>
           <a href="#routes">Route Profiles <span aria-hidden="true">↗</span></a>
         </div>
-        <div id="summary" hidden></div>
+        <div id="overview-content" class="section-stack" hidden>
+          <div id="overview-notice" class="overview-notice panel" hidden>
+            <p id="overview-read-status" role="status"></p>
+            <p id="overview-privacy"></p>
+            <button type="button" id="overview-retry" hidden>Retry reads</button>
+          </div>
+          <section aria-labelledby="attention-title">
+            <h2 id="attention-title" class="overview-heading">Needs attention</h2>
+            <ul id="attention" class="panel entry-list"></ul>
+            <p id="attention-clear" class="panel overview-message" hidden></p>
+          </section>
+          <section id="quota-ledger" aria-labelledby="quota-title">
+            <h2 id="quota-title" class="overview-heading">Quota Windows</h2>
+            <div class="panel">
+              <div id="quota-columns" class="quota-line quota-columns" aria-hidden="true">
+                <span>Provider / Upstream Account</span><span>Window</span><span>Status</span><span>Usage</span><span>Reset · UTC</span>
+              </div>
+              <ul id="quota-rows" class="entry-list"></ul>
+              <p id="quota-empty" class="overview-message muted" hidden></p>
+              <div id="quota-legend" class="quota-legend" aria-hidden="true" hidden>
+                <span class="quota-key">Used</span><span class="quota-key quota-key-remaining">Remaining</span>
+              </div>
+            </div>
+          </section>
+        </div>
         <div id="rows" class="section-content"></div>
       </div>
       <section class="gateway panel" aria-labelledby="panel-title">

@@ -34,7 +34,7 @@ priv fn sample_snapshot(seq: u64) -> arahkan.quota.SnapshotV1 {
         windows: [arahkan.quota.Window {
             account_id: "alice", provider_id: "acme", target_model: "acme-1",
             metric: .Requests, kind: .Fixed, limit_units: 100, used_units: 38,
-            remaining_units: 62, remaining_bps: 6250,
+            remaining_units: 62, remaining_bps: 6250, confidence: .Exact,
         }],
     }
 }

@@ -47,6 +47,7 @@ let backoffMs = BACKOFF_MIN_MS;
 let trapTimes = [];
 let synchronized = false;
 let gatewayUnavailable = false;
+let overviewReadFailures = [];
 let pairingStatus = "idle";
 let retryCode = "";
 let focusAfterPairing = false;
@@ -235,12 +236,19 @@ async function refreshState(signal = eventsConnection.controller?.signal) {
   if (!session.token || signal?.aborted) return false;
   const ticket = session.ticket();
   const current = () => !signal?.aborted && session.isCurrent(ticket);
-  const read = (path) => api(path, { signal }).then((response) =>
+  const timeout = AbortSignal.timeout(10_000);
+  const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  const read = (path) => api(path, { signal: requestSignal }).then((response) =>
     response.ok ? response.json() : null).catch(() => null);
   const [snapshot, config, profile] = await Promise.all([
     read("/api/v1/snapshot"), read("/api/v1/config"), read("/api/v1/profile"),
   ]);
-  if (!current() || !isSnapshotPayload(snapshot)) return false;
+  if (!current()) return false;
+  overviewReadFailures = [
+    !config && "Gateway configuration",
+    !profile && "Route Profile details",
+  ].filter(Boolean);
+  if (!isSnapshotPayload(snapshot)) return false;
   const now = Date.now();
   // The snapshot precedes the other envelopes that advance the shared sequence.
   await push({ type: "snapshot", snapshot, now_ms: now }, signal);
@@ -309,8 +317,7 @@ async function runEvents(signal) {
     }
     if (!response.ok || !response.body) throw new Error("Event stream unavailable");
     reader = response.body.getReader();
-    const timeout = AbortSignal.timeout(10_000);
-    if (!(await refreshState(AbortSignal.any([signal, timeout])))) {
+    if (!(await refreshState(signal))) {
       throw new Error("Snapshot unavailable");
     }
     if (signal.aborted || !session.isCurrent(ticket)) return;
@@ -402,7 +409,7 @@ async function handleFrame(frame, ticket, signal) {
     return;
   }
   if (seq > 0) await push({ type: "gateway_event", seq, kind: event, now_ms: now }, signal);
-  if (event === "account.changed" && session.isCurrent(ticket)) {
+  if (["account.changed", "account.needs_reauth", "account.reauthenticated"].includes(event) && session.isCurrent(ticket)) {
     await refreshState(signal);
   }
 }
@@ -440,6 +447,7 @@ async function exchangePairingCode(code, focus = false) {
 function resetConnection() {
   synchronized = false;
   gatewayUnavailable = false;
+  overviewReadFailures = [];
   lastEventId = null;
   lastFrameAt = 0;
   lastStaleRestartAt = 0;
@@ -507,6 +515,9 @@ const ICONS = {
   toggle_account: "M4 9h16v6H4z M8 12h.01",
   switch_profile: "M4 8h15m-4-4 4 4-4 4 M20 16H5m4-4-4 4 4 4",
   save: "M5 4h12l2 2v14H5z M8 4v5h8V4 M8 20v-6h8v6",
+  arrow: "M6 12h12m-5-5 5 5-5 5",
+  budget: "M4 6h16v12H4z M4 10h16 M7 15h3",
+  quota: "M4 17a8 8 0 1 1 16 0H4z M12 14l4-4",
 };
 // Provider marks from Lobe Icons static SVG 1.107.0
 // https://github.com/lobehub/lobe-icons
@@ -579,7 +590,6 @@ const SECTION_DESCRIPTIONS = {
   settings: "Gateway defaults, privacy, and network access.",
 };
 const GROUPS = {
-  overview: [["Upstream quota", ["meter", "alert", "empty"]]],
   providers: [["Providers", ["provider"]], ["Upstream Accounts", ["account", "credential_form", "note"]]],
   routes: [["Route Profiles", ["profile"]], ["Routes", ["route", "empty", "note"]]],
   usage: [["Budget", ["stat", "alert", "note"]], ["Quota Windows", ["meter", "empty"]]],
@@ -763,15 +773,7 @@ function renderEntry(node, row, index) {
   }
   value.hidden = !row.value;
   const detail = node.querySelector(".entry-detail");
-  if (kind === "meter" && view.section === "overview") {
-    if (detail.dataset.provider !== row.detail) {
-      detail.dataset.provider = row.detail;
-      detail.classList.add("provider-detail");
-      detail.replaceChildren(providerMark(row.detail), providerIdentity(row.detail)?.[0] ?? row.detail);
-    }
-  } else if (detail.textContent !== row.detail) {
-    detail.textContent = row.detail;
-  }
+  if (detail.textContent !== row.detail) detail.textContent = row.detail;
   detail.hidden = !row.detail;
   const meter = node.querySelector("meter");
   if (meter) meter.value = 100 - row.percent;
@@ -866,39 +868,171 @@ function renderContent() {
   reconcile(rows, groups, (group) => group.title, renderGroup);
 }
 
-function renderSummary() {
-  const host = $("summary");
-  const overview = view.section === "overview" && view.last_sync_ms > 0;
-  $("overview-status").hidden = !overview;
-  if (overview) {
-    const activeProfile = view.rows.find((row) => row.kind === "stat");
-    const profile = $("overview-profile");
-    if (!profile.firstChild) profile.append(icon("routes"), el("span", null, activeProfile.label), el("strong"));
-    if (profile.lastChild.textContent !== activeProfile.value) {
-      profile.lastChild.textContent = activeProfile.value;
-      animateValue(profile.lastChild);
-    }
-    $("overview-status").dataset.state = synchronized ? "live" : "stale";
-    const status = synchronized ? "Snapshot current" : "Snapshot stale · read-only";
-    if ($("snapshot-status").textContent !== status) $("snapshot-status").textContent = status;
+function updateText(node, text, animate = false) {
+  if (node.textContent === text) return;
+  node.textContent = text;
+  if (animate && node.isConnected) animateValue(node);
+}
+
+const ATTENTION_ICONS = { reauth: "lock", budget: "budget", bottleneck: "quota", setup: "providers" };
+const resetTimeFormat = new Intl.DateTimeFormat(undefined, {
+  timeZone: "UTC", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
+  hourCycle: "h23",
+});
+
+function updateMark(node, provider, glyph) {
+  const id = provider || glyph;
+  if (node.dataset.mark === id) return;
+  node.dataset.mark = id;
+  node.replaceChildren(provider ? providerMark(provider) : icon(glyph));
+}
+
+function renderAttention(node, row) {
+  if (!node) {
+    node = el("li", "attention-row");
+    const heading = el("div", "attention-heading");
+    heading.append(el("strong"), el("span", "first-action", "First action"));
+    const body = el("div", "attention-body");
+    body.append(heading, el("p", "muted"));
+    const link = el("a", "overview-link");
+    link.append(el("span"), icon("arrow"));
+    node.append(el("span", "row-mark"), body, link);
   }
-  const rows = overview ? view.rows.filter((row) => row.kind === "inventory") : [];
-  host.hidden = !rows.length;
-  if (!rows.length) {
-    host.replaceChildren();
+  node.dataset.kind = row.kind;
+  node.dataset.priority = String(row.first);
+  updateMark(node.firstChild, row.provider_id, ATTENTION_ICONS[row.kind]);
+  updateText(node.querySelector("strong"), row.label);
+  updateText(node.querySelector("p"), [row.provider_id && (providerIdentity(row.provider_id)?.[0] ?? row.provider_id),
+    row.detail, row.value, row.status].filter(Boolean).join(" · "), true);
+  const link = node.lastChild;
+  const action = "Open " + SECTION_LABELS[row.destination];
+  link.href = "#" + row.destination;
+  const context = row.detail || row.value;
+  link.setAttribute("aria-label", action + " for " + row.label.toLowerCase() + (context ? ", " + context : ""));
+  updateText(link.firstChild, action);
+  node.querySelector(".first-action").hidden = !row.first || row.kind === "setup";
+  return node;
+}
+
+function renderQuota(node, row) {
+  if (!node) {
+    node = el("li", "quota-line");
+    const identity = el("div", "quota-identity");
+    const name = el("div");
+    name.append(el("strong"), el("span", "muted"));
+    identity.append(el("span", "row-mark"), name);
+    const window = el("div", "quota-window");
+    window.append(el("span"), el("span", "muted"));
+    const meter = document.createElement("meter");
+    meter.max = 10_000;
+    const capacity = el("div", "quota-capacity");
+    capacity.append(meter, el("span", "datum"));
+    node.append(identity, window, el("span", "quota-status"), capacity, el("time", "quota-reset"));
+  }
+  const [identity, window, status, capacity, reset] = node.children;
+  updateMark(identity.firstChild, row.provider_id, "providers");
+  updateText(identity.querySelector("strong"), providerIdentity(row.provider_id)?.[0] ?? (row.provider_id || row.label));
+  const account = row.provider_id ? [row.label, row.detail === "Upstream Account" ? "" : row.detail] : ["", row.detail];
+  updateText(identity.querySelector(".muted"), account.filter(Boolean).join(" · "));
+  updateText(window.firstChild, row.metric);
+  updateText(window.lastChild, row.period);
+  const bottleneck = row.bottleneck ? "Bottleneck · " : "";
+  updateText(status, bottleneck + row.status, true);
+  node.dataset.status = row.status.split(" · ")[0].toLowerCase();
+  node.dataset.bottleneck = String(row.bottleneck);
+  const meter = capacity.firstChild;
+  const known = row.remaining_bps != null;
+  meter.hidden = !known;
+  if (known) {
+    meter.value = meter.max - row.remaining_bps;
+    meter.setAttribute("aria-label", row.metric + " used for " + row.label);
+  }
+  updateText(capacity.lastChild, row.value, true);
+  capacity.hidden = !known;
+  const date = new Date(row.reset_ms);
+  if (row.reset_ms && !Number.isNaN(date.getTime())) {
+    reset.dateTime = date.toISOString();
+    updateText(reset, "Resets " + resetTimeFormat.format(date) + " UTC");
+  } else {
+    reset.removeAttribute("datetime");
+    updateText(reset, "Reset unknown");
+  }
+  return node;
+}
+
+function reconcileOverview(parent, rows, renderRow) {
+  const occurrences = new Map();
+  const items = rows.map((row, index) => {
+    const identity = JSON.stringify([row.kind, row.key ?? ""]);
+    const count = (occurrences.get(identity) ?? 0) + 1;
+    occurrences.set(identity, count);
+    return { row, first: index === 0, key: identity + ":" + count };
+  });
+  const active = document.activeElement;
+  const focused = parent.contains(active);
+  const activeKind = focused ? active.closest(".attention-row")?.dataset.kind : undefined;
+  if (focused) {
+    // Retaining the mounted order keeps a focused link from moving during a refresh.
+    const positions = new Map(Array.from(parent.children, (child, index) => [child.dataset.key, index]));
+    items.sort((a, b) => (positions.get(a.key) ?? Infinity) - (positions.get(b.key) ?? Infinity));
+  }
+  reconcile(parent, items, (item) => item.key, (node, { row, first }) => renderRow(node, { ...row, first }));
+  if (focused && !parent.contains(document.activeElement)) {
+    const links = Array.from(parent.querySelectorAll("a"));
+    const target = links.find((link) => link.closest(".attention-row").dataset.kind === activeKind) ??
+      links.find((link) => link.hash === active.hash) ?? links[0] ?? $("section-title");
+    target.focus();
+  }
+}
+
+function renderOverview() {
+  const overview = view.section === "overview" && view.last_sync_ms > 0;
+  $("overview-status").hidden = $("overview-content").hidden = !overview;
+  if (!overview) {
+    $("attention").replaceChildren();
+    $("quota-rows").replaceChildren();
     return;
   }
-  if (!host.firstChild) host.append(el("dl", "summary"));
-  reconcile(host.firstChild, rows, (row) => row.label, (node, row) => {
-    if (!node) {
-      node = el("div");
-      node.append(el("dt", null, row.label), el("dd", "datum", row.value));
-    } else if (node.lastChild.textContent !== row.value) {
-      node.lastChild.textContent = row.value;
-      animateValue(node.lastChild);
-    }
-    return node;
-  });
+
+  const activeProfile = view.rows.find((row) => row.kind === "stat");
+  const profile = $("overview-profile");
+  if (!profile.firstChild) profile.append(icon("routes"), el("span", null, activeProfile.label), el("strong"));
+  updateText(profile.lastChild, activeProfile.value, true);
+  $("overview-status").dataset.state = synchronized ? "live" : "stale";
+  updateText($("snapshot-status"), synchronized ? "Snapshot current" : "Snapshot stale · read-only");
+  const routes = view.rows.find((row) => row.kind === "inventory" && row.label === "Routes");
+  $("overview-routes").hidden = !routes || overviewReadFailures.includes("Gateway configuration");
+  if (routes) updateText($("overview-routes"), routes.value + (routes.value === "1" ? " Route configured" : " Routes configured"));
+
+  const privacy = view.rows.find((row) => row.kind === "privacy");
+  const partial = overviewReadFailures.length > 0;
+  const retry = $("overview-retry");
+  if (!partial && document.activeElement === retry) $("section-title").focus();
+  $("overview-notice").hidden = !partial && !privacy;
+  retry.hidden = !partial || !session.token;
+  updateText($("overview-read-status"), partial ? overviewReadFailures.join(" and ") + " could not be loaded." : "");
+  updateText($("overview-privacy"), privacy ? privacy.label + " · " + privacy.value : "");
+
+  const attention = view.rows.filter((row) => Object.hasOwn(ATTENTION_ICONS, row.kind) &&
+    (row.kind !== "setup" || !partial));
+  reconcileOverview($("attention"), attention, renderAttention);
+  $("attention").hidden = !attention.length;
+  $("attention-clear").hidden = Boolean(attention.length);
+  updateText($("attention-clear"), synchronized ? "No warnings reported in this snapshot." : "No warnings in the last snapshot.");
+  const setup = attention.some((row) => row.kind === "setup");
+  const title = $("attention-title");
+  const heading = setup ? "Set up this Gateway" : "Needs attention";
+  if (title.lastChild.textContent !== heading) {
+    title.replaceChildren(icon(setup ? "providers" : "offline"), heading);
+  }
+  $("quota-ledger").hidden = setup;
+  const quotas = view.rows.filter((row) => row.kind === "meter");
+  $("quota-columns").hidden = !quotas.length;
+  $("quota-legend").hidden = !quotas.some((row) => row.remaining_bps != null);
+  reconcileOverview($("quota-rows"), quotas, renderQuota);
+  const empty = !quotas.length && view.rows.find((row) => row.kind === "empty");
+  $("quota-empty").hidden = !empty;
+  if (empty) updateText($("quota-empty"), empty.label + ". " + empty.value);
 }
 
 const syncTimeFormat = new Intl.DateTimeFormat(undefined, { timeStyle: "medium" });
@@ -1016,6 +1150,7 @@ function render() {
     if (stamp.textContent !== `Last sync ${sync}`) stamp.textContent = `Last sync ${sync}`;
   }
   $("shell").dataset.mode = dashboard ? "dashboard" : "pairing";
+  $("shell").dataset.section = view.section;
   $("sidebar").hidden = !dashboard;
   $("dashboard-content").hidden = !dashboard;
   const context = dashboard ? gateway : "";
@@ -1032,8 +1167,9 @@ function render() {
     renderNavigation();
   }
   setNotice("banner", errorMessage);
-  renderSummary();
-  if (dashboard) renderContent();
+  renderOverview();
+  $("rows").hidden = !$("overview-content").hidden;
+  if (dashboard && !$("rows").hidden) renderContent();
   renderProviders();
   renderGateway();
 }
@@ -1059,6 +1195,15 @@ async function boot() {
   const link = takePairingLink();
 
   initTheme();
+  $("attention-title").prepend(icon("offline"));
+  $("quota-title").prepend(icon("quota"));
+  $("overview-retry").prepend(icon("retry"));
+  $("overview-retry").addEventListener("click", reconnectNow);
+  $("attention").addEventListener("focusout", () => {
+    queueMicrotask(() => {
+      if (view.section === "overview" && !$("attention").contains(document.activeElement)) renderOverview();
+    });
+  });
   document.querySelector(".skip-link").addEventListener("click", (event) => {
     event.preventDefault();
     $("section-title").focus();

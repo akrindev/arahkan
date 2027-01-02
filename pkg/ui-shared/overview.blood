@@ -1,0 +1,199 @@
+namespace arahkan.ui_shared
+
+priv struct OverviewAccount {
+    pub label: str
+    pub provider_id: str = ""
+}
+
+priv fn overview_accounts(state: DashboardState, snapshot: arahkan.quota.SnapshotV1) -> Map<str, OverviewAccount> {
+    let accounts: Map<str, OverviewAccount> = Map.new()
+    if state.config is .Some(config) {
+        for account in config.accounts {
+            accounts.insert(account.id.clone(), OverviewAccount {
+                label: account.label.clone(), provider_id: account.provider_id.clone(),
+            })
+        }
+    }
+    for account in snapshot.accounts {
+        if account.label.is_empty() && accounts.contains(account.account_id) { continue }
+        accounts.insert(account.account_id.clone(), OverviewAccount {
+            label: account.label.clone(), provider_id: account.provider_id.clone(),
+        })
+    }
+    accounts
+}
+
+priv fn overview_identity(accounts: Map<str, OverviewAccount>, id: str) -> OverviewAccount {
+    if id == "redacted" || id.is_empty() { return OverviewAccount { label: "Upstream Account" } }
+    let identity = accounts.lookup(id) ?? OverviewAccount { label: "" }
+    if identity.label.is_empty() { identity.label = id.clone() }
+    identity
+}
+
+priv fn window_metric(metric: arahkan.quota.Metric) -> str {
+    match metric {
+        .Requests => "Requests"
+        .Tokens => "Tokens"
+        .InputTokens => "Input tokens"
+        .OutputTokens => "Output tokens"
+        .CostUsd => "Cost (USD)"
+        .Credits => "Credits"
+    }
+}
+
+priv fn window_period(window: arahkan.quota.Window) -> str {
+    let period = window.period_sec
+    match window.kind {
+        .BillingCycle => "Billing cycle"
+        .Balance => "Balance"
+        kind => {
+            let type = if kind == .Fixed { "Fixed" } else { "Rolling" }
+            if period == 0 { return type }
+            if period % 86_400 == 0 { return "$type · ${period / 86_400}d" }
+            if period % 3_600 == 0 { return "$type · ${period / 3_600}h" }
+            if period % 60 == 0 { return "$type · ${period / 60}m" }
+            "$type · ${period}s"
+        }
+    }
+}
+
+priv fn window_redacted(window: arahkan.quota.Window, privacy: bool) -> bool {
+    privacy && (window.metric == .CostUsd || window.metric == .Credits)
+}
+
+priv fn remaining_text(bps: u32) -> str {
+    let whole = bps / 100
+    let fraction = bps % 100
+    if fraction == 0 { return "${whole}% remaining" }
+    if fraction % 10 == 0 { return "$whole.${fraction / 10}% remaining" }
+    if fraction < 10 { return "$whole.0${fraction}% remaining" }
+    "$whole.${fraction}% remaining"
+}
+
+priv fn quota_row(window: arahkan.quota.Window, account: OverviewAccount, privacy: bool) -> ViewRow {
+    let redacted = window_redacted(window, privacy)
+    let observed = window.confidence != .Unknown
+    let remaining_bps = std.num.min(window.remaining_bps, arahkan.quota.BPS_SCALE)
+    let metric = window_metric(window.metric)
+    let period = window_period(window)
+    let status = if redacted { "Redacted" } else {
+        match window.confidence {
+            .Exact => "Measured"
+            .Estimated => "Estimated"
+            .Stale => "Stale"
+            .Unknown => "No observations"
+        }
+    }
+    let provider = if privacy { "" } else { window.provider_id.clone() }
+    let scope = if window.scope == .Account {
+        "Upstream Account"
+    } else if privacy {
+        "Target redacted"
+    } else if window.target_model.is_empty() {
+        "Target"
+    } else {
+        window.target_model.clone()
+    }
+    let key_parts: Vec<str> = [
+        window.account_id.clone(), "${window.scope}", window.target_model.clone(), metric.clone(),
+        period.clone(), "${window.period_sec}",
+    ]
+    ViewRow {
+        kind: "meter", key: if privacy { "" } else { std.json.encode(key_parts) },
+        label: account.label.clone(), provider_id: provider, status, detail: scope,
+        period,
+        value: if redacted || !observed { "" } else { remaining_text(remaining_bps) },
+        remaining_bps: if redacted || !observed { .None } else { .Some(remaining_bps) },
+        percent: if redacted || !observed { 0 } else { (remaining_bps + 50) / 100 },
+        tabular: true, reset_ms: if window.resets_at_ms == 0 { .None } else { .Some(window.resets_at_ms) },
+        metric, bottleneck: window.is_bottleneck && observed,
+    }
+}
+
+priv fn overview_rows(state: DashboardState) -> Vec<ViewRow> {
+    let rows: Vec<ViewRow> = [ViewRow {
+        kind: "stat", label: "Active Route Profile",
+        value: if state.active_profile.is_empty() { "Unavailable" } else { state.active_profile.clone() },
+    }]
+    let config_privacy = if state.config is .Some(config) {
+        rows.push(row("inventory", "Providers", "${config.providers.len()}"))
+        rows.push(row("inventory", "Upstream Accounts", "${config.accounts.len()}"))
+        rows.push(row("inventory", "Routes", "${config.routes.len()}"))
+        config.gateway.privacy_mode
+    } else { false }
+    let .Some(snapshot) = state.snapshot else {
+        rows.push(row("empty", "Quota unavailable", "Reconnect to the Gateway to load its quota snapshot."))
+        return rows
+    }
+    let privacy = config_privacy || snapshot.privacy_redacted
+    if privacy {
+        rows.push(row("privacy", "Privacy Mode", "Account and Provider identities and monetary values are redacted."))
+    }
+    let accounts = if privacy { Map.new<str, OverviewAccount>() } else { overview_accounts(state, snapshot) }
+    let reauth_accounts: Set<str> = Set.new()
+    for notice in snapshot.needs_reauth {
+        let id = if privacy { "" } else { notice.account_id.clone() }
+        if !id.is_empty() && id != "redacted" { let _ = reauth_accounts.insert(id.clone()) }
+        let account = overview_identity(accounts, id)
+        rows.push(ViewRow {
+            kind: "reauth", key: id, label: "Reauthentication required",
+            value: if privacy || notice.label.is_empty() { account.label.clone() } else { notice.label.clone() },
+            provider_id: account.provider_id.clone(), destination: "providers",
+        })
+    }
+    for cap in [true, false] {
+        for warning in snapshot.budget_warnings {
+            if warning.hard_capped != cap { continue }
+            let id = if privacy { "" } else { warning.account_id.clone() }
+            let account = overview_identity(accounts, id)
+            let scope = if warning.scope == "global" { "Gateway monthly budget" } else { account.label.clone() }
+            let usage = if privacy { "Budget values redacted" } else { "${warning.used_pct}% used" }
+            rows.push(ViewRow {
+                kind: "budget", key: if warning.scope == "global" { "global" } else { "account:$id" },
+                label: if cap { "Budget capped" } else { "Budget warning" },
+                value: "$scope · $usage", provider_id: account.provider_id.clone(), destination: "usage",
+            })
+        }
+    }
+
+    let tightest: Option<arahkan.quota.Window> = .None
+    let quota: Vec<ViewRow> = []
+    for window in snapshot.windows {
+        let redacted = window_redacted(window, privacy)
+        if window.is_bottleneck && !redacted && window.confidence != .Unknown {
+            if tightest.is_none() || window.remaining_bps < (tightest ?? window).remaining_bps {
+                tightest = .Some(window.clone())
+            }
+        }
+        let id = if privacy { "" } else { window.account_id.clone() }
+        let entry = quota_row(window, overview_identity(accounts, id), privacy)
+        if reauth_accounts.contains(id) {
+            entry.status = "Reauthentication required · ${entry.status}"
+        }
+        quota.push(move entry)
+    }
+    if tightest is .Some(window) {
+        let id = if privacy { "" } else { window.account_id.clone() }
+        let limit = quota_row(window, overview_identity(accounts, id), privacy)
+        rows.push(ViewRow {
+            kind: "bottleneck", key: limit.key.clone(), label: "Bottleneck Quota Window",
+            value: limit.value.clone(), detail: "${limit.label} · ${limit.metric}",
+            provider_id: limit.provider_id.clone(), status: limit.status.clone(),
+            destination: "usage",
+        })
+    }
+    if state.config is .Some(config) {
+        if config.accounts.is_empty() && snapshot.accounts.is_empty() && snapshot.needs_reauth.is_empty() && snapshot.windows.is_empty() {
+            rows.push(ViewRow {
+                kind: "setup", key: "first-account", label: "Configure your first Upstream Account",
+                value: "Add an Upstream Account in the Gateway configuration to start routing.", destination: "providers",
+            })
+            return rows
+        }
+    }
+    for entry in quota { rows.push(entry.clone()) }
+    if quota.is_empty() {
+        rows.push(row("empty", "No quota observations yet", "Quota appears when a Provider reports a limit."))
+    }
+    rows
+}
