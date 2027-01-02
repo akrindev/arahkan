@@ -871,3 +871,54 @@ test "Dashboard Overview directs a configured Gateway with no observations to Ac
     assert access_step[0].destination == "access"
     assert access_view.rows.any { row => row.kind == "meter" }
 }
+
+test "DashboardView exposes unified provider_identities across subscription, API-key, custom, and redacted states" {
+    let config = sample_config()
+    config.providers = [
+        arahkan.domain.MaskedProviderView {
+            id: "codex", dialect: "openai_responses", base_url: "https://chatgpt.com/backend-api/codex/responses",
+            auth_kind: "bearer", default_tier: "subscription", has_oauth: true,
+        },
+        arahkan.domain.MaskedProviderView {
+            id: "openai", dialect: "openai_chat", base_url: "https://api.openai.com",
+            auth_kind: "bearer", default_tier: "pay-as-you-go",
+        },
+        arahkan.domain.MaskedProviderView {
+            id: "claude-code", dialect: "anthropic_messages", base_url: "https://api.anthropic.com",
+            auth_kind: "bearer", default_tier: "subscription", has_oauth: true,
+        },
+        arahkan.domain.MaskedProviderView {
+            id: "anthropic", dialect: "anthropic_messages", base_url: "https://api.anthropic.com",
+            auth_kind: "x_api_key", default_tier: "pay-as-you-go",
+        },
+        arahkan.domain.MaskedProviderView {
+            id: "internal-vllm", dialect: "openai_chat", base_url: "https://llm.internal.example/v1",
+            auth_kind: "bearer", default_tier: "local",
+        },
+    ]
+    let state = DashboardState.new()
+    update(mut state, .ConnectionChanged(.Connected, 1000))
+    update(mut state, .ConfigReceived(config.clone(), 1000))
+    update(mut state, .SelectSection(.Providers))
+    let view = render(state, 1200)
+
+    let .Some(codex) = view.provider_identity("codex") else { assert false; return }
+    let .Some(openai) = view.provider_identity("openai") else { assert false; return }
+    let .Some(claude_code) = view.provider_identity("claude-code") else { assert false; return }
+    let .Some(anthropic) = view.provider_identity("anthropic") else { assert false; return }
+    let .Some(vllm) = view.provider_identity("internal-vllm") else { assert false; return }
+    assert codex.mark_id == "codex" && codex.display_name == "Codex"
+    assert openai.mark_id == "openai" && openai.display_name == "OpenAI"
+    assert claude_code.mark_id == "claude" && claude_code.display_name == "Claude Code"
+    assert anthropic.mark_id == "anthropic" && anthropic.display_name == "Anthropic"
+    assert vllm.mark_kind is .Monogram && vllm.monogram == "IV"
+
+    config.seq = 8
+    config.gateway.privacy_mode = true
+    update(mut state, .ConfigReceived(move config, 2000))
+    let redacted = render(state, 1200)
+    assert redacted.provider_identity("codex").is_none()
+    assert redacted.provider_identity("internal-vllm").is_none()
+    let .Some(masked) = redacted.provider_identity("redacted") else { assert false; return }
+    assert masked.mark_kind is .Redacted && masked.mark_id.is_empty() && masked.monogram.is_empty()
+}
