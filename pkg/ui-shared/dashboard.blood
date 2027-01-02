@@ -140,6 +140,9 @@ pub fn update(mut state: DashboardState, move msg: DashboardMsg) {
             if state.snapshot is .Some(current) {
                 if snapshot.seq < current.seq { return }
             }
+            if state.config is .Some(config) {
+                if config.gateway.privacy_mode && !snapshot.privacy_redacted && snapshot.seq <= config.seq { return }
+            }
             state.seq = std.num.max(state.seq, snapshot.seq)
             if snapshot.seq >= state.profile_seq {
                 state.active_profile = snapshot.active_profile.clone()
@@ -155,6 +158,11 @@ pub fn update(mut state: DashboardState, move msg: DashboardMsg) {
                 if config.seq < current.seq { return }
             }
             state.seq = std.num.max(state.seq, config.seq)
+            if config.gateway.privacy_mode {
+                if state.snapshot is .Some(snapshot) {
+                    if !snapshot.privacy_redacted && snapshot.seq <= config.seq { state.snapshot = .None }
+                }
+            }
             state.config = .Some(move config)
             state.last_sync_ms = now_ms
         }
@@ -205,9 +213,8 @@ pub fn update(mut state: DashboardState, move msg: DashboardMsg) {
             // The one settings write a pairing session may perform; the
             // Gateway rejects every other config field from a session.
             if state.read_only() { return }
-            if state.config is .Some(config) {
-                if config.gateway.privacy_mode { return }
-            }
+            let .Some(config) = state.config else { return }
+            if config.gateway.privacy_mode { return }
             state.pending.push(GatewayCommand {
                 kind: "enable_privacy_mode", method: "PUT", path: "/api/v1/config",
                 body: std.json.encode(arahkan.domain.ConfigPatchRequest {
@@ -215,7 +222,11 @@ pub fn update(mut state: DashboardState, move msg: DashboardMsg) {
                 }),
             })
         }
-        .SetGatewayOrigin(origin) => state.gateway_origin = origin
+        .SetGatewayOrigin(origin) => {
+            clear_session(mut state)
+            state.pending.clear()
+            state.gateway_origin = origin
+        }
         .StartSession => {
             clear_session(mut state)
             state.pending.clear()
@@ -573,19 +584,20 @@ priv fn settings_rows(state: DashboardState) -> Vec<ViewRow> {
     let rows: Vec<ViewRow> = []
     if state.config is .Some(config) {
         let gateway = config.gateway
-        rows.push(row("stat", "Gateway bind", "${gateway.host}:${gateway.port}"))
-        rows.push(row("stat", "Default Route Profile", gateway.default_profile))
         rows.push(ViewRow {
-            kind: "stat", label: "Privacy Mode",
+            kind: "privacy", label: "Privacy Mode",
             value: if gateway.privacy_mode { "On" } else { "Off" },
             detail: if gateway.privacy_mode {
-                "Turning Privacy Mode off requires an admin bearer token."
+                "The Gateway masks identifiers and sensitive usage data. Turning Privacy Mode off requires an admin bearer token."
             } else {
-                "Enabling Privacy Mode hides identifiers on every surface."
+                "This pairing session can enable Privacy Mode to mask identifiers and sensitive usage data."
             },
             action: if gateway.privacy_mode { "" } else { "enable_privacy_mode" },
             enabled: !state.read_only() && !gateway.privacy_mode,
         })
+        let bind = if gateway.privacy_mode { "Redacted" } else { "${gateway.host}:${gateway.port}" }
+        rows.push(row("stat", "Gateway bind", bind))
+        rows.push(row("stat", "Default Route Profile", gateway.default_profile))
         rows.push(ViewRow {
             kind: "stat", label: "Raw retention", value: "${gateway.raw_retention_days} days",
             tabular: true,
@@ -600,9 +612,12 @@ priv fn settings_rows(state: DashboardState) -> Vec<ViewRow> {
             "stat", "Private Network Access",
             if gateway.allow_private_network { "Enabled" } else { "Disabled" },
         ))
-        rows.push(admin_note("Gateway settings editing requires an admin bearer token, except enabling Privacy Mode, which this pairing session may do."))
+        rows.push(admin_note("Changes to these settings require an admin bearer token."))
     } else {
-        rows.push(row("empty", "Settings not loaded", "Connect to a Gateway to load settings."))
+        rows.push(ViewRow {
+            kind: "privacy", label: "Privacy Mode", value: "Unknown",
+            detail: "Retry the connection to load the Gateway’s Privacy Mode status.",
+        })
     }
     rows
 }
@@ -613,7 +628,7 @@ priv fn settings_rows(state: DashboardState) -> Vec<ViewRow> {
 priv fn gateway_panel_rows(state: DashboardState) -> Vec<ViewRow> {
     [
         ViewRow {
-            kind: "stat", label: "Gateway",
+            kind: "stat", label: "Control Plane origin",
             value: if state.gateway_origin.is_empty() { "Same origin" } else { state.gateway_origin.clone() },
         },
         ViewRow { kind: "stat", label: "Connection", value: state.connection.id() },
