@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   describeRouteActivity,
+  indexRouteChoices,
   SessionCustody,
   SseConnection,
   classifyAccountToggleResponse,
@@ -40,6 +41,27 @@ test("Route graph allows paid flow only while the configured branch is observed 
     assert.equal(describeRouteActivity({ ...route, spillover_activity: activity }).spillover, activity);
   }
   assert.equal(describeRouteActivity({ ...route, allow_paid_spillover: false, spillover_activity: "active" }).spillover, "blocked");
+});
+
+test("Route detail fragments stay opaque and preserve selection through configuration reordering", () => {
+  const first = { name: "private-alpha", strategy: "weighted", targets: [{ weight: 3 }] };
+  const second = { name: "private-beta", strategy: "priority-fallback", targets: [{ weight: 1 }] };
+  const config = { loaded: true, redacted: false, chains: [first, second] };
+  const initial = indexRouteChoices(null, config);
+  assert.deepEqual(initial.choices.map(({ key }) => key), ["#routes/@1", "#routes/@2"]);
+  const changed = indexRouteChoices(initial, { ...config, chains: [second, first] });
+  assert.deepEqual(changed.choices.map(({ key }) => key), ["#routes/@2", "#routes/@1"]);
+
+  const maskedWait = indexRouteChoices(changed, { loaded: false, redacted: true, chains: [] });
+  assert.ok(!JSON.stringify(maskedWait).includes("private-"));
+  const beta = { ...second, name: "Redacted Route 1" };
+  const alpha = { ...first, name: "Redacted Route 2" };
+  const masked = { ...config, redacted: true, chains: [beta, alpha] };
+  const hidden = indexRouteChoices(maskedWait, masked);
+  assert.deepEqual(hidden.choices.map(({ key }) => key), ["#routes/@2", "#routes/@1"]);
+  assert.deepEqual(indexRouteChoices(hidden, masked), hidden);
+  const shortened = indexRouteChoices(hidden, { ...masked, chains: [alpha] });
+  assert.deepEqual(shortened.choices, [{ name: "", key: "#routes/@3" }]);
 });
 
 test("A pairing link restores only a known Dashboard destination", () => {

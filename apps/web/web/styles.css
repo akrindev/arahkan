@@ -310,6 +310,7 @@ code { color: var(--text); background: var(--elevated); padding: 2px 4px; border
   isolation: isolate;
 }
 .route-lines { position: absolute; inset: 0; z-index: -1; inline-size: 100%; block-size: 100%; fill: none; pointer-events: none; }
+.route-announcement { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); }
 .route-line { stroke: var(--control); stroke-width: var(--route-width, 1.5px); }
 .route-arrow { stroke: var(--control); stroke-width: 1.5px; }
 .route-pulse { display: none; opacity: 0; stroke: var(--accent); stroke-width: var(--route-width, 2px); stroke-linecap: round; stroke-dasharray: 7 93; }

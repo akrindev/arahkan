@@ -79,6 +79,30 @@ export function describeRouteActivity(route, { stale = false, redacted = false }
   return { targets, spillover };
 }
 
+// Detail fragments contain opaque numbers. Across masked refreshes a changed
+// chain list invalidates old choices because the Gateway supplies no masked IDs.
+export function indexRouteChoices(current, { loaded, redacted, chains }) {
+  if (!loaded) {
+    return current && redacted && !current.redacted
+      ? { ...current, choices: current.choices.map(({ key }) => ({ key, name: "" })) }
+      : current;
+  }
+  const previous = current?.choices ?? [];
+  const shape = JSON.stringify(chains.map(({ strategy, targets, allow_paid_spillover }) =>
+    [strategy, targets.map(({ weight }) => weight), allow_paid_spillover]));
+  const privacyChanged = current && current.redacted !== redacted;
+  const samePositions = (privacyChanged || redacted) && current?.shape === shape;
+  const names = !redacted && !privacyChanged
+    ? new Map(previous.map(({ name, key }) => [name, key]))
+    : new Map();
+  let next = current?.next ?? 1;
+  const choices = chains.map(({ name }, index) => ({
+    name: redacted ? "" : name,
+    key: (samePositions ? previous[index]?.key : names.get(name)) ?? `#routes/@${next++}`,
+  }));
+  return { choices, redacted, shape, next };
+}
+
 export function parseRowAction(action) {
   if (typeof action !== "string") return null;
   if (action === "lock" || action === "sign_out" || action === "enable_privacy_mode") {

@@ -3,6 +3,8 @@ namespace arahkan.ui_shared
 @derive(Eq, Show, std.Json)
 pub struct RouteChainTarget {
     pub account: str
+    @std.Json(omit_empty)
+    pub account_id: str = ""
     pub model: str
     pub provider: str = ""
     pub weight: u32 = 1
@@ -22,6 +24,7 @@ pub struct RoutesView {
     pub loaded: bool = false
     pub redacted: bool = false
     pub active_profile: str = ""
+    pub available_profiles: Vec<str> = []
     pub default_profile: str = ""
     pub chains: Vec<RouteChain> = []
 }
@@ -29,6 +32,7 @@ pub struct RoutesView {
 priv fn routes_view(state: DashboardState) -> RoutesView {
     let result = RoutesView {
         active_profile: state.active_profile.clone(),
+        available_profiles: state.available_profiles.clone(),
         redacted: usage_privacy_active(state),
     }
     let .Some(config) = state.config else { return result }
@@ -49,6 +53,7 @@ priv fn routes_view(state: DashboardState) -> RoutesView {
                 weight: target.weight,
             }
             if !result.redacted {
+                entry.account_id = target.account_id.clone()
                 for account in config.accounts {
                     if account.id == target.account_id {
                         entry.account = if account.label.is_empty() { account.id.clone() } else { account.label.clone() }

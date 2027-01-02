@@ -11,6 +11,7 @@ import {
   computeElapsedWindowPct,
   describeRouteActivity,
   formatResetInfo,
+  indexRouteChoices,
   isAllowedGatewayOrigin,
   mergeReadFailures,
   parseRowAction,
@@ -63,6 +64,7 @@ let focusAfterPairing = false;
 let privacyPending = false;
 let pendingProfile = false;
 let profileDraft = "";
+let routeChoices;
 let updateRouteGraph;
 const pendingAccountToggles = new Map();
 const accountErrors = new Map();
@@ -736,6 +738,7 @@ function resetPairing(status) {
   privacyPending = false;
   pendingProfile = false;
   profileDraft = "";
+  routeChoices = undefined;
   pendingAccountToggles.clear();
   accountErrors.clear();
   expandedAccounts.clear();
@@ -1762,8 +1765,10 @@ export function createRouteGraph(container) {
   const gateway = routeNode("div", "route-gateway-node", brand, "Arahkan", "");
   const targets = el("ol", "route-targets");
   targets.setAttribute("aria-label", "Targets, Tier Pools, and paid spillover");
+  const announcement = el("p", "route-announcement");
+  announcement.setAttribute("role", "status");
   container.classList.add("route-graph");
-  container.replaceChildren(lines, client, gateway, targets);
+  container.replaceChildren(lines, client, gateway, targets, announcement);
   let branches = [];
   let previous;
   const compact = matchMedia("(max-width: 790px)");
@@ -1776,12 +1781,13 @@ export function createRouteGraph(container) {
       return { x: rect.left - origin.left + rect.width * horizontal, y: rect.top - origin.top + rect.height * vertical };
     };
     const mobile = compact.matches;
+    const serving = branches.filter((branch) => branch.serving).map((branch) => branch.key);
     const input = {
-      key: "input",
+      key: `input:${JSON.stringify(serving)}`,
       start: mobile ? point(client, .5, 1) : point(client, 1, .5),
       end: mobile ? point(gateway, .5, 0) : point(gateway, 0, .5),
       vertical: mobile,
-      serving: branches.some((branch) => branch.serving),
+      serving: serving.length > 0,
     };
     const paths = branches.map((branch, index) => {
       const end = point(targets.children[index], 0, .5);
@@ -1810,6 +1816,7 @@ export function createRouteGraph(container) {
       targets.replaceChildren();
       lines.replaceChildren();
       updateText(gateway.querySelector("small"), "");
+      updateText(announcement, "");
       return;
     }
     updateText(gateway.querySelector("small"), route.name);
@@ -1817,6 +1824,7 @@ export function createRouteGraph(container) {
     const weighted = route.strategy === "weighted";
     const priority = route.strategy === "priority-fallback";
     const largest = route.targets.reduce((max, target) => Math.max(max, target.weight), 1);
+    const reports = [];
     const cards = route.targets.map((target, index) => {
       const statusId = activity.targets[index];
       const serving = statusId === "serving";
@@ -1824,8 +1832,10 @@ export function createRouteGraph(container) {
       const title = target.provider
         ? providerIdentity(target.provider)?.[0] ?? target.provider
         : "Target";
-      const account = target.account === "Redacted Upstream Account"
-        ? target.account : `Upstream Account · ${target.account}`;
+      const ambiguous = !redacted && route.targets.some((other) => other.provider === target.provider
+        && other.account === target.account && other.account_id !== target.account_id);
+      const account = redacted ? target.account
+        : `Upstream Account · ${target.account}${ambiguous ? ` (${target.account_id})` : ""}`;
       const node = routeNode("li", "", mark, title, account);
       const copy = node.lastElementChild;
       copy.append(el("span", "route-model", target.model));
@@ -1834,11 +1844,16 @@ export function createRouteGraph(container) {
       if (weighted) status.append(el("span", null, `Weight ${target.weight}`));
       const label = el("span", null, ROUTE_TARGET_STATUS[statusId]);
       label.dataset.tone = serving ? "serving" : ["cooldown", "reauth", "stale"].includes(statusId) ? "stopped" : "";
+      if (["serving", "cooldown", "reauth", "stale"].includes(statusId)) {
+        reports.push(`${ROUTE_TARGET_STATUS[statusId]} for ${target.model} on ${target.account}`);
+      }
       status.append(label);
       node.append(status);
-      return { node, key: `target-${index}`, serving, width: weighted ? 1.5 + 3 * (target.weight / largest) : 1.5 };
+      const key = JSON.stringify([route.name, index, target.account_id, target.model]);
+      return { node, key, serving, width: weighted ? 1.5 + 3 * (target.weight / largest) : 1.5 };
     });
-    if (route.tier_pools.length || !route.targets.length) {
+    const configuredPools = route.tier_pools.length > 0 || !route.targets.length;
+    if (configuredPools) {
       const pools = redacted ? "Hidden in Privacy Mode" : route.tier_pools.join(", ") || "None configured";
       const node = routeNode("li", "", icon("providers"), "Configured Tier Pools", pools);
       node.append(el("span", "route-node-status", "Membership resolved by the Gateway"));
@@ -1846,16 +1861,20 @@ export function createRouteGraph(container) {
     }
     const allowed = activity.spillover !== "blocked";
     const serving = activity.spillover === "active";
-    const paid = routeNode("li", "route-paid-node", icon("routes"), "Paid spillover",
-      allowed ? "Allowed by configuration" : "Blocked by configuration");
-    if (allowed) {
+    const policy = configuredPools ? (allowed ? "Allowed by configuration" : "Blocked by configuration")
+      : "No Tier Pools configured for this Route";
+    const paid = routeNode("li", "route-paid-node", icon("routes"), "Paid spillover", policy);
+    if (allowed && (configuredPools || activity.spillover !== "unavailable")) {
       const paidStatus = el("span", "route-node-status", SPILLOVER_STATUS[activity.spillover]);
       paidStatus.dataset.tone = serving ? "serving" : "";
       paid.append(paidStatus);
+      if (activity.spillover !== "unavailable") reports.push(`Paid spillover · ${SPILLOVER_STATUS[activity.spillover]}`);
     }
-    cards.push({ node: paid, key: "paid", serving, paid: true });
+    cards.push({ node: paid, key: `paid:${route.name}`, serving, paid: true });
     targets.replaceChildren(...cards.map((card) => card.node));
     branches = cards;
+    updateText(announcement, reports.length ? reports.join(". ")
+      : announcement.textContent ? "No current Route activity is reported." : "");
     draw();
   };
 }
@@ -1864,23 +1883,24 @@ function renderRouteProfile(routes) {
   const active = routes.active_profile;
   const select = $("route-profile-select");
   const button = $("route-profile-submit");
-  const profiles = view.rows.filter((row) => row.kind === "profile");
+  const profiles = routes.available_profiles;
   updateText($("route-active-profile"), active || "Awaiting Gateway");
   updateText($("route-profile-lifetime"), routes.default_profile
     ? `Applies at runtime. The Gateway returns to ${routes.default_profile} after restart.`
     : "Applies at runtime. The Gateway returns to its default after restart.");
-  if (profileDraft && !profiles.some((profile) => profile.label === profileDraft)) profileDraft = "";
-  reconcile(select, profiles, (profile) => profile.label, (node, profile) => {
+  if (profileDraft && !profiles.includes(profileDraft)) profileDraft = "";
+  reconcile(select, profiles, (profile) => profile, (node, profile) => {
     if (node) return node;
-    const option = el("option", null, profile.label);
-    option.value = profile.label;
+    const option = el("option", null, profile);
+    option.value = profile;
     return option;
   });
-  select.value = profileDraft || active;
+  const choice = profileDraft || active;
+  if (select.value !== choice) select.value = choice;
   if (select.selectedIndex === -1 && profiles.length) select.selectedIndex = 0;
   $("route-profile-form").hidden = !profiles.length;
-  button.setAttribute("aria-disabled", String(pendingProfile || !synchronized || readFailures.profile
-    || !profiles.some((profile) => profile.label === select.value && profile.enabled)));
+  button.setAttribute("aria-disabled", String(pendingProfile || view.read_only || !synchronized || readFailures.profile
+    || select.value === active || !profiles.includes(select.value)));
   button.setAttribute("aria-busy", String(pendingProfile));
   updateText(button.lastElementChild, pendingProfile ? "Applying…" : "Apply");
 }
@@ -1904,29 +1924,26 @@ function renderRoutesSection() {
   updateText($("routes-notice-text"), unavailable.length ? `Could not refresh ${unavailable.join(" or ")} from the Gateway.` : "");
 
   let fragment = location.hash;
-  const maskedFragment = /^#routes\/@([1-9]\d*)$/.exec(fragment);
-  if (routes.redacted && fragment.startsWith("#routes/") && !maskedFragment) {
-    const previous = Array.from(select.options).findIndex((option) => option.value === fragment);
-    fragment = previous < 0 ? "#routes" : `#routes/@${previous + 1}`;
+  if (fragment.startsWith("#routes/") && !/^#routes\/@[1-9]\d*$/.test(fragment)) {
+    fragment = "#routes";
     history.replaceState(null, "", fragment);
   }
-  const options = routes.chains.map((route, index) => ({
-    route, key: `#routes/${routes.redacted ? `@${index + 1}` : encodeURIComponent(route.name)}`,
+  routeChoices = indexRouteChoices(routeChoices, routes);
+  const options = (routeChoices?.choices ?? []).map(({ key, name }, index) => ({
+    key, name: routes.redacted ? `Redacted Route ${index + 1}` : name, route: routes.chains[index],
   }));
-  reconcile(select, options, (option) => option.key, (node, { route, key }) => {
+  reconcile(select, options, (option) => option.key, (node, { name, key }) => {
     if (!node) node = el("option");
-    updateText(node, route.name);
-    node.value = key;
+    updateText(node, name);
+    if (node.value !== key) node.value = key;
     return node;
   });
-  const selected = !routes.redacted && maskedFragment
-    ? options[Number(maskedFragment[1]) - 1]
-    : fragment.startsWith("#routes/") ? options.find((option) => option.key === fragment) : options[0];
+  const selected = fragment.startsWith("#routes/") ? options.find((option) => option.key === fragment) : options[0];
   const route = selected?.route;
-  if (selected && (fragment === "#routes" || (!routes.redacted && maskedFragment))) {
+  if (route && fragment === "#routes") {
     history.replaceState(null, "", selected.key);
   }
-  select.value = selected?.key ?? "";
+  if (select.value !== (selected?.key ?? "")) select.value = selected?.key ?? "";
   $("route-picker").hidden = !options.length;
   $("route-detail").hidden = !route;
   $("route-empty").hidden = Boolean(route);
@@ -1937,7 +1954,7 @@ function renderRoutesSection() {
     updateText($("route-strategy-description"), "");
     updateText($("route-empty"), !routes.loaded
       ? (readFailures.config ? "Retry reads to load the Route configuration." : "Waiting for Route configuration.")
-      : options.length ? "This Route is unavailable. Choose another Route."
+      : options.length ? "This Route detail is unavailable. Choose a Route to open the current configuration."
       : "No Routes configured. Add a [[routes]] entry in arahkan.toml and restart the Gateway.");
     return;
   }

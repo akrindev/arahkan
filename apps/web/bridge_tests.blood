@@ -26,19 +26,21 @@ test "Web Routes offer Gateway profiles and wait for confirmation before changin
     let connected = handle_push(r#"{"event":{"type":"connection","state":"connected","now_ms":1000}}"#)
     let selected = handle_push("{\"state\":${extract_state(connected)},\"event\":{\"type\":\"select_section\",\"id\":\"routes\"}}")
     let before = std.json.Cursor.new(std.bytes.of_str(selected)).field("view")?.decode<arahkan.ui_shared.DashboardView>()?
-    assert !before.rows.any { entry => entry.kind == "profile" }
+    assert before.rows.is_empty()
+    assert (before.routes ?? arahkan.ui_shared.RoutesView {}).available_profiles.is_empty()
     let unknown = handle_push("{\"state\":${extract_state(selected)},\"event\":{\"type\":\"switch_profile\",\"profile\":\"fastest\"}}")
     assert handle_drain("{\"state\":${extract_state(unknown)}}").contains("\"commands\":[]")
     let options = handle_push("{\"state\":${extract_state(selected)},\"event\":{\"type\":\"profile\",\"profile_response\":{\"seq\":8,\"active_profile\":\"balanced\",\"available_profiles\":[\"balanced\",\"fastest\"]}}}")
     let requested = handle_push("{\"state\":${extract_state(options)},\"event\":{\"type\":\"switch_profile\",\"profile\":\"fastest\"}}")
     let pending = std.json.Cursor.new(std.bytes.of_str(requested)).field("view")?.decode<arahkan.ui_shared.DashboardView>()?
-    assert pending.rows.any { entry => entry.kind == "profile" && entry.label == "balanced" && entry.value == "Active" }
+    assert (pending.routes ?? arahkan.ui_shared.RoutesView {}).active_profile == "balanced"
     let drained = handle_drain("{\"state\":${extract_state(requested)}}")
     assert drained.contains("/api/v1/profile")
     let confirmed = handle_push("{\"state\":${extract_state(drained)},\"event\":{\"type\":\"profile\",\"profile_response\":{\"seq\":9,\"active_profile\":\"fastest\",\"available_profiles\":[\"balanced\",\"fastest\"]}}}")
     let after = std.json.Cursor.new(std.bytes.of_str(confirmed)).field("view")?.decode<arahkan.ui_shared.DashboardView>()?
-    assert after.rows.any { entry => entry.kind == "profile" && entry.label == "fastest" && entry.value == "Active" }
-    assert !after.rows.any { entry => entry.kind == "profile" && entry.label == "free-first" }
+    let profiles = after.routes ?? arahkan.ui_shared.RoutesView {}
+    assert profiles.active_profile == "fastest"
+    assert profiles.available_profiles == ["balanced", "fastest"]
 }
 
 test "Web bridge rejects malformed input without trapping" {
@@ -72,6 +74,7 @@ test "Web Route chain shows configured order, weights, Tier Pools and a redacted
     assert routes.default_profile == "balanced"
     assert routes.chains[0].targets.map { target => target.model.clone() } == ["primary-model", "alternate-model", "fallback-model"]
     assert routes.chains[1].targets[0].account == "Private Account"
+    assert routes.chains[1].targets[0].account_id == "private-account"
     assert routes.chains[1].targets[0].provider == "private-provider"
     assert routes.chains[1].targets[0].weight == 70
     assert routes.chains[2].tier_pools == ["private-pool"]
@@ -85,6 +88,7 @@ test "Web Route chain shows configured order, weights, Tier Pools and a redacted
     assert hidden.chains[0].name == "Redacted Route 1"
     assert hidden.chains[1].name == "Redacted Route 2"
     assert hidden.chains[1].targets[0].account == "Redacted Upstream Account"
+    assert hidden.chains[1].targets[0].account_id.is_empty()
     assert hidden.chains[1].targets[0].provider.is_empty()
     assert hidden.chains[1].targets[0].model == "Redacted model"
     assert hidden.chains[2].tier_pools.is_empty()

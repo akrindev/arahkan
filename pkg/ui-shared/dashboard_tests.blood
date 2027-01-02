@@ -136,9 +136,6 @@ test "Dashboard discards out-of-order events and goes stale read-only after 35 s
 
 test "Dashboard commands switch profile, toggle account, and submit write-only credentials" {
     let state = connected_state()
-    update(mut state, .ProfileReceived(arahkan.domain.ProfileResponse {
-        seq: 7, active_profile: "balanced", available_profiles: ["balanced", "free-first"],
-    }))
     update(mut state, .SwitchProfile("free-first"))
     update(mut state, .ToggleAccount("alice", false))
     let .Some(credential) = submit_credential(state, "alice", "sk-live-secret") else {
