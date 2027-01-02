@@ -80,6 +80,15 @@
             <label><input type="radio" name="theme" value="dark"> Dark</label>
           </fieldset>
         </section>
+        <div id="providers-content" class="section-stack" hidden>
+          <div id="providers-notice" class="overview-notice panel" hidden>
+            <p id="providers-notice-text" role="status"></p>
+            <button type="button" id="providers-retry" hidden>Retry reads</button>
+          </div>
+          <p id="providers-alert" class="banner" role="alert" hidden></p>
+          <div id="provider-groups" class="section-stack"></div>
+          <p id="providers-admin-note" class="providers-note panel muted" hidden></p>
+        </div>
         <div id="rows" class="section-content"></div>
       </div>
       <section class="gateway panel" aria-labelledby="panel-title">

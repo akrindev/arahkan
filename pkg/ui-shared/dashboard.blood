@@ -202,7 +202,9 @@ pub fn update(mut state: DashboardState, move msg: DashboardMsg) {
             })
         }
         .ToggleAccount(account_id, enabled) => {
-            if state.read_only() || account_id.is_empty() { return }
+            if state.read_only() || account_id.is_empty() || account_id == arahkan.domain.PRIVACY_REDACTED_ID { return }
+            if state.config is .Some(config) && config.gateway.privacy_mode { return }
+            if state.snapshot is .Some(snapshot) && snapshot.privacy_redacted { return }
             state.pending.push(GatewayCommand {
                 kind: "toggle_account", method: "PATCH",
                 path: "/api/v1/accounts/${encode_path_segment(account_id)}",
@@ -436,6 +438,18 @@ pub struct ViewRow {
     pub bottleneck: bool = false
     @std.Json(omit_empty)
     pub remaining_bps: Option<u32> = .None
+    @std.Json(omit_empty)
+    pub account_id: str = ""
+    @std.Json(omit_empty)
+    pub tier: str = ""
+    @std.Json(omit_empty)
+    pub credential: str = ""
+    @std.Json(omit_empty)
+    pub observation: str = ""
+    @std.Json(omit_empty)
+    pub budget: str = ""
+    @std.Json(omit_empty)
+    pub guidance: str = ""
 }
 
 @derive(Eq, Show, std.Json)
@@ -468,43 +482,6 @@ priv fn pct_text(bps: u32) -> str {
 // forms the Gateway would reject with 403.
 priv fn admin_note(detail: str) -> ViewRow {
     ViewRow { kind: "note", label: "Editing requires admin access", detail: detail.clone() }
-}
-
-priv fn provider_rows(state: DashboardState) -> Vec<ViewRow> {
-    let rows: Vec<ViewRow> = []
-    if state.config is .Some(config) {
-        for provider in config.providers {
-            rows.push(ViewRow {
-                kind: "provider", label: provider.id.clone(),
-                value: provider.dialect.clone(),
-                detail: provider.base_url.clone(), tabular: false,
-            })
-        }
-        for account in config.accounts {
-            rows.push(ViewRow {
-                kind: "account",
-                label: if account.label.is_empty() { account.id.clone() } else { account.label.clone() },
-                value: if account.enabled { "Enabled" } else { "Disabled" },
-                detail: "${account.provider_id} · ${account.tier} · credential ${if account.secret_configured { account.secret_masked.clone() } else { "not set" }}",
-                action: "toggle_account:${account.id}:${if account.enabled { "false" } else { "true" }}",
-                enabled: !state.read_only() && !config.gateway.privacy_mode,
-            })
-            rows.push(ViewRow {
-                kind: "credential_form", label: "Replace credential",
-                value: account.id.clone(),
-                detail: "Credential changes require an admin bearer token. A pairing session cannot submit credentials, so this form stays disabled; replace the credential through an admin client on the Gateway host.",
-                action: "submit_credential:${account.id}",
-                enabled: false,
-            })
-        }
-        if config.providers.is_empty() && config.accounts.is_empty() {
-            rows.push(row("empty", "No Providers configured", "Providers and Upstream Accounts appear here."))
-        }
-        rows.push(admin_note("Provider and Upstream Account editing requires an admin bearer token; this pairing session can toggle accounts only."))
-    } else {
-        rows.push(row("empty", "Configuration not loaded", "Connect to a Gateway to load Providers."))
-    }
-    rows
 }
 
 priv fn route_rows(state: DashboardState) -> Vec<ViewRow> {

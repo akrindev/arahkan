@@ -186,3 +186,33 @@ test "Web Settings shows Privacy Mode on only after Gateway confirmation" {
     assert !late.contains("\"error\"")
     assert !late.contains("private-account")
 }
+
+test "Web Providers groups accounts, supports toggle commands, and blocks redacted toggles" {
+    let config = r#"{
+        "seq":4,
+        "gateway":{"host":"127.0.0.1","port":8787,"default_profile":"balanced","privacy_mode":false,"raw_retention_days":30},
+        "budgets":{},
+        "providers":[
+            {"id":"anthropic","dialect":"anthropic_messages","base_url":"https://api.anthropic.com","auth_kind":"x_api_key","default_tier":"subscription"},
+            {"id":"custom-gateway","dialect":"openai_chat","base_url":"https://gateway.internal.example/v1","auth_kind":"bearer","default_tier":"pay-as-you-go"}
+        ],
+        "accounts":[
+            {"id":"anthropic-enterprise-primary-us-east-01","provider_id":"anthropic","label":"Enterprise Production Cluster Primary Account","enabled":true,"poll_usage":true,"tier":"subscription","secret_configured":true,"secret_backend":"env","secret_masked":"••••••••"}
+        ]
+    }"#
+    let connected = handle_push(r#"{"event":{"type":"connection","state":"connected","now_ms":1000}}"#)
+    let selected = handle_push("{\"state\":${extract_state(connected)},\"event\":{\"type\":\"select_section\",\"id\":\"providers\"}}")
+    let configured = handle_push("{\"state\":${extract_state(selected)},\"event\":{\"type\":\"config\",\"config\":$config,\"now_ms\":1000}}")
+    let view = std.json.Cursor.new(std.bytes.of_str(configured)).field("view")?.decode<arahkan.ui_shared.DashboardView>()?
+    assert view.rows.any { row => row.kind == "provider" && row.key == "custom-gateway" && row.status == "Custom Provider" }
+    assert view.rows.any { row => row.kind == "provider_empty" && row.provider_id == "custom-gateway" }
+    assert view.rows.any { row => row.kind == "account" && row.label == "Enterprise Production Cluster Primary Account" && row.action == "toggle_account:anthropic-enterprise-primary-us-east-01:false" }
+
+    let toggled = handle_push("{\"state\":${extract_state(configured)},\"event\":{\"type\":\"toggle_account\",\"id\":\"anthropic-enterprise-primary-us-east-01\",\"enabled\":false}}")
+    let drained = handle_drain("{\"state\":${extract_state(toggled)}}")
+    assert drained.contains("\"kind\":\"toggle_account\"")
+    assert drained.contains("/api/v1/accounts/anthropic-enterprise-primary-us-east-01")
+
+    let redacted_toggled = handle_push("{\"state\":${extract_state(drained)},\"event\":{\"type\":\"toggle_account\",\"id\":\"redacted\",\"enabled\":false}}")
+    assert handle_drain("{\"state\":${extract_state(redacted_toggled)}}").contains("\"commands\":[]")
+}
