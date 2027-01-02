@@ -194,6 +194,15 @@ async function drainCommands() {
   }
 }
 
+async function handleSessionExpired(bannerMessage = "") {
+  const retained = (view?.last_sync_ms ?? 0) > 0;
+  session.lock();
+  resetConnection();
+  resetPairing("reauth");
+  await push({ type: "connection", state: retained ? "disconnected_stale" : "locked" });
+  if (bannerMessage) showBanner(bannerMessage);
+}
+
 async function executeAccountToggle(command, ticket) {
   let accountId = "";
   let targetEnabled = false;
@@ -207,9 +216,6 @@ async function executeAccountToggle(command, ticket) {
   }
   const existingRow = view?.rows?.find((row) => row.kind === "account" && row.account_id === accountId);
   const accountLabel = existingRow?.label || accountId;
-  pendingAccountToggles.set(accountId, { targetEnabled });
-  accountErrors.delete(accountId);
-  render();
   let status = null;
   let body = null;
   try {
@@ -227,50 +233,42 @@ async function executeAccountToggle(command, ticket) {
     body = null;
   }
   const verdict = classifyAccountToggleResponse(status, body, accountId, targetEnabled);
-  try {
-    if (verdict.outcome === "confirmed") {
-      await refreshState();
-      if (!session.isCurrent(ticket)) return;
+  if (verdict.outcome === "confirmed") {
+    const refreshed = await refreshState();
+    if (!session.isCurrent(ticket)) return;
+    if (refreshed && !overviewReadFailures.includes("Gateway configuration")) {
       accountErrors.delete(accountId);
-      showFeedback(`${accountLabel} ${targetEnabled ? "enabled" : "disabled"}.`);
-      return;
+      showFeedback(`${accountLabel} ${verdict.message}`);
+    } else {
+      const message = "The Gateway accepted the change, but current configuration could not be reloaded. Reconnecting to verify Upstream Account status.";
+      accountErrors.set(accountId, message);
+      showBanner(message);
+      reconnectNow();
     }
-    if (verdict.outcome === "reauth") {
-      const retained = (view?.last_sync_ms ?? 0) > 0;
-      session.lock();
-      resetConnection();
-      resetPairing("reauth");
-      await push({ type: "connection", state: retained ? "disconnected_stale" : "locked" });
+    return;
+  }
+  if (verdict.outcome === "reauth") {
+    await handleSessionExpired(verdict.message);
+    return;
+  }
+  if (verdict.outcome === "ambiguous" || verdict.outcome === "connection_lost") {
+    const refreshed = await refreshState();
+    if (!session.isCurrent(ticket)) return;
+    if (refreshed && !overviewReadFailures.includes("Gateway configuration")) {
+      accountErrors.set(accountId, verdict.message);
       showBanner(verdict.message);
-      return;
+    } else {
+      const message = "Connection to the Gateway was lost and current configuration could not be read. Reconnecting to verify Upstream Account status; changes are paused until synchronization returns.";
+      accountErrors.set(accountId, message);
+      showBanner(message);
+      reconnectNow();
     }
-    if (verdict.outcome === "ambiguous" || verdict.outcome === "connection_lost") {
-      const refreshed = await refreshState();
-      if (!session.isCurrent(ticket)) return;
-      if (refreshed) {
-        const message = verdict.outcome === "connection_lost"
-          ? "Connection was interrupted before confirmation arrived. Current state has been reloaded from the Gateway; verify the Upstream Account status before trying again."
-          : "The Gateway returned an ambiguous result. Current state has been reloaded from the Gateway; verify the Upstream Account status before trying again.";
-        accountErrors.set(accountId, message);
-        showBanner(message);
-      } else {
-        const message = "Connection to the Gateway was lost and current state could not be read. Reconnecting to verify Upstream Account status; changes are paused until synchronization returns.";
-        accountErrors.set(accountId, message);
-        showBanner(message);
-        reconnectNow();
-      }
-      return;
-    }
-    accountErrors.set(accountId, verdict.message);
-    showBanner(verdict.message);
-    if (verdict.reread) {
-      await refreshState();
-    }
-  } finally {
-    if (session.isCurrent(ticket)) {
-      pendingAccountToggles.delete(accountId);
-      render();
-    }
+    return;
+  }
+  accountErrors.set(accountId, verdict.message);
+  showBanner(verdict.message);
+  if (verdict.reread) {
+    await refreshState();
   }
 }
 
@@ -290,7 +288,6 @@ async function executeCommand(command) {
   }
   const messages = {
     switch_profile: ["switch the Route Profile", "Route Profile switched."],
-    toggle_account: ["change the Upstream Account", "Upstream Account updated."],
     submit_credential: ["save the credential", "Credential saved."],
     enable_privacy_mode: ["enable Privacy Mode", "Privacy Mode enabled."],
   };
@@ -418,11 +415,7 @@ async function runEvents(signal) {
     }).finally(() => clearTimeout(timer));
     if (signal.aborted || !session.isCurrent(ticket)) return;
     if (response.status === 401) {
-      const retained = view.last_sync_ms > 0;
-      session.lock();
-      resetConnection();
-      resetPairing("reauth");
-      await push({ type: "connection", state: retained ? "disconnected_stale" : "locked" });
+      await handleSessionExpired();
       return;
     }
     if (!response.ok || !response.body) throw new Error("Event stream unavailable");
@@ -993,7 +986,7 @@ function renderContent() {
       const skeleton = el("div", "skeleton");
       skeleton.setAttribute("aria-hidden", "true");
       skeleton.append(el("span"), el("span"));
-      status.append(el("p", null, "Loading Gateway snapshot"), skeleton);
+      status.append(el("p", null, "Loading " + (SECTION_LABELS[view.section] ?? "Gateway snapshot")), skeleton);
     }
     status.dataset.mode = mode;
     rows.replaceChildren(status);
@@ -1195,6 +1188,13 @@ function providerDisplayName(row) {
   return providerIdentity(row.provider_id)?.[0] ?? row.label;
 }
 
+function orderedByMountedKeys(parent, items, keyFor, keepInPlace) {
+  const mounted = Array.from(parent.children, (child) => child.dataset.key);
+  const keys = preserveRowOrder(mounted, items.map(keyFor), keepInPlace);
+  const byKey = new Map(items.map((item) => [keyFor(item), item]));
+  return keys.map((key) => byKey.get(key)).filter(Boolean);
+}
+
 function renderAccountItem(node, row, providerRow) {
   if (!node) {
     const detailsId = "account-details-" + (++detailsIdSeq);
@@ -1224,6 +1224,7 @@ function renderAccountItem(node, row, providerRow) {
       renderProvidersSection();
     });
     detailsBtn.className = "details-button";
+    detailsBtn.dataset.icon = "chevron_down";
     detailsBtn.setAttribute("aria-controls", detailsId);
     detailsBtn.setAttribute("aria-expanded", "false");
     actions.append(detailsBtn);
@@ -1232,6 +1233,8 @@ function renderAccountItem(node, row, providerRow) {
 
     const inlineError = el("p", "account-error");
     inlineError.setAttribute("role", "alert");
+    inlineError.append(icon("offline"), el("span", null));
+    inlineError.lastChild.append(el("strong", null, "Toggle failed:"), el("span"));
     inlineError.hidden = true;
 
     const details = el("div", "account-details");
@@ -1323,7 +1326,7 @@ function renderAccountItem(node, row, providerRow) {
 
   const rowError = row.account_id ? (accountErrors.get(row.account_id) ?? "") : "";
   inlineError.hidden = !rowError;
-  if (rowError) updateText(inlineError, rowError);
+  if (rowError) updateText(inlineError.lastChild.lastChild, rowError);
 
   details.hidden = !expanded;
   const values = [
@@ -1381,7 +1384,9 @@ function renderProviderGroup(node, group) {
   const [mark, titleBlock] = identity.children;
   const [headingLine, meta] = titleBlock.children;
 
-  const hasBrandLogo = Boolean(provider.provider_id && providerIdentity(provider.provider_id));
+  const hasBrandLogo = Boolean(
+    provider.provider_id && provider.status !== "Custom Provider" && providerIdentity(provider.provider_id),
+  );
   updateMark(mark, hasBrandLogo ? provider.provider_id : "", "providers");
   updateText(headingLine.firstChild, providerDisplayName(provider));
   const tag = headingLine.lastChild;
@@ -1396,21 +1401,18 @@ function renderProviderGroup(node, group) {
     updateText(emptyBox.children[2], empty.detail || empty.value);
   }
 
+  const hadFocus = list.contains(document.activeElement);
   const hasAccounts = accounts.length > 0;
   columns.hidden = !hasAccounts;
   list.hidden = !hasAccounts;
   if (!hasAccounts) {
     list.replaceChildren();
+    if (hadFocus) $("section-title").focus({ preventScroll: true });
     return node;
   }
 
-  const active = document.activeElement;
-  const hadFocus = list.contains(active);
   const inUse = hadFocus || accounts.some((item) => expandedAccounts.has(item.key));
-  const mountedKeys = Array.from(list.children, (child) => child.dataset.key);
-  const orderedKeys = preserveRowOrder(mountedKeys, accounts.map((item) => item.key), inUse);
-  const byKey = new Map(accounts.map((item) => [item.key, item]));
-  const ordered = orderedKeys.map((key) => byKey.get(key)).filter(Boolean);
+  const ordered = orderedByMountedKeys(list, accounts, (item) => item.key, inUse);
 
   reconcile(list, ordered, (item) => item.key, (child, item) => renderAccountItem(child, item, provider));
 
@@ -1430,26 +1432,54 @@ function renderProvidersSection() {
   }
 
   const readError = view.rows.find((row) => row.kind === "read_error");
+  const configPartialFailure = overviewReadFailures.includes("Gateway configuration");
+  const stale = !synchronized && view.last_sync_ms > 0;
   const privacy = view.rows.find((row) => row.kind === "privacy");
   const alertRow = view.rows.find((row) => row.kind === "alert");
   const emptyRow = view.rows.find((row) => row.kind === "empty");
   const noteRow = view.rows.find((row) => row.kind === "note");
 
-  const noticeText = readError ? `${readError.label}. ${readError.value}`
-    : privacy ? `${privacy.label}. ${privacy.value}`
-    : "";
+  const needsRetry = Boolean(readError || configPartialFailure);
+  const noticeParts = [];
+  if (readError) noticeParts.push(`${readError.label}. ${readError.value}`);
+  else if (configPartialFailure) noticeParts.push("Gateway configuration could not be reloaded. Showing the last known Providers and Upstream Accounts.");
+  if (stale) noticeParts.push("Snapshot stale. Upstream Account toggles are paused until synchronization returns.");
+  if (privacy) noticeParts.push(`${privacy.label}. ${privacy.value}`);
+  const noticeText = noticeParts.join(" ");
   const retry = $("providers-retry");
-  if (!readError && document.activeElement === retry) $("section-title").focus();
+  if (!needsRetry && document.activeElement === retry) $("section-title").focus();
   $("providers-notice").hidden = !noticeText;
-  updateText($("providers-notice-text"), noticeText);
-  retry.hidden = !readError || !session.token;
+  const noticeEl = $("providers-notice-text");
+  const noticeGlyph = needsRetry || stale ? "offline" : "lock";
+  if (noticeText) {
+    if (noticeEl.dataset.glyph !== noticeGlyph) {
+      noticeEl.dataset.glyph = noticeGlyph;
+      noticeEl.replaceChildren(icon(noticeGlyph), el("span", null, noticeText));
+    } else {
+      updateText(noticeEl.lastChild, noticeText);
+    }
+  } else {
+    noticeEl.replaceChildren();
+    delete noticeEl.dataset.glyph;
+  }
+  retry.hidden = !needsRetry || !session.token;
 
-  $("providers-alert").hidden = !alertRow;
+  const alertEl = $("providers-alert");
+  alertEl.hidden = !alertRow;
   if (alertRow) {
-    updateText($("providers-alert"), `${alertRow.label}: ${alertRow.value}. ${alertRow.detail}`);
+    const alertText = `${alertRow.value}. ${alertRow.detail}`;
+    if (!alertEl.firstChild) {
+      const span = el("span");
+      span.append(el("strong", null, alertRow.label + ": "), el("span", null, alertText));
+      alertEl.replaceChildren(icon("offline"), span);
+    } else {
+      updateText(alertEl.lastChild.firstChild, alertRow.label + ": ");
+      updateText(alertEl.lastChild.lastChild, alertText);
+    }
   }
 
   const container = $("provider-groups");
+  const containerHadFocus = container.contains(document.activeElement);
   if (emptyRow) {
     if (container.firstElementChild?.dataset.mode !== "empty") {
       const box = el("div", "panel");
@@ -1469,18 +1499,18 @@ function renderProvidersSection() {
         groups.at(-1).accounts.push(row);
       }
     }
-    const activeEl = document.activeElement;
-    const containerFocused = container.contains(activeEl);
     const anyExpanded = groups.some((g) => g.accounts.some((a) => expandedAccounts.has(a.key)));
-    const mountedGroupKeys = Array.from(container.children, (child) => child.dataset.key);
-    const orderedGroupKeys = preserveRowOrder(
-      mountedGroupKeys,
-      groups.map((g) => g.provider.key),
-      containerFocused || anyExpanded,
+    const orderedGroups = orderedByMountedKeys(
+      container,
+      groups,
+      (group) => group.provider.key,
+      containerHadFocus || anyExpanded,
     );
-    const groupByKey = new Map(groups.map((g) => [g.provider.key, g]));
-    const orderedGroups = orderedGroupKeys.map((key) => groupByKey.get(key)).filter(Boolean);
     reconcile(container, orderedGroups, (group) => group.provider.key, renderProviderGroup);
+  }
+  if (containerHadFocus && !container.contains(document.activeElement)) {
+    const fallback = container.querySelector("button") ?? $("section-title");
+    fallback.focus({ preventScroll: true });
   }
 
   $("providers-admin-note").hidden = !noteRow;

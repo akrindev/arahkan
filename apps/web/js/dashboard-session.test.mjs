@@ -245,15 +245,14 @@ test("classifyAccountToggleResponse distinguishes confirmed, permission, persist
   const lost = classifyAccountToggleResponse(null, null, "claude-team", false);
   assert.equal(lost.outcome, "connection_lost");
   assert.equal(lost.reread, true);
-  assert.equal(lost.reconnect, true);
   assert.match(lost.message, /connection/i);
 
-  const server500 = classifyAccountToggleResponse(500, null, "claude-team", false);
-  assert.equal(server500.outcome, "ambiguous");
-  assert.equal(server500.reread, true);
+  const gateway500 = classifyAccountToggleResponse(500, null, "claude-team", false);
+  assert.equal(gateway500.outcome, "ambiguous");
+  assert.equal(gateway500.reread, true);
 });
 
-test("preserveRowOrder defers reordering while a row is in use and restores server order when idle", () => {
+test("preserveRowOrder defers reordering while a row is in use and restores Gateway order when idle", () => {
   assert.deepEqual(
     preserveRowOrder(["a", "b", "c"], ["c", "a", "d"], true),
     ["a", "c", "d"],

@@ -21,6 +21,7 @@ const pairs = [
   ["info", "elevated", 4.5],
   ["logo-accent", "sidebar", 3],
   ["logo-accent", "surface", 3],
+  ["logo-accent", "elevated", 3],
   ["logo-accent", "selected", 3],
   ["crimson", "quota-hatch", 3],
   ["warning", "quota-hatch", 3],

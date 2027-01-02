@@ -42,6 +42,19 @@ priv fn secret_backend_label(backend: str) -> str {
     }
 }
 
+priv fn confidence_status(confidence: arahkan.quota.Confidence) -> str {
+    match confidence {
+        .Exact => "Observed"
+        .Estimated => "Estimated"
+        .Stale => "Stale"
+        .Unknown => "Unobserved"
+    }
+}
+
+priv fn window_count_label(count: u64) -> str {
+    if count == 1 { "1 window" } else { "$count windows" }
+}
+
 priv fn account_credential_summary(
     account: arahkan.domain.MaskedAccountView,
     auth_kind: str,
@@ -50,8 +63,7 @@ priv fn account_credential_summary(
     if privacy {
         if account.has_oauth { return "OAuth configured (redacted)" }
         if account.secret_configured { return "Configured (redacted)" }
-        if auth_kind == "none" { return "No credential required" }
-        return "No credentials"
+        return "No stored credential (redacted)"
     }
     if account.has_oauth {
         if account.secret_configured && !account.secret_masked.is_empty() {
@@ -112,15 +124,12 @@ priv fn account_observation(
                 return ("Unobserved", "No quota observations recorded yet.")
             }
             let remaining = remaining_text(std.num.min(summary.remaining_bps, arahkan.quota.BPS_SCALE))
-            let windows = if summary.window_count == 1 { "1 window" } else { "${summary.window_count} windows" }
-            let status = match summary.confidence {
-                .Exact => "Observed"
-                .Estimated => "Estimated"
-                .Stale => "Stale"
-                .Unknown => "Unobserved"
+            let detail = if summary.window_count > 0 {
+                "$remaining · ${window_count_label(summary.window_count.to_u64())}"
+            } else {
+                remaining
             }
-            let detail = if summary.window_count > 0 { "$remaining · $windows" } else { remaining }
-            return (status, detail)
+            return (confidence_status(summary.confidence), detail)
         }
     }
     let observed_windows: u64 = 0
@@ -138,14 +147,7 @@ priv fn account_observation(
     if observed_windows == 0 {
         return ("Unobserved", "No quota observations recorded yet.")
     }
-    let status = match best_conf {
-        .Exact => "Observed"
-        .Estimated => "Estimated"
-        .Stale => "Stale"
-        .Unknown => "Unobserved"
-    }
-    let windows = if observed_windows == 1 { "1 window" } else { "$observed_windows windows" }
-    (status, "${remaining_text(best_bps)} · $windows")
+    (confidence_status(best_conf), "${remaining_text(best_bps)} · ${window_count_label(observed_windows)}")
 }
 
 priv fn account_row(
@@ -153,12 +155,12 @@ priv fn account_row(
     account: arahkan.domain.MaskedAccountView,
     auth_kind: str,
     needs_reauth: bool,
-    privacy: bool,
-    redacted_index: u64,
+    redacted_index: Option<u64>,
 ) -> ViewRow {
+    let privacy = redacted_index.is_some()
     let tier = account_tier_label(account.tier, privacy)
     let credential = account_credential_summary(account, auth_kind, privacy)
-    let missing_credentials = !account.secret_configured && !account.has_oauth && auth_kind != "none"
+    let missing_credentials = !privacy && !account.secret_configured && !account.has_oauth && auth_kind != "none"
     let (obs_status, obs_detail) = if privacy {
         ("Redacted", "Quota observations are not joined to accounts while Privacy Mode is active.")
     } else {
@@ -188,14 +190,13 @@ priv fn account_row(
     } else {
         "Eligible for configured Routes. Replacing credentials or editing account settings requires an admin bearer token on the Gateway host."
     }
-    let display_label = if privacy {
-        "Redacted Upstream Account #${redacted_index + 1}"
-    } else if account.label.is_empty() {
-        account.id.clone()
-    } else {
-        account.label.clone()
+    let (display_label, key) = match redacted_index {
+        .Some(idx) => ("Redacted Upstream Account #${idx + 1}", "redacted-account:$idx")
+        .None => (
+            if account.label.is_empty() { account.id.clone() } else { account.label.clone() },
+            account.id.clone(),
+        )
     }
-    let key = if privacy { "redacted-account:$redacted_index" } else { account.id.clone() }
     let can_address = !privacy && !account.id.is_empty() && account.id != arahkan.domain.PRIVACY_REDACTED_ID
     let action = if can_address {
         "toggle_account:${account.id}:${if account.enabled { "false" } else { "true" }}"
@@ -223,6 +224,48 @@ priv fn account_row(
         detail: std.text.join(summary_parts, " · "),
         action,
         enabled: can_address && !state.read_only(),
+    }
+}
+
+priv fn append_provider_group(
+    mut rows: Vec<ViewRow>,
+    state: DashboardState,
+    provider_id: str,
+    auth_kind: str,
+    detail: str,
+    accounts: Vec<arahkan.domain.MaskedAccountView>,
+    reauth_ids: Set<str>,
+) {
+    let group_accounts: Vec<arahkan.domain.MaskedAccountView> = []
+    for account in accounts {
+        if account.provider_id == provider_id {
+            group_accounts.push(account.clone())
+        }
+    }
+    let is_custom = arahkan.domain.builtin_provider(provider_id).is_none()
+    rows.push(ViewRow {
+        kind: "provider",
+        key: provider_id.clone(),
+        provider_id: provider_id.clone(),
+        label: provider_id.clone(),
+        value: account_count_label(group_accounts.len()),
+        status: if is_custom { "Custom Provider" } else { "" },
+        detail: detail.clone(),
+    })
+    if group_accounts.is_empty() {
+        rows.push(ViewRow {
+            kind: "provider_empty",
+            key: "empty:$provider_id",
+            provider_id: provider_id.clone(),
+            label: "No Upstream Accounts",
+            value: "0 accounts",
+            detail: "Add an [[accounts]] entry for this Provider in the Gateway configuration to route requests through it.",
+        })
+    } else {
+        for account in group_accounts {
+            let needs_reauth = reauth_ids.contains(account.id)
+            rows.push(account_row(state, account, auth_kind, needs_reauth, .None))
+        }
     }
 }
 
@@ -296,7 +339,7 @@ priv fn provider_rows(state: DashboardState) -> Vec<ViewRow> {
                 detail: "Accounts are listed separately because Provider identities are redacted.",
             })
             for i in 0..config.accounts.len() {
-                rows.push(account_row(state, config.accounts[i], "", false, true, i))
+                rows.push(account_row(state, config.accounts[i], "", false, .Some(i)))
             }
         }
         rows.push(admin_note(
@@ -317,65 +360,24 @@ priv fn provider_rows(state: DashboardState) -> Vec<ViewRow> {
     let seen_providers: Set<str> = Set.new()
     for provider in config.providers {
         let _ = seen_providers.insert(provider.id.clone())
-        let group_accounts: Vec<arahkan.domain.MaskedAccountView> = []
-        for account in config.accounts {
-            if account.provider_id == provider.id {
-                group_accounts.push(account.clone())
-            }
-        }
-        let is_custom = arahkan.domain.builtin_provider(provider.id).is_none()
-        rows.push(ViewRow {
-            kind: "provider",
-            key: provider.id.clone(),
-            provider_id: provider.id.clone(),
-            label: provider.id.clone(),
-            value: account_count_label(group_accounts.len()),
-            status: if is_custom { "Custom Provider" } else { "" },
-            detail: provider_detail_text(provider, false),
-        })
-        if group_accounts.is_empty() {
-            rows.push(ViewRow {
-                kind: "provider_empty",
-                key: "empty:${provider.id}",
-                provider_id: provider.id.clone(),
-                label: "No Upstream Accounts",
-                value: "0 accounts",
-                detail: "Add an [[accounts]] entry for this Provider in the Gateway configuration to route requests through it.",
-            })
-        } else {
-            for account in group_accounts {
-                let needs_reauth = reauth_ids.contains(account.id)
-                rows.push(account_row(state, account, provider.auth_kind, needs_reauth, false, 0))
-            }
-        }
+        append_provider_group(
+            mut rows,
+            state,
+            provider.id,
+            provider.auth_kind,
+            provider_detail_text(provider, false),
+            config.accounts,
+            reauth_ids,
+        )
     }
 
     // Defensive grouping for any account whose provider_id is absent from config.providers.
     for account in config.accounts {
         if seen_providers.contains(account.provider_id) { continue }
         let _ = seen_providers.insert(account.provider_id.clone())
-        let group_accounts: Vec<arahkan.domain.MaskedAccountView> = []
-        for candidate in config.accounts {
-            if candidate.provider_id == account.provider_id {
-                group_accounts.push(candidate.clone())
-            }
-        }
-        let is_custom = arahkan.domain.builtin_provider(account.provider_id).is_none()
         let fallback_auth = arahkan.domain.builtin_provider(account.provider_id)
             .map { move p => arahkan.domain.auth_kind_wire_name(p.auth_kind) } ?? ""
-        rows.push(ViewRow {
-            kind: "provider",
-            key: account.provider_id.clone(),
-            provider_id: account.provider_id.clone(),
-            label: account.provider_id.clone(),
-            value: account_count_label(group_accounts.len()),
-            status: if is_custom { "Custom Provider" } else { "" },
-            detail: "",
-        })
-        for member in group_accounts {
-            let needs_reauth = reauth_ids.contains(member.id)
-            rows.push(account_row(state, member, fallback_auth, needs_reauth, false, 0))
-        }
+        append_provider_group(mut rows, state, account.provider_id, fallback_auth, "", config.accounts, reauth_ids)
     }
 
     rows.push(admin_note(

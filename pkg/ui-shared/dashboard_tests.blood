@@ -448,7 +448,7 @@ test "Dashboard Providers keeps redacted accounts distinct and blocks toggles un
     assert redacted_accounts[0].value == "Enabled"
     assert redacted_accounts[1].value == "Disabled"
     assert redacted_accounts[0].credential == "Configured (redacted)"
-    assert redacted_accounts[1].credential == "No credentials"
+    assert redacted_accounts[1].credential == "No stored credential (redacted)"
     for entry in redacted_accounts {
         assert entry.action.is_empty()
         assert !entry.enabled

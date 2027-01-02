@@ -89,8 +89,7 @@ export function classifyAccountToggleResponse(status, body, accountId, targetEna
     return {
       outcome: "connection_lost",
       reread: true,
-      reconnect: true,
-      message: "Connection to the Gateway was lost before confirmation arrived. Reading current state from the Gateway before another attempt.",
+      message: "Connection was interrupted before confirmation arrived. Current state has been reloaded from the Gateway; verify the Upstream Account status before trying again.",
     };
   }
   if (status === 200) {
@@ -100,22 +99,19 @@ export function classifyAccountToggleResponse(status, body, accountId, targetEna
       return {
         outcome: "confirmed",
         reread: true,
-        reconnect: false,
-        message: targetEnabled ? "Upstream Account enabled." : "Upstream Account disabled.",
+        message: targetEnabled ? "enabled." : "disabled.",
       };
     }
     return {
       outcome: "ambiguous",
       reread: true,
-      reconnect: false,
-      message: "The Gateway reply did not confirm the Upstream Account change. Reading current state from the Gateway.",
+      message: "The Gateway returned an ambiguous result. Current state has been reloaded from the Gateway; verify the Upstream Account status before trying again.",
     };
   }
   if (status === 401) {
     return {
       outcome: "reauth",
       reread: false,
-      reconnect: false,
       message: "This pairing session expired or was revoked. Pair this browser again to toggle Upstream Accounts.",
     };
   }
@@ -123,7 +119,6 @@ export function classifyAccountToggleResponse(status, body, accountId, targetEna
     return {
       outcome: "forbidden",
       reread: true,
-      reconnect: false,
       message: "Insufficient permissions to toggle this Upstream Account. Use a permitted session or an admin bearer token on the Gateway host.",
     };
   }
@@ -131,7 +126,6 @@ export function classifyAccountToggleResponse(status, body, accountId, targetEna
     return {
       outcome: "not_found",
       reread: true,
-      reconnect: false,
       message: "This Upstream Account was not found on the Gateway. Reloading current configuration.",
     };
   }
@@ -139,7 +133,6 @@ export function classifyAccountToggleResponse(status, body, accountId, targetEna
     return {
       outcome: "conflict",
       reread: true,
-      reconnect: false,
       message: "Gateway configuration changed while saving. Reloading current state before another attempt.",
     };
   }
@@ -148,7 +141,6 @@ export function classifyAccountToggleResponse(status, body, accountId, targetEna
       return {
         outcome: "not_persistent",
         reread: false,
-        reconnect: false,
         message: "Configuration cannot be persisted because the Gateway was started without a configuration file. Restart the Gateway with --config <path> pointing to a writable arahkan.toml file.",
       };
     }
@@ -156,7 +148,6 @@ export function classifyAccountToggleResponse(status, body, accountId, targetEna
       return {
         outcome: "config_unavailable",
         reread: true,
-        reconnect: false,
         message: "The Gateway could not write its configuration file. Check file permissions on arahkan.toml on the Gateway host, then reload and try again.",
       };
     }
@@ -165,14 +156,12 @@ export function classifyAccountToggleResponse(status, body, accountId, targetEna
     return {
       outcome: "ambiguous",
       reread: true,
-      reconnect: false,
-      message: `The Gateway returned an ambiguous result (HTTP ${status}). Reading current state from the Gateway.`,
+      message: `The Gateway returned an ambiguous result (HTTP ${status}). Current state has been reloaded from the Gateway; verify the Upstream Account status before trying again.`,
     };
   }
   return {
     outcome: "rejected",
     reread: true,
-    reconnect: false,
     message: `The Gateway rejected the Upstream Account change (HTTP ${status}). Reloading current state.`,
   };
 }
