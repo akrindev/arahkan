@@ -82,3 +82,66 @@ priv fn extract_state(envelope: str) -> str {
     let decoded = state.decode<arahkan.ui_shared.DashboardState>() catch { std.json.Bad { .. } => return "null" }
     std.json.encode(decoded)
 }
+
+test "Web Overview puts reauthentication before budget and the tightest marked Quota Window" {
+    let snapshot = r#"{
+        "seq":17,"active_profile":"balanced",
+        "accounts":[{"account_id":"studio","provider_id":"anthropic","label":"Studio","remaining_bps":6500,"confidence":"Exact"}],
+        "needs_reauth":[{"account_id":"review","label":"Review"}],
+        "budget_warnings":[{"scope":"global","used_pct":90,"spent_usd":"9","limit_usd":"10"}],
+        "windows":[
+            {"account_id":"studio","provider_id":"anthropic","metric":"Requests","kind":"Fixed","remaining_bps":6500,"confidence":"Exact","is_bottleneck":true},
+            {"account_id":"review","provider_id":"openai","metric":"Tokens","kind":"Rolling","remaining_bps":500,"confidence":"Exact","is_bottleneck":true},
+            {"account_id":"review","provider_id":"openai","metric":"Requests","kind":"Fixed","remaining_bps":1200,"confidence":"Exact"}
+        ]
+    }"#
+    let reply = handle_push("{\"event\":{\"type\":\"snapshot\",\"snapshot\":$snapshot,\"now_ms\":1000}}")
+    let view = std.json.Cursor.new(std.bytes.of_str(reply)).field("view")?.decode<arahkan.ui_shared.DashboardView>()?
+    let attention: Vec<str> = []
+    for row in view.rows {
+        if row.kind == "reauth" || row.kind == "budget" || row.kind == "bottleneck" {
+            attention.push(row.kind.clone())
+            if row.kind == "bottleneck" { assert row.value == "5% remaining" }
+        }
+    }
+    assert attention == ["reauth", "budget", "bottleneck"]
+}
+
+test "Web Overview waits for configuration before offering setup" {
+    let snapshot = r#"{"seq":7,"active_profile":"balanced"}"#
+    let observed = handle_push("{\"event\":{\"type\":\"snapshot\",\"snapshot\":$snapshot,\"now_ms\":1000}}")
+    let view = std.json.Cursor.new(std.bytes.of_str(observed)).field("view")?.decode<arahkan.ui_shared.DashboardView>()?
+    assert view.rows.any { entry => entry.label == "No quota observations yet" }
+    assert !view.rows.any { entry => entry.kind == "setup" }
+
+    let config = r#"{"seq":7,"gateway":{"host":"127.0.0.1","port":8787,"default_profile":"balanced","privacy_mode":false,"raw_retention_days":30},"budgets":{}}"#
+    let configured = handle_push("{\"state\":${extract_state(observed)},\"event\":{\"type\":\"config\",\"config\":$config,\"now_ms\":1000}}")
+    let ready = std.json.Cursor.new(std.bytes.of_str(configured)).field("view")?.decode<arahkan.ui_shared.DashboardView>()?
+    let steps = ready.rows.filter { entry => entry.kind == "setup" }
+    assert steps.len() == 1
+    assert steps[0].destination == "providers"
+}
+
+test "Web Overview retains observed zero while redacting budgets and monetary Quota Windows" {
+    let snapshot = r#"{
+        "seq":8,"active_profile":"balanced","privacy_redacted":true,
+        "needs_reauth":[{"account_id":"redacted","label":"Upstream Account"}],
+        "budget_warnings":[{"scope":"account","account_id":"redacted","used_pct":0,"spent_usd":"","limit_usd":""}],
+        "windows":[
+            {"account_id":"redacted","provider_id":"redacted","metric":"CostUsd","kind":"Balance","remaining_bps":10000,"confidence":"Exact","is_bottleneck":true},
+            {"account_id":"redacted","provider_id":"redacted","metric":"Tokens","kind":"Rolling","remaining_bps":0,"confidence":"Stale","is_bottleneck":true},
+            {"account_id":"redacted","provider_id":"redacted","metric":"Requests","kind":"Fixed","confidence":"Unknown"}
+        ]
+    }"#
+    let observed = handle_push("{\"event\":{\"type\":\"snapshot\",\"snapshot\":$snapshot,\"now_ms\":1000}}")
+    let stale = handle_push("{\"state\":${extract_state(observed)},\"event\":{\"type\":\"connection\",\"state\":\"disconnected_stale\"}}")
+    let view = std.json.Cursor.new(std.bytes.of_str(stale)).field("view")?.decode<arahkan.ui_shared.DashboardView>()?
+    assert view.read_only && view.last_sync_ms == 1000
+    assert view.rows.any { entry => entry.kind == "budget" && entry.value.contains("Budget values redacted") }
+    let quotas = view.rows.filter { entry => entry.kind == "meter" }
+    assert quotas.len() == 3
+    assert quotas[0].status == "Redacted" && quotas[0].remaining_bps.is_none()
+    assert quotas[1].status == "Stale" && quotas[1].remaining_bps == .Some(0)
+    assert quotas[2].status == "No observations" && quotas[2].remaining_bps.is_none()
+    for entry in quotas { assert entry.provider_id.is_empty() && entry.key.is_empty() }
+}

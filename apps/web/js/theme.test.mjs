@@ -14,10 +14,13 @@ const pairs = [
   ["on-crimson", "crimson", 4.5],
   ["ready", "surface", 4.5],
   ["warning", "surface", 4.5],
+  ["warning", "selected", 4.5],
   ["info", "surface", 4.5],
   ["logo-accent", "sidebar", 3],
   ["logo-accent", "surface", 3],
+  ["logo-accent", "selected", 3],
   ["crimson", "quota-hatch", 3],
+  ["warning", "quota-hatch", 3],
 ];
 
 function luminance(hex) {
