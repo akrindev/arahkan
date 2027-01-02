@@ -89,6 +89,49 @@
           <div id="provider-groups" class="section-stack"></div>
           <p id="providers-admin-note" class="providers-note panel muted" hidden></p>
         </div>
+        <div id="usage-content" class="section-stack" hidden>
+          <div id="usage-notice" class="overview-notice panel" hidden>
+            <p id="usage-notice-text" class="notice-inline" role="status"></p>
+          </div>
+          <section id="usage-budgets" aria-labelledby="usage-budgets-title">
+            <div class="usage-section-head">
+              <h2 id="usage-budgets-title" class="overview-heading">Budgets &amp; warnings</h2>
+              <span id="usage-budgets-meta" class="usage-section-meta"></span>
+            </div>
+            <div class="panel usage-panel">
+              <div id="usage-budget-error" class="usage-local-error" role="alert" hidden>
+                <p id="usage-budget-error-text" class="notice-inline"></p>
+                <button type="button" id="usage-budget-retry">Retry budget read</button>
+              </div>
+              <ul id="usage-budget-alerts" class="entry-list" hidden></ul>
+              <ul id="usage-budget-list" class="entry-list" hidden></ul>
+              <p id="usage-budget-note" class="usage-panel-note muted" hidden></p>
+            </div>
+          </section>
+          <section id="usage-windows" aria-labelledby="usage-windows-title">
+            <div class="usage-section-head">
+              <h2 id="usage-windows-title" class="overview-heading">Quota Windows</h2>
+              <span id="usage-windows-meta" class="usage-section-meta"></span>
+            </div>
+            <div class="panel usage-panel">
+              <div id="usage-snapshot-error" class="usage-local-error" role="alert" hidden>
+                <p id="usage-snapshot-error-text" class="notice-inline"></p>
+                <button type="button" id="usage-snapshot-retry">Retry snapshot read</button>
+              </div>
+              <div id="usage-window-columns" class="usage-window-grid usage-window-columns" aria-hidden="true" hidden>
+                <span>Provider / Scope</span><span>Unit &amp; Period</span><span>Source &amp; Confidence</span><span>Usage &amp; Remaining</span><span>Reset · UTC</span>
+              </div>
+              <ul id="usage-window-rows" class="entry-list" hidden></ul>
+              <div id="usage-window-empty" class="empty" hidden></div>
+              <div id="usage-window-legend" class="quota-legend" aria-hidden="true" hidden>
+                <span class="quota-key">Used</span>
+                <span id="usage-legend-bottleneck" class="quota-key quota-key-bottleneck" hidden>Bottleneck / exhausted / stale</span>
+                <span class="quota-key quota-key-remaining">Remaining</span>
+                <span id="usage-legend-pace" class="quota-key quota-key-pace" hidden>Pace · elapsed window</span>
+              </div>
+            </div>
+          </section>
+        </div>
         <div id="rows" class="section-content"></div>
       </div>
       <section class="gateway panel" aria-labelledby="panel-title">

@@ -5,7 +5,7 @@ priv struct OverviewAccount {
     pub provider_id: str = ""
 }
 
-priv fn overview_accounts(state: DashboardState, snapshot: arahkan.quota.SnapshotV1) -> Map<str, OverviewAccount> {
+priv fn account_identities(state: DashboardState) -> Map<str, OverviewAccount> {
     let accounts: Map<str, OverviewAccount> = Map.new()
     if state.config is .Some(config) {
         for account in config.accounts {
@@ -14,13 +14,32 @@ priv fn overview_accounts(state: DashboardState, snapshot: arahkan.quota.Snapsho
             })
         }
     }
-    for account in snapshot.accounts {
-        if account.label.is_empty() && accounts.contains(account.account_id) { continue }
-        accounts.insert(account.account_id.clone(), OverviewAccount {
-            label: account.label.clone(), provider_id: account.provider_id.clone(),
-        })
+    if state.snapshot is .Some(snapshot) {
+        for account in snapshot.accounts {
+            if account.label.is_empty() && accounts.contains(account.account_id) { continue }
+            accounts.insert(account.account_id.clone(), OverviewAccount {
+                label: account.label.clone(), provider_id: account.provider_id.clone(),
+            })
+        }
     }
     accounts
+}
+
+priv fn window_confidence_label(confidence: arahkan.quota.Confidence) -> str {
+    match confidence {
+        .Exact => "Measured"
+        .Estimated => "Estimated"
+        .Stale => "Stale"
+        .Unknown => "No observations"
+    }
+}
+
+priv fn window_row_key(window: arahkan.quota.Window, metric: str, period: str) -> str {
+    let key_parts: Vec<str> = [
+        window.account_id.clone(), "${window.scope}", window.target_model.clone(),
+        metric.clone(), period.clone(), "${window.period_sec}",
+    ]
+    std.json.encode(key_parts)
 }
 
 priv fn overview_identity(accounts: Map<str, OverviewAccount>, id: str) -> OverviewAccount {
@@ -76,14 +95,7 @@ priv fn quota_row(window: arahkan.quota.Window, account: OverviewAccount, privac
     let remaining_bps = std.num.min(window.remaining_bps, arahkan.quota.BPS_SCALE)
     let metric = window_metric(window.metric)
     let period = window_period(window)
-    let status = if redacted { "Redacted" } else {
-        match window.confidence {
-            .Exact => "Measured"
-            .Estimated => "Estimated"
-            .Stale => "Stale"
-            .Unknown => "No observations"
-        }
-    }
+    let status = if redacted { "Redacted" } else { window_confidence_label(window.confidence) }
     let provider = if privacy { "" } else { window.provider_id.clone() }
     let scope = if window.scope == .Account {
         "Upstream Account"
@@ -94,12 +106,8 @@ priv fn quota_row(window: arahkan.quota.Window, account: OverviewAccount, privac
     } else {
         window.target_model.clone()
     }
-    let key_parts: Vec<str> = [
-        window.account_id.clone(), "${window.scope}", window.target_model.clone(), metric.clone(),
-        period.clone(), "${window.period_sec}",
-    ]
     ViewRow {
-        kind: "meter", key: if privacy { "" } else { std.json.encode(key_parts) },
+        kind: "meter", key: if privacy { "" } else { window_row_key(window, metric, period) },
         label: account.label.clone(), provider_id: provider, status, detail: scope,
         period,
         value: if redacted || !observed { "" } else { remaining_text(remaining_bps) },
@@ -129,7 +137,7 @@ priv fn overview_rows(state: DashboardState) -> Vec<ViewRow> {
     if privacy {
         rows.push(row("privacy", "Privacy Mode", "Account and Provider identities and monetary values are redacted."))
     }
-    let accounts = if privacy { Map.new<str, OverviewAccount>() } else { overview_accounts(state, snapshot) }
+    let accounts = if privacy { Map.new<str, OverviewAccount>() } else { account_identities(state) }
     let reauth_accounts: Set<str> = Set.new()
     for notice in snapshot.needs_reauth {
         let id = if privacy { "" } else { notice.account_id.clone() }

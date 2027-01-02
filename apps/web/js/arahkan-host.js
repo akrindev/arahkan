@@ -8,7 +8,10 @@ import {
   SessionCustody,
   SseConnection,
   classifyAccountToggleResponse,
+  computeElapsedWindowPct,
+  formatResetInfo,
   isAllowedGatewayOrigin,
+  mergeReadFailures,
   parseRowAction,
   preserveRowOrder,
   readPairingLink,
@@ -49,7 +52,10 @@ let backoffMs = BACKOFF_MIN_MS;
 let trapTimes = [];
 let synchronized = false;
 let gatewayUnavailable = false;
+let readFailures = mergeReadFailures({}, {});
+let readFailureStatuses = {};
 let overviewReadFailures = [];
+const usageRetryPending = { budgets: false, snapshot: false };
 let pairingStatus = "idle";
 let retryCode = "";
 let focusAfterPairing = false;
@@ -339,31 +345,138 @@ function api(path, options = {}) {
   return fetch(`${session.origin}${path}`, { ...options, headers });
 }
 
-async function refreshState(signal = eventsConnection.controller?.signal) {
+function isBudgetsPayload(parsed) {
+  return (
+    parsed !== null &&
+    typeof parsed === "object" &&
+    typeof parsed.seq === "number" &&
+    parsed.budgets !== null &&
+    typeof parsed.budgets === "object"
+  );
+}
+
+function isConfigPayload(parsed) {
+  return (
+    parsed !== null &&
+    typeof parsed === "object" &&
+    typeof parsed.seq === "number" &&
+    parsed.gateway !== null &&
+    typeof parsed.gateway === "object"
+  );
+}
+
+function syncOverviewReadFailures() {
+  overviewReadFailures = [
+    readFailures.snapshot && "Quota snapshot",
+    readFailures.config && "Gateway configuration",
+    readFailures.profile && "Route Profile details",
+  ].filter(Boolean);
+}
+
+async function refreshState(signal = eventsConnection.controller?.signal, targets = null) {
   if (!session.token || signal?.aborted) return false;
   const ticket = session.ticket();
   const current = () => !signal?.aborted && session.isCurrent(ticket);
   const timeout = AbortSignal.timeout(10_000);
   const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
-  const read = (path) => api(path, { signal: requestSignal }).then((response) =>
-    response.ok ? response.json() : null).catch(() => null);
-  const [snapshot, config, profile] = await Promise.all([
-    read("/api/v1/snapshot"), read("/api/v1/config"), read("/api/v1/profile"),
+  const want = (key) => !targets || targets.includes(key);
+  const read = (key, path) => (want(key)
+    ? api(path, { signal: requestSignal }).then(async (response) => ({
+      status: response.status,
+      data: response.ok ? await response.json().catch(() => null) : null,
+    })).catch(() => ({ status: 0, data: null }))
+    : Promise.resolve(undefined));
+  const [snapRes, budgetsRes, configRes, profileRes] = await Promise.all([
+    read("snapshot", "/api/v1/snapshot"),
+    read("budgets", "/api/v1/budgets"),
+    read("config", "/api/v1/config"),
+    read("profile", "/api/v1/profile"),
   ]);
   if (!current()) return false;
-  overviewReadFailures = [
-    !config && "Gateway configuration",
-    !profile && "Route Profile details",
-  ].filter(Boolean);
-  if (!isSnapshotPayload(snapshot)) return false;
+  const responses = [snapRes, budgetsRes, configRes, profileRes].filter(Boolean);
+  if (responses.some((res) => res.status === 401)) {
+    await handleSessionExpired("This pairing session expired or was revoked. Pair this browser again to resume.");
+    return false;
+  }
+  const snapshot = snapRes?.data ?? null;
+  const budgets = budgetsRes?.data ?? null;
+  const config = configRes?.data ?? null;
+  const profile = profileRes?.data ?? null;
+  const updates = {};
+  const snapshotOk = want("snapshot") && isSnapshotPayload(snapshot);
+  const budgetsOk = want("budgets") && isBudgetsPayload(budgets);
+  const configOk = want("config") && isConfigPayload(config);
+  const profileOk = want("profile") && Boolean(profile);
+  const record = (key, ok, res) => {
+    updates[key] = !ok;
+    if (ok) delete readFailureStatuses[key];
+    else readFailureStatuses[key] = res?.status ?? 0;
+  };
+  if (want("snapshot")) record("snapshot", snapshotOk, snapRes);
+  if (want("budgets")) record("budgets", budgetsOk, budgetsRes);
+  if (want("config")) record("config", configOk, configRes);
+  if (want("profile")) record("profile", profileOk, profileRes);
+  readFailures = mergeReadFailures(readFailures, updates);
+  syncOverviewReadFailures();
+
+  const anyPrimary = snapshotOk || budgetsOk || configOk;
+  if (!anyPrimary && !profileOk) {
+    render();
+    return false;
+  }
   const now = Date.now();
   // The snapshot precedes the other envelopes that advance the shared sequence.
-  await push({ type: "snapshot", snapshot, now_ms: now }, signal);
+  if (snapshotOk) await push({ type: "snapshot", snapshot, now_ms: now }, signal);
   if (!current()) return false;
-  if (config) await push({ type: "config", config, now_ms: now }, signal);
+  if (budgetsOk) await push({ type: "budgets", budgets_response: budgets, now_ms: now }, signal);
   if (!current()) return false;
-  if (profile) await push({ type: "profile", profile_response: profile }, signal);
-  return current();
+  if (configOk) await push({ type: "config", config, now_ms: now }, signal);
+  if (!current()) return false;
+  if (profileOk) await push({ type: "profile", profile_response: profile }, signal);
+  if (!current()) return false;
+  if (anyPrimary) render();
+  return anyPrimary;
+}
+
+async function retryUsageRead(scope) {
+  if (!session.token || usageRetryPending[scope]) return;
+  const ticket = session.ticket();
+  const targets = scope === "budgets" ? ["budgets", "config"] : ["snapshot"];
+  usageRetryPending[scope] = true;
+  showFeedback("");
+  renderUsageSection();
+  try {
+    const ok = await refreshState(undefined, targets);
+    if (!session.isCurrent(ticket)) return;
+    const cleared = scope === "budgets"
+      ? (!readFailures.budgets && !readFailures.config)
+      : !readFailures.snapshot;
+    if (ok && cleared) {
+      if (scope === "snapshot" && eventsConnection.active && !synchronized) {
+        synchronized = true;
+        await push({ type: "connection", state: "connected", now_ms: Date.now() });
+        if (!session.isCurrent(ticket)) return;
+      }
+      showFeedback(scope === "budgets" ? "Budget configuration reloaded." : "Quota snapshot reloaded.");
+    } else if (!synchronized && !eventsConnection.active) {
+      reconnectNow();
+    } else {
+      const forbidden = scope === "budgets"
+        ? (readFailureStatuses.budgets === 403 || readFailureStatuses.config === 403)
+        : readFailureStatuses.snapshot === 403;
+      const reason = forbidden
+        ? "This session does not have permission to read the requested Gateway data (HTTP 403)."
+        : scope === "budgets"
+          ? "Budget configuration could not be reloaded. Available Usage data remains visible."
+          : "Quota snapshot could not be reloaded. Configured budgets remain visible.";
+      showBanner(reason);
+    }
+  } finally {
+    if (session.isCurrent(ticket)) {
+      usageRetryPending[scope] = false;
+      renderUsageSection();
+    }
+  }
 }
 
 // ---------- SSE over fetch() ----------
@@ -428,8 +541,13 @@ async function runEvents(signal) {
     lastFrameAt = Date.now();
     lastStaleRestartAt = 0;
     gatewayUnavailable = false;
-    synchronized = true;
-    await push({ type: "connection", state: "connected", now_ms: Date.now() }, signal);
+    if (!readFailures.snapshot) {
+      synchronized = true;
+      await push({ type: "connection", state: "connected", now_ms: Date.now() }, signal);
+    } else {
+      synchronized = false;
+      await push({ type: "connection", state: "disconnected_stale", now_ms: Date.now() }, signal);
+    }
     if (focusAfterPairing && !signal.aborted && session.isCurrent(ticket)) {
       focusAfterPairing = false;
       if (document.activeElement === document.body) $("section-title").focus({ preventScroll: true });
@@ -489,7 +607,14 @@ async function handleFrame(frame, ticket, signal) {
     try {
       const parsed = JSON.parse(data.join("\n"));
       if (isSnapshotPayload(parsed)) {
+        readFailures = mergeReadFailures(readFailures, { snapshot: false });
+        delete readFailureStatuses.snapshot;
+        syncOverviewReadFailures();
         await push({ type: "snapshot", snapshot: parsed, now_ms: now }, signal);
+        if (session.isCurrent(ticket) && !synchronized) {
+          synchronized = true;
+          await push({ type: "connection", state: "connected", now_ms: now }, signal);
+        }
         return;
       }
     } catch { /* fall through to the generic event */ }
@@ -551,7 +676,11 @@ async function exchangePairingCode(code, focus = false) {
 function resetConnection() {
   synchronized = false;
   gatewayUnavailable = false;
+  readFailures = mergeReadFailures({}, {});
+  readFailureStatuses = {};
   overviewReadFailures = [];
+  usageRetryPending.budgets = false;
+  usageRetryPending.snapshot = false;
   lastEventId = null;
   lastFrameAt = 0;
   lastStaleRestartAt = 0;
@@ -707,7 +836,7 @@ const SECTION_DESCRIPTIONS = {
   overview: "",
   providers: "Manage Upstream Accounts and inspect Provider configuration.",
   routes: "Switch the active Route Profile or inspect configured Routes.",
-  usage: "Observed Quota Windows and budget warnings.",
+  usage: "Quota Windows by period and unit alongside monthly budget thresholds and warnings.",
   settings: "",
 };
 const GROUPS = {
@@ -1010,10 +1139,6 @@ function updateText(node, text, animate = false) {
 }
 
 const ATTENTION_ICONS = { reauth: "lock", budget: "budget", bottleneck: "quota", setup: "providers" };
-const resetTimeFormat = new Intl.DateTimeFormat(undefined, {
-  timeZone: "UTC", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
-  hourCycle: "h23",
-});
 
 function updateMark(node, provider, glyph) {
   const id = provider || glyph;
@@ -1084,13 +1209,13 @@ function renderQuota(node, row) {
   }
   updateText(capacity.lastChild, row.value, true);
   capacity.hidden = !known;
-  const date = new Date(row.reset_ms);
-  if (row.reset_ms && !Number.isNaN(date.getTime())) {
-    reset.dateTime = date.toISOString();
-    updateText(reset, "Resets " + resetTimeFormat.format(date) + " UTC");
+  const resetInfo = formatResetInfo(row.reset_ms, Date.now());
+  if (resetInfo.known) {
+    reset.dateTime = resetInfo.iso;
+    updateText(reset, resetInfo.absolute);
   } else {
     reset.removeAttribute("datetime");
-    updateText(reset, "Reset unknown");
+    updateText(reset, resetInfo.absolute);
   }
   return node;
 }
@@ -1133,8 +1258,15 @@ function renderOverview() {
   const profile = $("overview-profile");
   if (!profile.firstChild) profile.append(icon("routes"), el("span", null, activeProfile.label), el("strong"));
   updateText(profile.lastChild, activeProfile.value, true);
-  $("overview-status").dataset.state = synchronized ? "live" : "stale";
-  updateText($("snapshot-status"), synchronized ? "Snapshot current" : "Snapshot stale · read-only");
+  $("overview-status").dataset.state = synchronized && !readFailures.snapshot ? "live" : "stale";
+  updateText(
+    $("snapshot-status"),
+    readFailures.snapshot
+      ? "Quota snapshot unavailable · read-only"
+      : synchronized
+        ? "Snapshot current"
+        : "Snapshot stale · read-only",
+  );
   const routes = view.rows.find((row) => row.kind === "inventory" && row.label === "Routes");
   $("overview-routes").hidden = !routes || overviewReadFailures.includes("Gateway configuration");
   if (routes) updateText($("overview-routes"), routes.value + (routes.value === "1" ? " Route configured" : " Routes configured"));
@@ -1517,6 +1649,379 @@ function renderProvidersSection() {
   if (noteRow) updateText($("providers-admin-note"), noteRow.detail);
 }
 
+function usageStatusTone(status, bottleneck) {
+  if (status === "Hard cap" || status === "Exhausted" || status === "Exhausted · Stale") return "accent";
+  if (bottleneck || status === "Soft warning" || status === "Stale") return "warning";
+  if (status === "Measured" || status === "Configured") return "ready";
+  if (status === "Estimated") return "info";
+  return "muted";
+}
+
+function buildPaceSvg(elapsedPct) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 100 8");
+  svg.setAttribute("preserveAspectRatio", "none");
+  svg.setAttribute("aria-hidden", "true");
+  svg.classList.add("usage-meter-pace-svg");
+  const halo = document.createElementNS(svg.namespaceURI, "line");
+  halo.setAttribute("x1", String(elapsedPct));
+  halo.setAttribute("x2", String(elapsedPct));
+  halo.setAttribute("y1", "0");
+  halo.setAttribute("y2", "8");
+  halo.setAttribute("vector-effect", "non-scaling-stroke");
+  halo.classList.add("usage-meter-pace-halo");
+  const line = document.createElementNS(svg.namespaceURI, "line");
+  line.setAttribute("x1", String(elapsedPct));
+  line.setAttribute("x2", String(elapsedPct));
+  line.setAttribute("y1", "0");
+  line.setAttribute("y2", "8");
+  line.setAttribute("vector-effect", "non-scaling-stroke");
+  line.classList.add("usage-meter-pace-line");
+  svg.append(halo, line);
+  return svg;
+}
+
+function syncPaceMarker(track, resetMs, periodSec, nowMs, showPace) {
+  const existingSvg = track.querySelector(".usage-meter-pace-svg");
+  const elapsed = showPace ? computeElapsedWindowPct(resetMs, periodSec, nowMs) : null;
+  if (elapsed == null) {
+    existingSvg?.remove();
+    return false;
+  }
+  if (existingSvg) {
+    for (const line of existingSvg.children) {
+      line.setAttribute("x1", String(elapsed));
+      line.setAttribute("x2", String(elapsed));
+    }
+  } else {
+    track.append(buildPaceSvg(elapsed));
+  }
+  return true;
+}
+
+function renderUsageReadError({ boxId, textId, retryId, failed, text, pending, idleLabel }) {
+  const retryBtn = $(retryId);
+  if (!failed && document.activeElement === retryBtn) $("section-title").focus();
+  $(boxId).hidden = !failed;
+  if (!failed) return;
+  const target = $(textId);
+  if (!target.firstChild) target.replaceChildren(icon("offline"), el("span", null, text));
+  else updateText(target.lastChild, text);
+  retryBtn.hidden = !session.token;
+  retryBtn.dataset.pending = String(pending);
+  retryBtn.setAttribute("aria-busy", String(pending));
+  retryBtn.setAttribute("aria-disabled", String(pending));
+  updateText(retryBtn.lastChild, pending ? "Retrying…" : idleLabel);
+}
+
+function renderBudgetAlertRow(node, row) {
+  if (!node) {
+    node = el("li", "usage-budget-alert");
+    const mark = el("span", "usage-budget-alert-mark");
+    const body = el("div", "usage-budget-alert-body");
+    const title = el("div", "usage-budget-alert-title");
+    title.append(el("strong"), el("span", "usage-budget-alert-scope"));
+    body.append(title);
+    const figure = el("div", "usage-budget-alert-figure");
+    figure.append(el("span", "datum"), el("span", "muted"));
+    node.append(mark, body, figure);
+  }
+  const hardCap = row.status === "Hard cap";
+  node.dataset.severity = hardCap ? "hard_cap" : "soft_warning";
+  updateMark(node.querySelector(".usage-budget-alert-mark"), row.provider_id, hardCap ? "offline" : "budget");
+  updateText(node.querySelector(".usage-budget-alert-title strong"), row.label);
+  const scopePrefix = row.provider_id ? (providerIdentity(row.provider_id)?.[0] ?? row.provider_id) + " · " : "";
+  updateText(node.querySelector(".usage-budget-alert-scope"), scopePrefix + row.detail);
+  updateText(node.querySelector(".usage-budget-alert-figure .datum"), row.value, true);
+  const budgetNote = node.querySelector(".usage-budget-alert-figure .muted");
+  updateText(budgetNote, row.budget);
+  budgetNote.hidden = !row.budget;
+  return node;
+}
+
+function renderBudgetRow(node, row) {
+  if (!node) {
+    node = el("li", "usage-budget-row");
+    const identity = el("div", "usage-budget-identity");
+    const text = el("div");
+    text.append(el("strong"), el("p", "usage-budget-detail"));
+    identity.append(el("span", "row-mark"), text);
+    const status = el("span", "status-indicator");
+    const amount = el("span", "datum usage-budget-amount");
+    node.append(identity, status, amount);
+  }
+  const isGlobal = row.kind === "budget_global";
+  updateMark(node.querySelector(".row-mark"), row.provider_id, isGlobal ? "budget" : "providers");
+  const providerName = row.provider_id ? (providerIdentity(row.provider_id)?.[0] ?? row.provider_id) : "";
+  const titleText = providerName && !row.label.toLowerCase().includes(providerName.toLowerCase())
+    ? `${providerName} · ${row.label}`
+    : row.label;
+  updateText(node.querySelector(".usage-budget-identity strong"), titleText);
+  updateText(node.querySelector(".usage-budget-detail"), row.detail);
+  const status = node.querySelector(".status-indicator");
+  status.dataset.tone = usageStatusTone(row.status, false);
+  updateText(status, row.status, true);
+  updateText(node.querySelector(".usage-budget-amount"), row.value, true);
+  return node;
+}
+
+function renderUsageWindowRow(node, row, nowMs) {
+  if (!node) {
+    node = el("li", "usage-window-item usage-window-grid");
+    const identity = el("div", "usage-window-identity");
+    const idText = el("div");
+    idText.append(el("strong"), el("span", "usage-window-scope"));
+    identity.append(el("span", "row-mark"), idText);
+
+    const unitCell = el("div", "usage-window-cell");
+    unitCell.append(
+      el("span", "mobile-field-label", "Unit & Period"),
+      el("span", "usage-window-metric"),
+      el("span", "usage-window-period"),
+    );
+
+    const obsCell = el("div", "usage-window-cell");
+    obsCell.append(
+      el("span", "mobile-field-label", "Source & Confidence"),
+      el("span", "status-indicator"),
+      el("span", "usage-window-source"),
+      el("span", "usage-bottleneck-tag", "Bottleneck"),
+    );
+
+    const meterBlock = el("div", "usage-meter-block");
+    meterBlock.append(el("span", "mobile-field-label", "Usage & Remaining"));
+    const meterRow = el("div", "usage-meter-row");
+    const track = el("div", "usage-meter-track");
+    const meter = document.createElement("meter");
+    meter.min = 0;
+    meter.max = 10_000;
+    track.append(meter);
+    meterRow.append(track, el("span", "datum usage-meter-pct"));
+    meterBlock.append(meterRow, el("span", "usage-meter-capacity"));
+
+    const resetCell = el("div", "usage-window-reset");
+    resetCell.append(
+      el("span", "mobile-field-label", "Reset · UTC"),
+      el("time"),
+      el("span", "usage-window-countdown"),
+    );
+
+    node.append(identity, unitCell, obsCell, meterBlock, resetCell);
+  }
+
+  const hasBrandLogo = Boolean(row.provider_id && providerIdentity(row.provider_id));
+  updateMark(node.querySelector(".usage-window-identity .row-mark"), hasBrandLogo ? row.provider_id : "", "providers");
+  const providerName = row.provider_id ? (providerIdentity(row.provider_id)?.[0] ?? row.provider_id) : "";
+  updateText(node.querySelector(".usage-window-identity strong"), providerName || row.label);
+  const scopeParts = providerName ? [row.label, row.detail] : [row.detail];
+  updateText(node.querySelector(".usage-window-scope"), scopeParts.filter(Boolean).join(" · "));
+
+  updateText(node.querySelector(".usage-window-metric"), row.metric);
+  updateText(node.querySelector(".usage-window-period"), row.period);
+
+  const statusNode = node.querySelector(".status-indicator");
+  statusNode.dataset.tone = usageStatusTone(row.status, row.bottleneck);
+  updateText(statusNode, row.status, true);
+  // Preserve explicit confidence alongside source when status is Exhausted or Redacted.
+  const sourceDetail = row.confidence && row.confidence !== row.status
+    ? `${row.confidence} · ${row.source}`
+    : row.source;
+  updateText(node.querySelector(".usage-window-source"), sourceDetail);
+  node.querySelector(".usage-bottleneck-tag").hidden = !row.bottleneck;
+
+  node.dataset.status = row.status.toLowerCase();
+  node.dataset.confidence = row.confidence.toLowerCase();
+  node.dataset.bottleneck = String(row.bottleneck);
+  node.dataset.resetMs = row.reset_ms ? String(row.reset_ms) : "";
+  node.dataset.periodSec = row.period_sec ? String(row.period_sec) : "";
+
+  const track = node.querySelector(".usage-meter-track");
+  const meter = track.querySelector("meter");
+  const known = row.remaining_bps != null;
+  track.hidden = !known;
+  const freshPace = known && synchronized && row.confidence !== "Stale";
+  if (known) {
+    meter.value = meter.max - row.remaining_bps;
+    meter.setAttribute("aria-label", `${row.metric} used for ${row.label} (${row.period})`);
+  }
+  syncPaceMarker(track, row.reset_ms, row.period_sec, nowMs, freshPace);
+  updateText(node.querySelector(".usage-meter-pct"), row.value, true);
+  updateText(node.querySelector(".usage-meter-capacity"), row.capacity, true);
+
+  const resetInfo = formatResetInfo(row.reset_ms, nowMs);
+  const timeEl = node.querySelector(".usage-window-reset time");
+  const countEl = node.querySelector(".usage-window-countdown");
+  if (resetInfo.known) {
+    timeEl.dateTime = resetInfo.iso;
+    updateText(timeEl, resetInfo.absolute);
+    updateText(countEl, resetInfo.countdown);
+  } else {
+    timeEl.removeAttribute("datetime");
+    updateText(timeEl, resetInfo.absolute);
+    updateText(countEl, "");
+  }
+  return node;
+}
+
+function updateUsageCountdowns() {
+  if (!view || view.section !== "usage" || !view.last_sync_ms) return;
+  const nowMs = Date.now();
+  let anyPace = false;
+  for (const node of $("usage-window-rows").children) {
+    const resetMs = Number(node.dataset.resetMs || 0);
+    const periodSec = Number(node.dataset.periodSec || 0);
+    const timeEl = node.querySelector(".usage-window-reset time");
+    const countEl = node.querySelector(".usage-window-countdown");
+    const info = formatResetInfo(resetMs, nowMs);
+    if (info.known) {
+      timeEl.dateTime = info.iso;
+      if (timeEl.textContent !== info.absolute) timeEl.textContent = info.absolute;
+      if (countEl.textContent !== info.countdown) countEl.textContent = info.countdown;
+    }
+    const track = node.querySelector(".usage-meter-track");
+    if (track && !track.hidden) {
+      const freshPace = synchronized && node.dataset.confidence !== "stale";
+      if (syncPaceMarker(track, resetMs, periodSec, nowMs, freshPace)) anyPace = true;
+    }
+  }
+  $("usage-legend-pace").hidden = !anyPace;
+}
+
+function renderUsageSection() {
+  const active = view.section === "usage" && view.last_sync_ms > 0;
+  $("usage-content").hidden = !active;
+  if (!active) {
+    $("usage-budget-alerts").replaceChildren();
+    $("usage-budget-list").replaceChildren();
+    $("usage-window-rows").replaceChildren();
+    return;
+  }
+
+  const nowMs = Date.now();
+  const stale = !synchronized && !readFailures.snapshot && view.last_sync_ms > 0;
+  const privacy = view.rows.find((row) => row.kind === "privacy");
+  const noticeParts = [];
+  if (stale) noticeParts.push("Snapshot stale. Showing the last synchronized Quota Windows and budgets until synchronization returns.");
+  if (privacy) noticeParts.push(`${privacy.label}. ${privacy.value}`);
+  const noticeText = noticeParts.join(" ");
+  $("usage-notice").hidden = !noticeText;
+  const noticeEl = $("usage-notice-text");
+  const noticeGlyph = stale ? "offline" : "lock";
+  if (noticeText) {
+    if (noticeEl.dataset.glyph !== noticeGlyph) {
+      noticeEl.dataset.glyph = noticeGlyph;
+      noticeEl.replaceChildren(icon(noticeGlyph), el("span", null, noticeText));
+    } else {
+      updateText(noticeEl.lastChild, noticeText);
+    }
+  } else {
+    noticeEl.replaceChildren();
+    delete noticeEl.dataset.glyph;
+  }
+
+  const budgetAlerts = view.rows.filter((row) => row.kind === "budget_alert");
+  const budgetRows = view.rows.filter((row) => row.kind === "budget_global" || row.kind === "budget_account");
+  const budgetErrorRow = view.rows.find((row) => row.kind === "budget_read_error");
+  const budgetNote = view.rows.find((row) => row.kind === "note");
+  const budgetFailed = Boolean(budgetErrorRow || readFailures.budgets || readFailures.config);
+
+  updateText(
+    $("usage-budgets-meta"),
+    privacy ? "Monetary figures redacted" : (budgetRows.length ? "USD · Monthly" : ""),
+  );
+
+  const budgetForbidden = readFailureStatuses.budgets === 403 || readFailureStatuses.config === 403;
+  const budgetErrText = budgetForbidden
+    ? "This session does not have permission to read budget configuration (HTTP 403)."
+    : budgetErrorRow
+      ? `${budgetErrorRow.label}. ${budgetErrorRow.value}`
+      : (readFailures.budgets && readFailures.config
+        ? "Budget and configuration reads could not be refreshed. Available Usage data remains visible."
+        : readFailures.budgets
+          ? "The Gateway budgets read could not be refreshed. Available Usage data remains visible."
+          : "Per-Upstream Account budget configuration could not be refreshed. Available Usage data remains visible.");
+  renderUsageReadError({
+    boxId: "usage-budget-error",
+    textId: "usage-budget-error-text",
+    retryId: "usage-budget-retry",
+    failed: budgetFailed,
+    text: budgetErrText,
+    pending: usageRetryPending.budgets,
+    idleLabel: "Retry budget read",
+  });
+
+  const alertsList = $("usage-budget-alerts");
+  alertsList.hidden = !budgetAlerts.length;
+  reconcile(alertsList, budgetAlerts, (row) => row.key, renderBudgetAlertRow);
+
+  const budgetsList = $("usage-budget-list");
+  budgetsList.hidden = !budgetRows.length;
+  reconcile(budgetsList, budgetRows, (row) => row.key, renderBudgetRow);
+
+  $("usage-budget-note").hidden = !budgetNote;
+  if (budgetNote) updateText($("usage-budget-note"), budgetNote.detail);
+
+  const windows = view.rows.filter((row) => row.kind === "meter");
+  const snapshotErrorRow = view.rows.find((row) => row.kind === "snapshot_read_error");
+  const quotaEmptyRow = view.rows.find((row) => row.kind === "quota_empty");
+  const snapshotFailed = Boolean(snapshotErrorRow || readFailures.snapshot);
+
+  const distinctUnits = new Set(windows.map((row) => row.metric)).size;
+  updateText(
+    $("usage-windows-meta"),
+    windows.length
+      ? `${windows.length} ${windows.length === 1 ? "window" : "windows"} · ${distinctUnits} ${distinctUnits === 1 ? "unit" : "units"}`
+      : "",
+  );
+
+  const snapErrText = readFailureStatuses.snapshot === 403
+    ? "This session does not have permission to read the Gateway quota snapshot (HTTP 403)."
+    : snapshotErrorRow
+      ? `${snapshotErrorRow.label}. ${snapshotErrorRow.value}`
+      : "The Gateway quota snapshot could not be refreshed. Configured budgets remain visible.";
+  renderUsageReadError({
+    boxId: "usage-snapshot-error",
+    textId: "usage-snapshot-error-text",
+    retryId: "usage-snapshot-retry",
+    failed: snapshotFailed,
+    text: snapErrText,
+    pending: usageRetryPending.snapshot,
+    idleLabel: "Retry snapshot read",
+  });
+
+  const windowList = $("usage-window-rows");
+  const listHadFocus = windowList.contains(document.activeElement);
+  const orderedWindows = orderedByMountedKeys(windowList, windows, (row) => row.key, listHadFocus);
+  $("usage-window-columns").hidden = !orderedWindows.length;
+  windowList.hidden = !orderedWindows.length;
+  reconcile(windowList, orderedWindows, (row) => row.key, (node, row) => renderUsageWindowRow(node, row, nowMs));
+
+  const emptyBox = $("usage-window-empty");
+  emptyBox.hidden = !quotaEmptyRow;
+  if (quotaEmptyRow) {
+    if (!emptyBox.firstChild) {
+      emptyBox.replaceChildren(icon("quota"), el("p", "entry-name", quotaEmptyRow.label), el("p", "muted", quotaEmptyRow.value));
+    } else {
+      updateText(emptyBox.children[1], quotaEmptyRow.label);
+      updateText(emptyBox.children[2], quotaEmptyRow.value);
+    }
+  }
+
+  const anyObservedMeter = orderedWindows.some((row) => row.remaining_bps != null);
+  const anyWarningMeter = orderedWindows.some(
+    (row) => row.remaining_bps != null && (
+      row.bottleneck || row.status === "Exhausted" || row.status === "Exhausted · Stale" || row.status === "Stale"
+    ),
+  );
+  const anyPace = synchronized && orderedWindows.some(
+    (row) => row.remaining_bps != null && row.confidence !== "Stale"
+      && computeElapsedWindowPct(row.reset_ms, row.period_sec, nowMs) != null,
+  );
+  $("usage-window-legend").hidden = !anyObservedMeter;
+  $("usage-legend-bottleneck").hidden = !anyWarningMeter;
+  $("usage-legend-pace").hidden = !anyPace;
+}
+
 const syncTimeFormat = new Intl.DateTimeFormat(undefined, { timeStyle: "medium" });
 
 function renderGateway() {
@@ -1684,7 +2189,8 @@ function render() {
   setNotice("banner", errorMessage);
   renderOverview();
   renderProvidersSection();
-  $("rows").hidden = !$("overview-content").hidden || !$("providers-content").hidden;
+  renderUsageSection();
+  $("rows").hidden = !$("overview-content").hidden || !$("providers-content").hidden || !$("usage-content").hidden;
   if (dashboard && !$("rows").hidden) renderContent();
   renderProviders();
   renderGateway();
@@ -1716,10 +2222,22 @@ async function boot() {
   initTheme();
   $("attention-title").prepend(icon("offline"));
   $("quota-title").prepend(icon("quota"));
+  $("usage-budgets-title").prepend(icon("budget"));
+  $("usage-windows-title").prepend(icon("quota"));
   $("overview-retry").prepend(icon("retry"));
   $("overview-retry").addEventListener("click", reconnectNow);
   $("providers-retry").prepend(icon("retry"));
   $("providers-retry").addEventListener("click", reconnectNow);
+  $("usage-budget-retry").replaceChildren(icon("retry"), el("span", null, "Retry budget read"));
+  $("usage-budget-retry").addEventListener("click", (event) => {
+    if (event.currentTarget.getAttribute("aria-disabled") === "true") return;
+    retryUsageRead("budgets");
+  });
+  $("usage-snapshot-retry").replaceChildren(icon("retry"), el("span", null, "Retry snapshot read"));
+  $("usage-snapshot-retry").addEventListener("click", (event) => {
+    if (event.currentTarget.getAttribute("aria-disabled") === "true") return;
+    retryUsageRead("snapshot");
+  });
   $("provider-groups").addEventListener("focusout", () => {
     queueMicrotask(() => {
       if (view.section === "providers" && !$("provider-groups").contains(document.activeElement)) {
@@ -1831,6 +2349,7 @@ async function boot() {
   });
   setInterval(async () => {
     const now = Date.now();
+    updateUsageCountdowns();
     if (session.token && lastFrameAt && now - lastFrameAt > STALE_AFTER_MS) {
       synchronized = false;
       await push({ type: "tick", now_ms: now });

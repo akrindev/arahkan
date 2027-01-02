@@ -5,7 +5,10 @@ import {
   SessionCustody,
   SseConnection,
   classifyAccountToggleResponse,
+  computeElapsedWindowPct,
+  formatResetInfo,
   isAllowedGatewayOrigin,
+  mergeReadFailures,
   preserveRowOrder,
   readPairingLink,
   requestPairingSession,
@@ -261,4 +264,66 @@ test("preserveRowOrder defers reordering while a row is in use and restores Gate
     preserveRowOrder(["a", "b", "c"], ["c", "a", "d"], false),
     ["c", "a", "d"],
   );
+});
+
+test("formatResetInfo distinguishes unknown reset, explicit UTC with countdown, and elapsed reset", () => {
+  const now = Date.UTC(2027, 0, 2, 12, 0, 0);
+  assert.deepEqual(formatResetInfo(null, now), {
+    known: false,
+    absolute: "Reset unknown",
+    countdown: "",
+    iso: "",
+  });
+  assert.deepEqual(formatResetInfo(0, now), {
+    known: false,
+    absolute: "Reset unknown",
+    countdown: "",
+    iso: "",
+  });
+
+  const underMin = formatResetInfo(now + 25_000, now);
+  assert.equal(underMin.known, true);
+  assert.match(underMin.absolute, /UTC$/);
+  assert.equal(underMin.countdown, "in <1m");
+
+  const mins = formatResetInfo(now + 44 * 60_000, now);
+  assert.equal(mins.countdown, "in 44m");
+
+  const hours = formatResetInfo(now + (2 * 3600 + 4 * 60) * 1000, now);
+  assert.equal(hours.countdown, "in 2h 04m");
+  assert.match(hours.absolute, /14:04 UTC$/);
+
+  const days = formatResetInfo(now + (3 * 86400 + 20 * 3600) * 1000, now);
+  assert.equal(days.countdown, "in 3d 20h");
+
+  const elapsed = formatResetInfo(now - 60_000, now);
+  assert.equal(elapsed.known, true);
+  assert.equal(elapsed.countdown, "Reset due");
+});
+
+test("computeElapsedWindowPct returns elapsed percent only when period start and end are determinable", () => {
+  const now = 1_700_000_000_000;
+  // 5h window (18,000s), 25% remaining -> 75% elapsed
+  assert.equal(computeElapsedWindowPct(now + 4_500_000, 18_000, now), 75);
+  // Near-endpoint clamping keeps marker strictly inside (0, 100)
+  assert.equal(computeElapsedWindowPct(now + 17_999_999, 18_000, now), 0.5);
+  assert.equal(computeElapsedWindowPct(now + 1, 18_000, now), 99.5);
+  // Unknown reset or non-determinable period (BillingCycle / Balance -> null or 0)
+  assert.equal(computeElapsedWindowPct(0, 18_000, now), null);
+  assert.equal(computeElapsedWindowPct(now + 4_500_000, null, now), null);
+  assert.equal(computeElapsedWindowPct(now + 4_500_000, 0, now), null);
+  // Outside active period bounds
+  assert.equal(computeElapsedWindowPct(now - 1000, 18_000, now), null);
+  assert.equal(computeElapsedWindowPct(now + 20_000_000, 18_000, now), null);
+});
+
+test("mergeReadFailures updates targeted retry outcomes without losing other failure flags", () => {
+  const initial = mergeReadFailures({}, { snapshot: false, budgets: true, config: true, profile: false });
+  assert.deepEqual(initial, { snapshot: false, budgets: true, config: true, profile: false });
+
+  const afterBudgetRetry = mergeReadFailures(initial, { budgets: false, config: false });
+  assert.deepEqual(afterBudgetRetry, { snapshot: false, budgets: false, config: false, profile: false });
+
+  const snapOnlyFail = mergeReadFailures(afterBudgetRetry, { snapshot: true });
+  assert.deepEqual(snapOnlyFail, { snapshot: true, budgets: false, config: false, profile: false });
 });

@@ -499,3 +499,277 @@ test "Dashboard enables Privacy Mode through the session-allowed config patch" {
     assert patch.cors_allow_origins.is_none()
     assert patch.allow_private_network.is_none()
 }
+
+test "Dashboard Usage separates Quota Window units, periods, sources, confidence, valid zero, and bottleneck" {
+    let config = sample_config()
+    config.budgets = arahkan.domain.BudgetsView {
+        global_monthly_usd: .Some("250.00"),
+        soft_warning_pct: 80,
+    }
+    config.accounts = [
+        arahkan.domain.MaskedAccountView {
+            id: "claude-team", provider_id: "anthropic", label: "Claude Team", enabled: true,
+            poll_usage: true, tier: "subscription", monthly_budget_usd: .Some("60.00"),
+            budget_soft_warning_pct: 75, budget_hard_cap: true,
+        },
+        arahkan.domain.MaskedAccountView {
+            id: "openai-payg", provider_id: "openai", label: "OpenAI PAYG", enabled: true,
+            poll_usage: true, tier: "pay-as-you-go", monthly_budget_usd: .None,
+            budget_soft_warning_pct: 80, budget_hard_cap: false,
+        },
+    ]
+    let snapshot = arahkan.quota.SnapshotV1 {
+        seq: 12, generated_at_ms: 10_000, active_profile: "balanced",
+        accounts: [],
+        windows: [
+            arahkan.quota.Window {
+                scope: .Account, account_id: "claude-team", provider_id: "anthropic",
+                metric: .Requests, kind: .Rolling, period_sec: 18_000,
+                limit_units: 100, used_units: 100, remaining_units: 0, remaining_bps: 0,
+                resets_at_ms: 28_000, source: .LiveHeaders, confidence: .Exact, is_bottleneck: true,
+            },
+            arahkan.quota.Window {
+                scope: .Model, account_id: "claude-team", provider_id: "anthropic", target_model: "claude-sonnet-4-5",
+                metric: .Tokens, kind: .Fixed, period_sec: 60,
+                limit_units: 1_000_000, used_units: 400_000, remaining_units: 600_000, remaining_bps: 6000,
+                resets_at_ms: 70_000, source: .LocalOptimistic, confidence: .Estimated,
+            },
+            arahkan.quota.Window {
+                scope: .Account, account_id: "openai-payg", provider_id: "openai",
+                metric: .Credits, kind: .Balance, period_sec: 0,
+                limit_units: 500, used_units: 125, remaining_units: 375, remaining_bps: 7500,
+                resets_at_ms: 0, source: .UsageApi, confidence: .Stale,
+            },
+            arahkan.quota.Window {
+                scope: .Model, account_id: "openai-payg", provider_id: "openai", target_model: "gpt-4.1",
+                metric: .InputTokens, kind: .BillingCycle, period_sec: 0,
+                limit_units: 50_000, used_units: 0, remaining_units: 50_000, remaining_bps: 10_000,
+                resets_at_ms: 0, source: .LimitFeedDefault, confidence: .Unknown,
+            },
+        ],
+        budget_warnings: [
+            arahkan.quota.BudgetWarning {
+                scope: "account", account_id: "claude-team", used_pct: 82,
+                hard_capped: false, spent_usd: "49.20", limit_usd: "60.00",
+            },
+            arahkan.quota.BudgetWarning {
+                scope: "global", account_id: "", used_pct: 104,
+                hard_capped: true, spent_usd: "260.00", limit_usd: "250.00",
+            },
+        ],
+    }
+    let state = DashboardState.new()
+    update(mut state, .ConnectionChanged(.Connected, 10_000))
+    update(mut state, .ConfigReceived(move config, 10_000))
+    update(mut state, .SnapshotReceived(move snapshot, 10_000))
+    update(mut state, .SelectSection(.Usage))
+    let view = render(state, 1440)
+
+    let alerts = view.rows.filter { row => row.kind == "budget_alert" }
+    assert alerts.len() == 2
+    assert alerts[0].status == "Hard cap"
+    assert alerts[0].detail == "Gateway monthly budget"
+    assert alerts[0].value == "104% used"
+    assert alerts[0].budget == "$260.00 of $250.00 USD"
+    assert alerts[1].status == "Soft warning"
+    assert alerts[1].detail == "Claude Team"
+    assert alerts[1].value == "82% used"
+
+    let globals = view.rows.filter { row => row.kind == "budget_global" }
+    assert globals.len() == 1
+    assert globals[0].value == "$250.00 USD / month"
+    assert globals[0].status == "Hard cap"
+
+    let acct_budgets = view.rows.filter { row => row.kind == "budget_account" }
+    assert acct_budgets.len() == 2
+    assert acct_budgets[0].value == "$60.00 USD / month"
+    assert acct_budgets[0].status == "Soft warning"
+    assert acct_budgets[1].value == "Not configured"
+    assert acct_budgets[1].status == "Not configured"
+
+    let meters = view.rows.filter { row => row.kind == "meter" }
+    assert meters.len() == 4
+    // Valid zero + bottleneck + determinable Rolling period
+    assert meters[0].metric == "Requests"
+    assert meters[0].period == "Rolling · 5h"
+    assert meters[0].period_sec == .Some(18_000)
+    assert meters[0].source == "Live headers"
+    assert meters[0].confidence == "Measured"
+    assert meters[0].status == "Exhausted"
+    assert meters[0].bottleneck
+    assert meters[0].remaining_bps == .Some(0)
+    assert meters[0].value == "0% remaining"
+    assert meters[0].capacity == "0 of 100 requests remaining"
+    assert meters[0].reset_ms == .Some(28_000)
+
+    // Estimated Target Tokens window with determinable Fixed period
+    assert meters[1].metric == "Tokens"
+    assert meters[1].detail == "Target · claude-sonnet-4-5"
+    assert meters[1].period == "Fixed · 1m"
+    assert meters[1].period_sec == .Some(60)
+    assert meters[1].source == "Local estimate"
+    assert meters[1].confidence == "Estimated"
+    assert meters[1].capacity == "600,000 of 1,000,000 tokens remaining"
+
+    // Stale Balance Credits window with unknown reset and non-determinable period
+    assert meters[2].metric == "Credits"
+    assert meters[2].period == "Balance"
+    assert meters[2].period_sec.is_none()
+    assert meters[2].source == "Usage API"
+    assert meters[2].confidence == "Stale"
+    assert meters[2].reset_ms.is_none()
+    assert meters[2].capacity == "375 of 500 credits remaining"
+
+    // No observations BillingCycle window
+    assert meters[3].metric == "Input tokens"
+    assert meters[3].period == "Billing cycle"
+    assert meters[3].period_sec.is_none()
+    assert meters[3].source == "Limit Feed default"
+    assert meters[3].confidence == "No observations"
+    assert meters[3].remaining_bps.is_none()
+    assert meters[3].value == "Unobserved"
+    assert meters[3].capacity.contains("50,000")
+}
+
+test "Dashboard Usage never shows redacted budgets or monetary Quota Windows as zero under Privacy Mode" {
+    let config = sample_config()
+    config.gateway.privacy_mode = true
+    config.budgets = arahkan.domain.BudgetsView { global_monthly_usd: .None, soft_warning_pct: 0 }
+    config.accounts = [
+        arahkan.domain.MaskedAccountView {
+            id: "redacted", provider_id: "redacted", label: "Upstream Account",
+            enabled: true, poll_usage: true, tier: "", monthly_budget_usd: .None,
+            budget_soft_warning_pct: 0, budget_hard_cap: true,
+        },
+    ]
+    let snapshot = arahkan.quota.SnapshotV1 {
+        seq: 15, generated_at_ms: 20_000, active_profile: "balanced", privacy_redacted: true,
+        windows: [
+            arahkan.quota.Window {
+                scope: .Account, account_id: "redacted", provider_id: "redacted",
+                metric: .CostUsd, kind: .BillingCycle,
+                limit_units: 0, used_units: 0, remaining_units: 0, remaining_bps: 4200,
+                source: .UsageApi, confidence: .Exact, is_bottleneck: true,
+            },
+            arahkan.quota.Window {
+                scope: .Model, account_id: "redacted", provider_id: "redacted", target_model: "redacted",
+                metric: .Requests, kind: .Fixed, period_sec: 60,
+                limit_units: 200, used_units: 50, remaining_units: 150, remaining_bps: 7500,
+                resets_at_ms: 80_000, source: .LiveHeaders, confidence: .Exact, is_bottleneck: true,
+            },
+        ],
+        budget_warnings: [
+            arahkan.quota.BudgetWarning {
+                scope: "global", account_id: "", used_pct: 0, hard_capped: false,
+                spent_usd: "", limit_usd: "",
+            },
+        ],
+    }
+    let state = DashboardState.new()
+    update(mut state, .ConnectionChanged(.Connected, 20_000))
+    update(mut state, .ConfigReceived(move config, 20_000))
+    update(mut state, .SnapshotReceived(move snapshot, 20_000))
+    update(mut state, .SelectSection(.Usage))
+    let view = render(state, 1440)
+
+    assert view.rows.any { row => row.kind == "privacy" }
+    let alerts = view.rows.filter { row => row.kind == "budget_alert" }
+    assert alerts.len() == 1
+    assert alerts[0].value == "Budget values redacted"
+    assert !alerts[0].value.contains("0%")
+    assert !alerts[0].budget.contains("$0")
+
+    let globals = view.rows.filter { row => row.kind == "budget_global" }
+    assert globals.len() == 1
+    assert globals[0].status == "Redacted"
+    assert globals[0].value == "Redacted"
+    assert !globals[0].detail.contains("0%")
+
+    let acct_budgets = view.rows.filter { row => row.kind == "budget_account" }
+    assert acct_budgets.len() == 1
+    assert acct_budgets[0].status == "Redacted"
+    assert acct_budgets[0].value == "Redacted"
+    assert !acct_budgets[0].detail.contains("0%")
+
+    let meters = view.rows.filter { row => row.kind == "meter" }
+    assert meters.len() == 2
+    assert meters[0].status == "Redacted"
+    assert meters[0].value == "Redacted"
+    assert meters[0].remaining_bps.is_none()
+    assert !meters[0].capacity.contains("0 of 0")
+
+    // Nonmonetary Quota Window remains visible with safe redacted identity
+    assert meters[1].metric == "Requests"
+    assert meters[1].status == "Measured"
+    assert meters[1].remaining_bps == .Some(7500)
+    assert meters[1].capacity == "150 of 200 requests remaining"
+    assert meters[1].detail == "Target redacted"
+    assert meters[1].provider_id.is_empty()
+}
+
+test "Dashboard Usage keeps visible data and marks partial read failure when only budgets or snapshot fails" {
+    // Snapshot succeeded, budgets and config failed
+    let snap_only = DashboardState.new()
+    update(mut snap_only, .ConnectionChanged(.Connected, 1000))
+    update(mut snap_only, .SnapshotReceived(sample_snapshot(7), 1000))
+    update(mut snap_only, .SelectSection(.Usage))
+    let snap_view = render(snap_only, 1200)
+    assert snap_view.rows.any { row => row.kind == "budget_read_error" }
+    assert snap_view.rows.any { row => row.kind == "meter" && row.capacity == "62 of 100 requests remaining" }
+
+    // Budgets succeeded via /api/v1/budgets, snapshot failed
+    let budgets_only = DashboardState.new()
+    update(mut budgets_only, .ConnectionChanged(.Connected, 1000))
+    update(mut budgets_only, .BudgetsReceived(arahkan.domain.BudgetsResponse {
+        seq: 8,
+        privacy_redacted: false,
+        budgets: arahkan.domain.BudgetsView { global_monthly_usd: .Some("120.00"), soft_warning_pct: 85 },
+    }, 1000))
+    update(mut budgets_only, .SelectSection(.Usage))
+    let budgets_view = render(budgets_only, 1200)
+    assert budgets_view.rows.any { row => row.kind == "budget_global" && row.value == "$120.00 USD / month" }
+    assert budgets_view.rows.any { row => row.kind == "snapshot_read_error" }
+}
+
+test "Dashboard Usage does not mark small non-zero remaining capacity as Exhausted and clears stale unredacted budgets on Privacy Mode" {
+    let state = DashboardState.new()
+    update(mut state, .ConnectionChanged(.Connected, 1000))
+    update(mut state, .BudgetsReceived(arahkan.domain.BudgetsResponse {
+        seq: 5,
+        privacy_redacted: false,
+        budgets: arahkan.domain.BudgetsView { global_monthly_usd: .Some("99.00"), soft_warning_pct: 80 },
+    }, 1000))
+    let snap = arahkan.quota.SnapshotV1 {
+        seq: 5, generated_at_ms: 1000, active_profile: "balanced",
+        windows: [
+            arahkan.quota.Window {
+                scope: .Model, account_id: "alice", provider_id: "openai", target_model: "gpt-4.1",
+                metric: .Tokens, kind: .Fixed, period_sec: 60,
+                limit_units: 100_000, used_units: 99_999, remaining_units: 1, remaining_bps: 0,
+                source: .LiveHeaders, confidence: .Exact,
+            },
+            arahkan.quota.Window {
+                scope: .Account, account_id: "alice", provider_id: "openai",
+                metric: .Requests, kind: .Balance,
+                limit_units: 0, used_units: 0, remaining_units: 0, remaining_bps: 4200,
+                source: .UsageApi, confidence: .Exact,
+            },
+        ],
+    }
+    update(mut state, .SnapshotReceived(move snap, 1000))
+    update(mut state, .SelectSection(.Usage))
+    let view = render(state, 1200)
+    let meters = view.rows.filter { row => row.kind == "meter" }
+    assert meters[0].status == "Measured"
+    assert meters[0].capacity == "1 of 100,000 tokens remaining"
+    assert meters[1].capacity == "Absolute limit not reported"
+
+    // Privacy Mode enabled via config at seq 6 clears older unredacted budgets at seq 5.
+    let priv_cfg = sample_config()
+    priv_cfg.seq = 6
+    priv_cfg.gateway.privacy_mode = true
+    priv_cfg.budgets = arahkan.domain.BudgetsView { global_monthly_usd: .None, soft_warning_pct: 0 }
+    update(mut state, .ConfigReceived(move priv_cfg, 1100))
+    assert state.budgets.is_none()
+    assert !std.json.encode(state).contains("99.00")
+}

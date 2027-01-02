@@ -27,6 +27,7 @@ priv struct BridgeEvent {
     pub origin: str = ""
     pub snapshot: Option<arahkan.quota.SnapshotV1> = .None
     pub config: Option<arahkan.domain.MaskedConfigResponse> = .None
+    pub budgets_response: Option<arahkan.domain.BudgetsResponse> = .None
     pub profile_response: Option<arahkan.domain.ProfileResponse> = .None
 }
 
@@ -93,6 +94,9 @@ pub fn handle_push(input: str) -> str {
         }
         "config" => event.config.map {
             move config => arahkan.ui_shared.DashboardMsg.ConfigReceived(move config, event.now_ms)
+        }
+        "budgets" => event.budgets_response.map {
+            move budgets => arahkan.ui_shared.DashboardMsg.BudgetsReceived(move budgets, event.now_ms)
         }
         "profile" => event.profile_response.map {
             move profile => arahkan.ui_shared.DashboardMsg.ProfileReceived(move profile)
